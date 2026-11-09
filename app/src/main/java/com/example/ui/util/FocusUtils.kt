@@ -8,33 +8,33 @@ import android.view.animation.OvershootInterpolator
 object FocusUtils {
 
     /**
-     * Applies tactile TV card focus with spring overshoot physics,
-     * simulating physical weight and lift off the glass.
+     * Applies tactile TV card focus without overflowing container boundaries.
+     * When scale is 1.0f, the card relies on the gold border state and elevation.
      */
     fun applyFocusHighlight(
         view: View,
-        scale: Float = 1.04f,
-        elevationDp: Float = 10f,
-        duration: Long = 180L
+        scale: Float = 1.0f,
+        elevationDp: Float = 4f,
+        duration: Long = 140L
     ) {
         val density = view.resources.displayMetrics.density
         val elevationPx = elevationDp * density
 
         view.setOnFocusChangeListener { v, hasFocus ->
             if (hasFocus) {
-                v.animate()
-                    .scaleX(scale)
-                    .scaleY(scale)
-                    .translationZ(elevationPx)
-                    .setDuration(duration)
-                    .setInterpolator(OvershootInterpolator(1.35f))
-                    .start()
+                val anim = v.animate().translationZ(elevationPx).setDuration(duration)
+                if (scale != 1.0f) {
+                    anim.scaleX(scale).scaleY(scale).setInterpolator(OvershootInterpolator(1.1f))
+                } else {
+                    anim.scaleX(1.0f).scaleY(1.0f).setInterpolator(DecelerateInterpolator())
+                }
+                anim.start()
             } else {
                 v.animate()
                     .scaleX(1.0f)
                     .scaleY(1.0f)
                     .translationZ(0f)
-                    .setDuration(140L)
+                    .setDuration(100L)
                     .setInterpolator(DecelerateInterpolator())
                     .start()
             }
@@ -49,19 +49,18 @@ object FocusUtils {
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
                     v.animate()
-                        .scaleX(0.97f)
-                        .scaleY(0.97f)
-                        .setDuration(80L)
+                        .scaleX(0.98f)
+                        .scaleY(0.98f)
+                        .setDuration(70L)
                         .setInterpolator(DecelerateInterpolator())
                         .start()
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    val targetScale = if (v.isFocused) 1.04f else 1.0f
                     v.animate()
-                        .scaleX(targetScale)
-                        .scaleY(targetScale)
-                        .setDuration(140L)
-                        .setInterpolator(OvershootInterpolator(1.5f))
+                        .scaleX(1.0f)
+                        .scaleY(1.0f)
+                        .setDuration(100L)
+                        .setInterpolator(DecelerateInterpolator())
                         .start()
                 }
             }

@@ -3,6 +3,7 @@
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="@drawable/bg_cinema_atmosphere"
+    android:layoutDirection="ltr"
     android:orientation="horizontal">
 
     <!-- SIDE NAVIGATION RAIL -->
@@ -61,6 +62,9 @@
                 android:layout_marginStart="8dp"
                 android:layout_weight="1"
                 android:background="@android:color/transparent"
+                android:cursorVisible="false"
+                android:focusable="true"
+                android:focusableInTouchMode="false"
                 android:hint="@string/search_hint"
                 android:imeOptions="actionDone"
                 android:inputType="text"
@@ -101,9 +105,10 @@
                 android:src="@drawable/ic_nav_playlists" />
 
             <TextView
-                android:layout_width="wrap_content"
+                android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_marginStart="12dp"
+                android:layout_weight="1"
                 android:text="@string/nav_playlists"
                 android:textColor="@color/zen_text_primary"
                 android:textSize="14sp"
@@ -174,9 +179,10 @@
                 android:src="@drawable/ic_nav_settings" />
 
             <TextView
-                android:layout_width="wrap_content"
+                android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_marginStart="12dp"
+                android:layout_weight="1"
                 android:text="@string/nav_settings"
                 android:textColor="@color/zen_text_primary"
                 android:textSize="14sp"

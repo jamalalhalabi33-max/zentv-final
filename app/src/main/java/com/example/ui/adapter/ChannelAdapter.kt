@@ -50,10 +50,9 @@ class ChannelAdapter(
         private val tvName: TextView = itemView.findViewById(R.id.tv_channel_name)
         private val tvSub: TextView = itemView.findViewById(R.id.tv_channel_sub)
         private val ivFavStar: ImageView = itemView.findViewById(R.id.iv_fav_star)
-        private val llInfoFooter: View = itemView.findViewById(R.id.ll_info_footer)
 
         init {
-            FocusUtils.applyFocusHighlight(cardRoot, scale = 1.04f, elevationDp = 10f)
+            FocusUtils.applyFocusHighlight(cardRoot, scale = 1.0f, elevationDp = 4f)
             FocusUtils.applyPressFeedback(cardRoot)
             cardRoot.isFocusable = true
             cardRoot.isClickable = true
@@ -75,12 +74,10 @@ class ChannelAdapter(
                 cardRoot.setBackgroundResource(R.drawable.bg_card_channel_fav)
                 ivFavStar.setImageResource(R.drawable.ic_star_filled)
                 ivFavStar.visibility = View.VISIBLE
-                llInfoFooter.setBackgroundColor(0xFF262215.toInt())
             } else {
                 cardRoot.setBackgroundResource(R.drawable.bg_card_channel)
                 ivFavStar.setImageResource(R.drawable.ic_star_outline)
                 ivFavStar.visibility = View.GONE
-                llInfoFooter.setBackgroundColor(0xFF1E1E1E.toInt())
             }
 
             // Asynchronously load logo
@@ -93,8 +90,7 @@ class ChannelAdapter(
                     .scaleY(0.97f)
                     .setDuration(70L)
                     .withEndAction {
-                        val scale = if (cardRoot.isFocused) 1.04f else 1.0f
-                        cardRoot.animate().scaleX(scale).scaleY(scale).setDuration(100L).start()
+                        cardRoot.animate().scaleX(1.0f).scaleY(1.0f).setDuration(80L).start()
                         onChannelClick(channel)
                     }
                     .start()

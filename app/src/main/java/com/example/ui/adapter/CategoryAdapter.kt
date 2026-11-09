@@ -37,7 +37,7 @@ class CategoryAdapter(
         private val tvCount: TextView = itemView.findViewById(R.id.tv_category_count)
 
         init {
-            FocusUtils.applyFocusHighlight(itemView, scale = 1.025f, elevationDp = 8f)
+            FocusUtils.applyFocusHighlight(itemView, scale = 1.0f, elevationDp = 4f)
             FocusUtils.applyPressFeedback(itemView)
         }
 

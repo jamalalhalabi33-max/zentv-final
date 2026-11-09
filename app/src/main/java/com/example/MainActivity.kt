@@ -1,6 +1,7 @@
 package com.example
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
@@ -13,8 +14,11 @@ import android.text.Editable
 import android.text.TextWatcher
 import android.view.KeyEvent
 import android.view.View
+import android.view.ViewGroup
+import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
@@ -22,6 +26,7 @@ import android.widget.TextView
 import android.widget.Toast
 import android.widget.ViewFlipper
 import androidx.activity.OnBackPressedCallback
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -139,7 +144,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
 
     private fun getGridSpanCount(): Int {
         val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-        return if (isLandscape) 2 else 1
+        return if (isLandscape) 3 else 1
     }
 
     private fun initViews() {
@@ -195,20 +200,20 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         rvPlayers.layoutManager = LinearLayoutManager(this)
         rvPlayers.setHasFixedSize(true)
 
-        // Apply physical spring focus highlights and tactile press squish
-        FocusUtils.applyFocusHighlight(navTabPlaylists, scale = 1.02f)
+        // Apply focus highlights with scale 1.0f to eliminate all boundary overflow
+        FocusUtils.applyFocusHighlight(navTabPlaylists, scale = 1.0f)
         FocusUtils.applyPressFeedback(navTabPlaylists)
-        FocusUtils.applyFocusHighlight(navTabFavorites, scale = 1.02f)
+        FocusUtils.applyFocusHighlight(navTabFavorites, scale = 1.0f)
         FocusUtils.applyPressFeedback(navTabFavorites)
-        FocusUtils.applyFocusHighlight(navTabSettings, scale = 1.02f)
+        FocusUtils.applyFocusHighlight(navTabSettings, scale = 1.0f)
         FocusUtils.applyPressFeedback(navTabSettings)
 
-        FocusUtils.applyFocusHighlight(btnAddPlaylist, scale = 1.03f)
+        FocusUtils.applyFocusHighlight(btnAddPlaylist, scale = 1.0f)
         FocusUtils.applyPressFeedback(btnAddPlaylist)
-        FocusUtils.applyFocusHighlight(btnPlaylistBack, scale = 1.05f)
+        FocusUtils.applyFocusHighlight(btnPlaylistBack, scale = 1.0f)
         FocusUtils.applyPressFeedback(btnPlaylistBack)
 
-        FocusUtils.applyFocusHighlight(btnEmptyAddPlaylist, scale = 1.05f)
+        FocusUtils.applyFocusHighlight(btnEmptyAddPlaylist, scale = 1.0f)
         FocusUtils.applyPressFeedback(btnEmptyAddPlaylist)
         btnEmptyAddPlaylist.setOnClickListener {
             AddPlaylistDialog(
@@ -222,7 +227,8 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
     private fun setupAdapters() {
         playlistAdapter = PlaylistAdapter(
             onPlaylistClick = { playlist -> openPlaylist(playlist) },
-            onPlaylistDelete = { playlist -> deletePlaylist(playlist) }
+            onPlaylistDelete = { playlist -> deletePlaylist(playlist) },
+            onPlaylistRename = { playlist -> showRenamePlaylistDialog(playlist) }
         )
         rvPlaylists.adapter = playlistAdapter
 
@@ -278,6 +284,38 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         }
 
         // Live search docked inside side navigation bar
+        etSearchQuery.isCursorVisible = false
+        etSearchQuery.isFocusable = true
+        etSearchQuery.isFocusableInTouchMode = false
+
+        etSearchQuery.setOnClickListener {
+            etSearchQuery.isFocusableInTouchMode = true
+            etSearchQuery.isCursorVisible = true
+            etSearchQuery.requestFocus()
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.showSoftInput(etSearchQuery, InputMethodManager.SHOW_IMPLICIT)
+        }
+
+        etSearchQuery.setOnKeyListener { _, keyCode, event ->
+            if (event.action == KeyEvent.ACTION_DOWN && (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER)) {
+                etSearchQuery.isFocusableInTouchMode = true
+                etSearchQuery.isCursorVisible = true
+                etSearchQuery.requestFocus()
+                val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                imm?.showSoftInput(etSearchQuery, InputMethodManager.SHOW_IMPLICIT)
+                true
+            } else {
+                false
+            }
+        }
+
+        etSearchQuery.setOnFocusChangeListener { _, hasFocus ->
+            if (!hasFocus) {
+                etSearchQuery.isCursorVisible = false
+                etSearchQuery.isFocusableInTouchMode = false
+            }
+        }
+
         etSearchQuery.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
@@ -593,6 +631,48 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
             Toast.makeText(this@MainActivity, "Deleted '${playlist.name}'", Toast.LENGTH_SHORT).show()
             loadPlaylists()
             updateFavoritesBadge()
+        }
+    }
+
+    private fun showRenamePlaylistDialog(playlist: Playlist) {
+        val input = EditText(this).apply {
+            setText(playlist.name)
+            setSelection(playlist.name.length)
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.zen_text_primary))
+            setBackgroundResource(R.drawable.bg_search_rail)
+            setPadding(32, 24, 32, 24)
+            textSize = 14f
+        }
+
+        val container = FrameLayout(this).apply {
+            setPadding(48, 24, 48, 12)
+            addView(input)
+        }
+
+        val dialog = AlertDialog.Builder(this, R.style.Theme_ZenTV_Dialog)
+            .setTitle("Rename Playlist")
+            .setView(container)
+            .setPositiveButton("Save") { d, _ ->
+                val newName = input.text.toString().trim()
+                if (newName.isNotEmpty() && newName != playlist.name) {
+                    lifecycleScope.launch {
+                        withContext(Dispatchers.IO) {
+                            db.renamePlaylist(playlist.id, newName)
+                        }
+                        Toast.makeText(this@MainActivity, "Renamed to '$newName'", Toast.LENGTH_SHORT).show()
+                        loadPlaylists()
+                    }
+                }
+                d.dismiss()
+            }
+            .setNegativeButton("Cancel") { d, _ -> d.dismiss() }
+            .create()
+
+        dialog.show()
+        dialog.window?.let { window ->
+            val dm = resources.displayMetrics
+            val targetWidth = minOf((460 * dm.density).toInt(), (dm.widthPixels * 0.90f).toInt())
+            window.setLayout(targetWidth, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
     }
 

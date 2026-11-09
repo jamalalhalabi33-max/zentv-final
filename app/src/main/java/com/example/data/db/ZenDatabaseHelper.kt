@@ -185,6 +185,27 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
         }
     }
 
+    fun renamePlaylist(playlistId: String, newName: String) {
+        val trimmed = newName.trim()
+        if (trimmed.isEmpty()) return
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val cv = ContentValues().apply {
+                put(COL_P_NAME, trimmed)
+            }
+            db.update(TABLE_PLAYLISTS, cv, "$COL_P_ID = ?", arrayOf(playlistId))
+
+            val cvCh = ContentValues().apply {
+                put(COL_C_PLAYLIST_NAME, trimmed)
+            }
+            db.update(TABLE_CHANNELS, cvCh, "$COL_C_PLAYLIST_ID = ?", arrayOf(playlistId))
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
     fun getCategories(playlistId: String): List<CategorySummary> {
         val list = mutableListOf<CategorySummary>()
         val db = readableDatabase
