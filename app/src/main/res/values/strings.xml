@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ZenTV</string>
+    <string name="nav_playlists">Channels</string>
+    <string name="nav_favorites">Favorites</string>
+    <string name="nav_settings">Players</string>
+    <string name="action_add_playlist">Add</string>
+    <string name="category_all">All</string>
+    <string name="search_hint">Search…</string>
+    <string name="empty_playlists">No playlists yet</string>
+    <string name="empty_channels">No channels</string>
+    <string name="empty_favorites">No favorites yet\nLong press channel to add</string>
+    <string name="empty_search">No channels found</string>
+    <string name="player_system_default">System Default</string>
+    <string name="settings_player_title">Player</string>
+    <string name="settings_player_desc">External player for playback</string>
+    <string name="favorited_toast">Added to favorites</string>
+    <string name="unfavorited_toast">Removed from favorites</string>
+    <string name="error_playback">No video player found</string>
+    <string name="error_url_download">Download failed</string>
+    <string name="error_file_read">Read failed</string>
+</resources>
