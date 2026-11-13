@@ -1,10 +1,12 @@
 package com.example
 
 import android.Manifest
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.database.sqlite.SQLiteDatabase
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -41,10 +43,10 @@ import androidx.recyclerview.widget.RecyclerView
 import androidx.recyclerview.widget.SimpleItemAnimator
 import com.example.data.db.ChannelPagingSource
 import com.example.data.db.ZenDatabaseHelper
+import com.example.data.image.TvImageLoader
 import com.example.data.model.CategorySummary
 import com.example.data.model.Channel
 import com.example.data.model.Playlist
-import com.example.data.parser.M3uParser
 import com.example.data.settings.SettingsManager
 import com.example.ui.adapter.CategoryAdapter
 import com.example.ui.adapter.ChannelAdapter
@@ -59,6 +61,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
@@ -123,12 +127,20 @@ class MainActivity : FragmentActivity() {
     private var searchJob: Job? = null
     private var pagingJob: Job? = null
 
-    private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
-        .followRedirects(true)
-        .followSslRedirects(true)
-        .build()
+    private val httpClientLazy = lazy {
+        OkHttpClient.Builder()
+            .dispatcher(Dispatcher().apply {
+                maxRequests = 2
+                maxRequestsPerHost = 2
+            })
+            .connectionPool(ConnectionPool(1, 15, TimeUnit.SECONDS))
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(25, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
+    }
+    private val httpClient: OkHttpClient by httpClientLazy
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -215,16 +227,17 @@ class MainActivity : FragmentActivity() {
         rvCategories.layoutManager = catLm
         rvCategories.setHasFixedSize(true)
 
-        // Optimized pools & zero-blink animators for 40,000+ channel scrolling
+        // Tight pools & zero-blink animators tuned for 40,000+ channels on 1GB RAM TV sticks
         rvChannels.layoutManager = GridLayoutManager(this, channelSpan)
         rvChannels.setHasFixedSize(true)
-        rvChannels.setItemViewCacheSize(24)
-        rvChannels.recycledViewPool.setMaxRecycledViews(0, 48)
+        rvChannels.setItemViewCacheSize(10)
+        rvChannels.recycledViewPool.setMaxRecycledViews(0, 18)
         (rvChannels.itemAnimator as? SimpleItemAnimator)?.supportsChangeAnimations = false
 
         rvFavorites.layoutManager = GridLayoutManager(this, channelSpan)
         rvFavorites.setHasFixedSize(true)
-        rvFavorites.setItemViewCacheSize(20)
+        rvFavorites.setItemViewCacheSize(8)
+        rvFavorites.recycledViewPool.setMaxRecycledViews(0, 14)
         (rvFavorites.itemAnimator as? SimpleItemAnimator)?.supportsChangeAnimations = false
 
         rvPlayers.layoutManager = LinearLayoutManager(this)
@@ -627,11 +640,11 @@ class MainActivity : FragmentActivity() {
         pagingJob = lifecycleScope.launch {
             Pager(
                 config = PagingConfig(
-                    pageSize = 60,
-                    prefetchDistance = 36,
+                    pageSize = 30,
+                    prefetchDistance = 18,
                     enablePlaceholders = false,
-                    initialLoadSize = 90,
-                    maxSize = 360
+                    initialLoadSize = 45,
+                    maxSize = 150
                 ),
                 pagingSourceFactory = {
                     ChannelPagingSource(
@@ -767,23 +780,22 @@ class MainActivity : FragmentActivity() {
                         .url(url)
                         .header("User-Agent", "ZenTV/1.0 (Android TV)")
                         .build()
-                    val response = httpClient.newCall(request).execute()
-                    if (!response.isSuccessful) {
-                        response.close()
-                        throw Exception("HTTP ${response.code}")
+                    httpClient.newCall(request).execute().use { response ->
+                        if (!response.isSuccessful) {
+                            throw Exception("HTTP ${response.code}")
+                        }
+                        val body = response.body ?: throw Exception("Empty response body")
+                        val newId = UUID.randomUUID().toString()
+                        body.byteStream().use { stream ->
+                            db.insertPlaylistStreaming(
+                                playlistId = newId,
+                                name = name,
+                                sourceType = "URL",
+                                sourcePath = url,
+                                inputStream = stream
+                            )
+                        }
                     }
-                    val body = response.body ?: throw Exception("Empty response body")
-                    val newId = UUID.randomUUID().toString()
-                    val parsed = M3uParser.parse(body.byteStream(), newId, name)
-                    val p = Playlist(
-                        id = newId,
-                        name = name,
-                        sourceType = "URL",
-                        sourcePath = url,
-                        channelCount = parsed.size
-                    )
-                    db.insertPlaylist(p, parsed)
-                    p
                 }
                 progressLoading.visibility = View.GONE
                 Toast.makeText(this@MainActivity, "Added '${playlist.name}' (${playlist.channelCount} CH)", Toast.LENGTH_SHORT).show()
@@ -800,18 +812,16 @@ class MainActivity : FragmentActivity() {
         lifecycleScope.launch {
             try {
                 val playlist = withContext(Dispatchers.IO) {
-                    val stream = FileInputStream(file)
                     val newId = UUID.randomUUID().toString()
-                    val parsed = M3uParser.parse(stream, newId, name)
-                    val p = Playlist(
-                        id = newId,
-                        name = name,
-                        sourceType = "FILE",
-                        sourcePath = file.name,
-                        channelCount = parsed.size
-                    )
-                    db.insertPlaylist(p, parsed)
-                    p
+                    FileInputStream(file).use { stream ->
+                        db.insertPlaylistStreaming(
+                            playlistId = newId,
+                            name = name,
+                            sourceType = "FILE",
+                            sourcePath = file.name,
+                            inputStream = stream
+                        )
+                    }
                 }
                 progressLoading.visibility = View.GONE
                 Toast.makeText(this@MainActivity, "Loaded '${playlist.name}' (${playlist.channelCount} CH)", Toast.LENGTH_SHORT).show()
@@ -940,5 +950,39 @@ class MainActivity : FragmentActivity() {
         } catch (_: Throwable) {
             // Gracefully ignore in testing or restricted environments
         }
+    }
+
+    // ==========================================
+    // LOW-RAM MEMORY TRIMMING (1GB MiTV STICK)
+    // ==========================================
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        TvImageLoader.get(this).trimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
+            level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+            level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+        ) {
+            SQLiteDatabase.releaseMemory()
+            if (httpClientLazy.isInitialized()) {
+                httpClient.connectionPool.evictAll()
+            }
+            if (::rvPlaylists.isInitialized && rvPlaylists.visibility != View.VISIBLE) {
+                rvPlaylists.recycledViewPool.clear()
+            }
+            if (::rvCategories.isInitialized && rvCategories.visibility != View.VISIBLE) {
+                rvCategories.recycledViewPool.clear()
+            }
+            if (::rvChannels.isInitialized && (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN || rvChannels.visibility != View.VISIBLE)) {
+                rvChannels.recycledViewPool.clear()
+            }
+            if (::rvFavorites.isInitialized && (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN || currentTab != 1)) {
+                rvFavorites.recycledViewPool.clear()
+            }
+        }
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)
     }
 }

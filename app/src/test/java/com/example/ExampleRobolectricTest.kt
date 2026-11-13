@@ -49,4 +49,28 @@ class ExampleRobolectricTest {
         assertEquals(1, page1.first().channelNumber)
         assertEquals(61, page2.first().channelNumber)
     }
+
+    @Test
+    fun `streaming m3u import inserts batches accurately`() {
+        val db = ZenDatabaseHelper.getInstance(ApplicationProvider.getApplicationContext())
+        val sb = StringBuilder("#EXTM3U\n")
+        for (i in 1..2500) {
+            val grp = if (i % 2 == 0) "Movies" else "News"
+            sb.append("#EXTINF:-1 tvg-logo=\"http://logo.example.com/$i.png\" group-title=\"$grp\",Channel $i\n")
+            sb.append("http://stream.example.com/live/$i.m3u8\n")
+        }
+        val playlist = db.insertPlaylistStreaming(
+            playlistId = "stream_test_pl",
+            name = "Streaming 2500",
+            sourceType = "FILE",
+            sourcePath = "test.m3u",
+            inputStream = sb.toString().byteInputStream()
+        )
+        assertEquals(2500, playlist.channelCount)
+        assertEquals(2500, db.getChannelCount("stream_test_pl", null, null))
+        assertEquals(1250, db.getChannelCount("stream_test_pl", "Movies", null))
+        val firstPage = db.getChannelsPage("stream_test_pl", "Movies", null, limit = 30, offset = 0)
+        assertEquals(30, firstPage.size)
+        assertEquals("Movies", firstPage.first().groupTitle)
+    }
 }

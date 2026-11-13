@@ -1,5 +1,7 @@
 package com.example.data.image
 
+import android.app.ActivityManager
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.widget.ImageView
 import coil.ImageLoader
@@ -11,32 +13,38 @@ import coil.memory.MemoryCache
 import coil.request.CachePolicy
 import coil.size.Precision
 import com.example.R
+import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import java.io.File
 import java.util.concurrent.TimeUnit
 
 /**
- * High-performance Coil singleton image pipeline optimized for 40,000+ channel scrolling:
- * - SVG + PNG/WebP/JPG decoding
- * - Browser User-Agent so CDNs/Cloudflare never reject logo requests with 403
- * - Bounded OkHttp Dispatcher to prevent socket congestion & frame drops on fast TV flings
- * - Hardware Bitmaps & automatic ViewHolder recycle request cancellation
+ * Ultra-lean Coil image loader tuned for 1GB RAM Android TV sticks:
+ * - Adaptive MemoryCache (6% heap on low-RAM devices, 10% otherwise)
+ * - Strict 96x96 decode cap so oversized TV logos never allocate multi-MB bitmaps
+ * - Max 2 parallel bitmap decoders to prevent native OOM spikes
+ * - trimMemory() support to keep ZenTV alive in background when external video players launch
  */
 class TvImageLoader private constructor(context: Context) {
 
     private val imageLoader: ImageLoader
+    private val okHttpClient: OkHttpClient
 
     init {
         val appContext = context.applicationContext
+        val am = appContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        val isLowRam = am?.isLowRamDevice == true || (am?.memoryClass ?: 128) <= 128
+        val memoryPercent = if (isLowRam) 0.06 else 0.10
 
         val dispatcher = Dispatcher().apply {
-            maxRequests = 20
-            maxRequestsPerHost = 6
+            maxRequests = if (isLowRam) 8 else 14
+            maxRequestsPerHost = 4
         }
 
-        val okHttpClient = OkHttpClient.Builder()
+        okHttpClient = OkHttpClient.Builder()
             .dispatcher(dispatcher)
+            .connectionPool(ConnectionPool(3, 20, TimeUnit.SECONDS))
             .connectTimeout(4, TimeUnit.SECONDS)
             .readTimeout(5, TimeUnit.SECONDS)
             .followRedirects(true)
@@ -54,24 +62,27 @@ class TvImageLoader private constructor(context: Context) {
 
         imageLoader = ImageLoader.Builder(appContext)
             .okHttpClient(okHttpClient)
+            .bitmapFactoryMaxParallelism(2)
             .components {
                 add(SvgDecoder.Factory())
             }
             .memoryCache {
                 MemoryCache.Builder(appContext)
-                    .maxSizePercent(0.18)
+                    .maxSizePercent(memoryPercent)
+                    .weakReferencesEnabled(true)
                     .build()
             }
             .diskCache {
                 DiskCache.Builder()
                     .directory(File(appContext.cacheDir, "zentv_logo_cache"))
-                    .maxSizeBytes(80L * 1024 * 1024)
+                    .maxSizeBytes(32L * 1024 * 1024)
                     .build()
             }
             .memoryCachePolicy(CachePolicy.ENABLED)
             .diskCachePolicy(CachePolicy.ENABLED)
             .networkCachePolicy(CachePolicy.ENABLED)
             .allowHardware(true)
+            .allowRgb565(true)
             .crossfade(false)
             .build()
     }
@@ -97,8 +108,28 @@ class TvImageLoader private constructor(context: Context) {
         imageView.load(url, imageLoader) {
             placeholder(R.drawable.ic_tv_placeholder)
             error(R.drawable.ic_tv_placeholder)
+            size(96, 96)
             precision(Precision.INEXACT)
             allowHardware(true)
+            allowRgb565(true)
+        }
+    }
+
+    fun clear(imageView: ImageView) {
+        imageView.dispose()
+        imageView.setImageDrawable(null)
+    }
+
+    fun trimMemory(level: Int) {
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
+            level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+            level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
+        ) {
+            imageLoader.memoryCache?.clear()
+            okHttpClient.connectionPool.evictAll()
+        } else if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+            imageLoader.memoryCache?.trimMemory(level)
+            okHttpClient.connectionPool.evictAll()
         }
     }
 }

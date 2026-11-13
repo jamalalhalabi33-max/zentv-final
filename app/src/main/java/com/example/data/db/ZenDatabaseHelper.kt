@@ -8,6 +8,8 @@ import android.database.sqlite.SQLiteOpenHelper
 import com.example.data.model.CategorySummary
 import com.example.data.model.Channel
 import com.example.data.model.Playlist
+import com.example.data.parser.M3uParser
+import java.io.InputStream
 
 class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME, null, DATABASE_VERSION) {
 
@@ -47,12 +49,12 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
 
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
-        // Enable Write-Ahead Logging for lock-free concurrent reads and blazing fast bulk inserts
         db.enableWriteAheadLogging()
         try {
+            // Lean 2MB page cache and zero mmap overhead for 1GB RAM Android TV sticks
             db.rawQuery("PRAGMA synchronous = NORMAL", null).close()
-            db.rawQuery("PRAGMA temp_store = MEMORY", null).close()
-            db.rawQuery("PRAGMA cache_size = -8000", null).close()
+            db.rawQuery("PRAGMA cache_size = -2000", null).close()
+            db.rawQuery("PRAGMA mmap_size = 0", null).close()
         } catch (_: Exception) {}
     }
 
@@ -106,6 +108,88 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
         }
     }
 
+    /**
+     * Streams an M3U InputStream directly into SQLite in 1,000-row batches inside one WAL transaction.
+     * Avoids holding 40,000+ Channel objects in Java heap on 1GB RAM devices.
+     */
+    fun insertPlaylistStreaming(
+        playlistId: String,
+        name: String,
+        sourceType: String,
+        sourcePath: String,
+        inputStream: InputStream
+    ): Playlist {
+        val createdAt = System.currentTimeMillis()
+        val db = writableDatabase
+        var totalInserted = 0
+
+        db.beginTransaction()
+        try {
+            db.delete(TABLE_CHANNELS, "$COL_C_PLAYLIST_ID = ?", arrayOf(playlistId))
+
+            val sql = """
+                INSERT INTO $TABLE_CHANNELS (
+                    $COL_C_ID, $COL_C_PLAYLIST_ID, $COL_C_PLAYLIST_NAME,
+                    $COL_C_CHANNEL_NUMBER, $COL_C_NAME, $COL_C_LOGO_URL,
+                    $COL_C_GROUP_TITLE, $COL_C_STREAM_URL, $COL_C_IS_FAVORITE
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """.trimIndent()
+
+            val statement = db.compileStatement(sql)
+            try {
+                totalInserted = M3uParser.parseStreaming(
+                    inputStream = inputStream,
+                    playlistId = playlistId,
+                    playlistName = name,
+                    batchSize = 1000
+                ) { batch ->
+                    for (ch in batch) {
+                        statement.clearBindings()
+                        statement.bindString(1, ch.id)
+                        statement.bindString(2, ch.playlistId)
+                        statement.bindString(3, ch.playlistName)
+                        statement.bindLong(4, ch.channelNumber.toLong())
+                        statement.bindString(5, ch.name)
+                        if (ch.logoUrl != null) {
+                            statement.bindString(6, ch.logoUrl)
+                        } else {
+                            statement.bindNull(6)
+                        }
+                        statement.bindString(7, ch.groupTitle)
+                        statement.bindString(8, ch.streamUrl)
+                        statement.bindLong(9, if (ch.isFavorite) 1L else 0L)
+                        statement.executeInsert()
+                    }
+                }
+            } finally {
+                statement.close()
+            }
+
+            val cv = ContentValues().apply {
+                put(COL_P_ID, playlistId)
+                put(COL_P_NAME, name)
+                put(COL_P_SOURCE_TYPE, sourceType)
+                put(COL_P_SOURCE_PATH, sourcePath)
+                put(COL_P_CHANNEL_COUNT, totalInserted)
+                put(COL_P_CREATED_AT, createdAt)
+            }
+            db.insertWithOnConflict(TABLE_PLAYLISTS, null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+
+        return Playlist(
+            id = playlistId,
+            name = name,
+            sourceType = sourceType,
+            sourcePath = sourcePath,
+            channelCount = totalInserted,
+            createdAt = createdAt
+        )
+    }
+
     fun insertPlaylist(playlist: Playlist, channels: List<Channel>) {
         val db = writableDatabase
         db.beginTransaction()
@@ -131,22 +215,26 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
             """.trimIndent()
 
             val statement = db.compileStatement(sql)
-            for (ch in channels) {
-                statement.clearBindings()
-                statement.bindString(1, ch.id)
-                statement.bindString(2, ch.playlistId)
-                statement.bindString(3, ch.playlistName)
-                statement.bindLong(4, ch.channelNumber.toLong())
-                statement.bindString(5, ch.name)
-                if (ch.logoUrl != null) {
-                    statement.bindString(6, ch.logoUrl)
-                } else {
-                    statement.bindNull(6)
+            try {
+                for (ch in channels) {
+                    statement.clearBindings()
+                    statement.bindString(1, ch.id)
+                    statement.bindString(2, ch.playlistId)
+                    statement.bindString(3, ch.playlistName)
+                    statement.bindLong(4, ch.channelNumber.toLong())
+                    statement.bindString(5, ch.name)
+                    if (ch.logoUrl != null) {
+                        statement.bindString(6, ch.logoUrl)
+                    } else {
+                        statement.bindNull(6)
+                    }
+                    statement.bindString(7, ch.groupTitle)
+                    statement.bindString(8, ch.streamUrl)
+                    statement.bindLong(9, if (ch.isFavorite) 1L else 0L)
+                    statement.executeInsert()
                 }
-                statement.bindString(7, ch.groupTitle)
-                statement.bindString(8, ch.streamUrl)
-                statement.bindLong(9, if (ch.isFavorite) 1L else 0L)
-                statement.executeInsert()
+            } finally {
+                statement.close()
             }
 
             db.setTransactionSuccessful()
@@ -278,10 +366,6 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
         }
     }
 
-    /**
-     * Paged SQLite query designed for 40,000+ channel playlists.
-     * Fetches only [limit] rows at [offset] using composite covering indexes.
-     */
     fun getChannelsPage(
         playlistId: String,
         category: String? = null,
@@ -432,16 +516,23 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
         val urlIdx = cursor.getColumnIndexOrThrow(COL_C_STREAM_URL)
         val favIdx = cursor.getColumnIndexOrThrow(COL_C_IS_FAVORITE)
 
+        val playlistIdPool = HashMap<String, String>(4)
+        val playlistNamePool = HashMap<String, String>(4)
+        val groupPool = HashMap<String, String>(32)
+
         while (cursor.moveToNext()) {
+            val rawPid = cursor.getString(pIdIdx)
+            val rawPName = cursor.getString(pNameIdx)
+            val rawGroup = cursor.getString(groupIdx)
             outList.add(
                 Channel(
                     id = cursor.getString(idIdx),
-                    playlistId = cursor.getString(pIdIdx),
-                    playlistName = cursor.getString(pNameIdx),
+                    playlistId = playlistIdPool.getOrPut(rawPid) { rawPid },
+                    playlistName = playlistNamePool.getOrPut(rawPName) { rawPName },
                     channelNumber = cursor.getInt(noIdx),
                     name = cursor.getString(nameIdx),
                     logoUrl = cursor.getString(logoIdx),
-                    groupTitle = cursor.getString(groupIdx),
+                    groupTitle = if (rawGroup.isEmpty()) "" else groupPool.getOrPut(rawGroup) { rawGroup },
                     streamUrl = cursor.getString(urlIdx),
                     isFavorite = cursor.getInt(favIdx) == 1
                 )

@@ -8,17 +8,38 @@ import java.io.InputStreamReader
 object M3uParser {
 
     /**
-     * Zero-regex high-throughput M3U / M3U8 parser tuned for 40,000+ channel playlists.
-     * Supports quoted ("..."), single-quoted ('...'), and unquoted attributes,
-     * as well as tvg-logo, logo, tvg_logo, // protocol-relative URLs, and http:// URLs.
+     * Parses M3U into a single list (useful for small playlists and tests).
+     * For 40,000+ channel imports on low-RAM devices, prefer [parseStreaming].
      */
     fun parse(inputStream: InputStream, playlistId: String, playlistName: String): List<Channel> {
-        val reader = BufferedReader(InputStreamReader(inputStream, Charsets.UTF_8), 64 * 1024)
-        val channels = ArrayList<Channel>(2048)
+        val all = ArrayList<Channel>(512)
+        parseStreaming(inputStream, playlistId, playlistName, batchSize = 1000) { batch ->
+            all.addAll(batch)
+        }
+        return all
+    }
+
+    /**
+     * Low-memory streaming M3U / M3U8 parser tuned for 1GB RAM Android TV sticks.
+     * Emits channels in fixed batches so peak heap stays under ~1MB even for 40,000+ channels.
+     * Returns total parsed channel count.
+     */
+    fun parseStreaming(
+        inputStream: InputStream,
+        playlistId: String,
+        playlistName: String,
+        batchSize: Int = 1000,
+        onBatch: (List<Channel>) -> Unit
+    ): Int {
+        val reader = BufferedReader(InputStreamReader(inputStream, Charsets.UTF_8), 32 * 1024)
+        val batch = ArrayList<Channel>(batchSize)
+        // Deduplicate repeated group-title strings across thousands of channels
+        val groupPool = HashMap<String, String>(64)
 
         var currentExtInf: String? = null
         var currentGroupOverride: String? = null
         var sequentialNumber = 1
+        var totalCount = 0
 
         reader.use { br ->
             while (true) {
@@ -48,9 +69,14 @@ object M3uParser {
                         ?: extractAttribute(extInf, "tvg_logo")
                     val logoUrl = normalizeLogoUrl(rawLogo)
 
-                    val groupTitle = (extractAttribute(extInf, "group-title")
+                    val rawGroup = (extractAttribute(extInf, "group-title")
                         ?: currentGroupOverride
                         ?: "").trim()
+                    val groupTitle = if (rawGroup.isEmpty()) {
+                        ""
+                    } else {
+                        groupPool.getOrPut(rawGroup) { rawGroup }
+                    }
 
                     var channelNumber = sequentialNumber
                     extractAttribute(extInf, "tvg-chno")?.toIntOrNull()?.let {
@@ -59,7 +85,7 @@ object M3uParser {
 
                     val id = "${playlistId}_${sequentialNumber}_${streamUrl.hashCode()}"
 
-                    channels.add(
+                    batch.add(
                         Channel(
                             id = id,
                             playlistId = playlistId,
@@ -73,24 +99,34 @@ object M3uParser {
                         )
                     )
 
+                    if (batch.size >= batchSize) {
+                        onBatch(batch)
+                        batch.clear()
+                    }
+
                     currentExtInf = null
                     currentGroupOverride = null
                     sequentialNumber++
+                    totalCount++
                 }
             }
         }
 
-        return channels
+        if (batch.isNotEmpty()) {
+            onBatch(batch)
+            batch.clear()
+        }
+
+        return totalCount
     }
 
     private fun extractChannelTitle(extInf: String): String {
         if (extInf.isEmpty()) return ""
-        // Find the last comma outside quotes so commas inside tvg-name="..." don't split the title
         var inDoubleQuotes = false
         var inSingleQuotes = false
         var lastComma = -1
         for (i in extInf.indices) {
-            when (val ch = extInf[i]) {
+            when (extInf[i]) {
                 '"' -> if (!inSingleQuotes) inDoubleQuotes = !inDoubleQuotes
                 '\'' -> if (!inDoubleQuotes) inSingleQuotes = !inSingleQuotes
                 ',' -> if (!inDoubleQuotes && !inSingleQuotes) lastComma = i
@@ -112,7 +148,6 @@ object M3uParser {
             val found = extInf.indexOf(key, idx, ignoreCase = true)
             if (found == -1) return null
 
-            // Check word boundary before key (whitespace, comma, or colon)
             val validBefore = found == 0 ||
                 extInf[found - 1].isWhitespace() ||
                 extInf[found - 1] == ',' ||

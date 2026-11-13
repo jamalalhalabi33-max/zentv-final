@@ -89,6 +89,11 @@ class PagedChannelAdapter(
         }
     }
 
+    override fun onViewRecycled(holder: ChannelViewHolder) {
+        super.onViewRecycled(holder)
+        holder.recycle()
+    }
+
     inner class ChannelViewHolder(itemView: View) : RecyclerView.ViewHolder(itemView) {
         private val cardRoot: View = itemView.findViewById(R.id.channel_card_root)
         private val tvNumber: TextView = itemView.findViewById(R.id.tv_channel_number)
@@ -169,6 +174,11 @@ class PagedChannelAdapter(
                 ivFavStar.setImageResource(R.drawable.ic_star_outline)
                 ivFavStar.visibility = View.GONE
             }
+        }
+
+        fun recycle() {
+            boundChannel = null
+            TvImageLoader.get(itemView.context).clear(ivLogo)
         }
     }
 }
