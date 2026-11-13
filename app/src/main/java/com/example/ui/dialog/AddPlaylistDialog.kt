@@ -29,11 +29,11 @@ class AddPlaylistDialog(
         val btnCancel: Button = view.findViewById(R.id.btn_dialog_cancel)
         val btnAddUrl: Button = view.findViewById(R.id.btn_dialog_add_url)
 
-        FocusUtils.applyFocusHighlight(btnBrowse, scale = 1.04f, elevationDp = 4f)
+        FocusUtils.applyFocusHighlight(btnBrowse, scale = 1.0f, elevationDp = 2f)
         FocusUtils.applyPressFeedback(btnBrowse)
-        FocusUtils.applyFocusHighlight(btnCancel, scale = 1.04f, elevationDp = 4f)
+        FocusUtils.applyFocusHighlight(btnCancel, scale = 1.0f, elevationDp = 2f)
         FocusUtils.applyPressFeedback(btnCancel)
-        FocusUtils.applyFocusHighlight(btnAddUrl, scale = 1.04f, elevationDp = 4f)
+        FocusUtils.applyFocusHighlight(btnAddUrl, scale = 1.0f, elevationDp = 2f)
         FocusUtils.applyPressFeedback(btnAddUrl)
 
         btnCancel.setOnClickListener { dialog.dismiss() }

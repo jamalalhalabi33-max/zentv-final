@@ -55,10 +55,10 @@ class FilePickerDialog(
         val btnStorage: Button = view.findViewById(R.id.btn_quick_storage)
         val btnCancel: Button = view.findViewById(R.id.btn_picker_cancel)
 
-        FocusUtils.applyFocusHighlight(btnUp, scale = 1.05f)
-        FocusUtils.applyFocusHighlight(btnDownloads, scale = 1.05f)
-        FocusUtils.applyFocusHighlight(btnStorage, scale = 1.05f)
-        FocusUtils.applyFocusHighlight(btnCancel, scale = 1.05f)
+        FocusUtils.applyFocusHighlight(btnUp, scale = 1.0f, elevationDp = 2f)
+        FocusUtils.applyFocusHighlight(btnDownloads, scale = 1.0f, elevationDp = 2f)
+        FocusUtils.applyFocusHighlight(btnStorage, scale = 1.0f, elevationDp = 2f)
+        FocusUtils.applyFocusHighlight(btnCancel, scale = 1.0f, elevationDp = 2f)
 
         btnCancel.setOnClickListener { dialog.dismiss() }
 

@@ -3,12 +3,12 @@
     <!-- The Obsidian Gold: Award-Winning Dark Theme Palette 1:1 -->
     <!-- Background (Deep Charcoal): #121212 -->
     <color name="zen_bg">#121212</color>
-    <color name="zen_bg_rail">#0E0E0E</color>
+    <color name="zen_bg_rail">#1C1A17</color>
     <color name="zen_bg_card">#1E1E1E</color>
     <color name="zen_bg_card_focused">#2A2A2A</color>
     <color name="zen_bg_card_active">#333333</color>
     <color name="zen_border">#2C2C2C</color>
-    <color name="zen_border_subtle">#222222</color>
+    <color name="zen_border_subtle">#2B2823</color>
 
     <!-- Primary Text (Warm Cream): #F4F1EA -->
     <color name="zen_text_primary">#F4F1EA</color>
@@ -29,6 +29,6 @@
     <!-- Utility colors -->
     <color name="zen_danger">#E05353</color>
     <color name="zen_danger_surface">#2D1818</color>
-    <color name="zen_input_bg">#181818</color>
-    <color name="zen_input_bg_focused">#222222</color>
+    <color name="zen_input_bg">#131210</color>
+    <color name="zen_input_bg_focused">#24211D</color>
 </resources>

@@ -6,6 +6,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.ImageView
 import android.widget.TextView
+import androidx.recyclerview.widget.ListAdapter
 import androidx.recyclerview.widget.RecyclerView
 import com.example.R
 import com.example.data.image.TvImageLoader
@@ -15,20 +16,12 @@ import com.example.ui.util.FocusUtils
 class ChannelAdapter(
     private val onChannelClick: (Channel) -> Unit,
     private val onChannelToggleFavorite: (Channel, Int) -> Unit
-) : RecyclerView.Adapter<ChannelAdapter.ChannelViewHolder>() {
-
-    private val items = mutableListOf<Channel>()
-
-    fun submitList(newList: List<Channel>) {
-        items.clear()
-        items.addAll(newList)
-        notifyDataSetChanged()
-    }
+) : ListAdapter<Channel, ChannelAdapter.ChannelViewHolder>(PagedChannelAdapter.CHANNEL_DIFF) {
 
     fun updateFavorite(position: Int, isFav: Boolean) {
-        if (position in 0 until items.size) {
-            items[position].isFavorite = isFav
-            notifyItemChanged(position)
+        if (position in 0 until itemCount) {
+            getItem(position).isFavorite = isFav
+            notifyItemChanged(position, PagedChannelAdapter.PAYLOAD_FAVORITE)
         }
     }
 
@@ -38,10 +31,20 @@ class ChannelAdapter(
     }
 
     override fun onBindViewHolder(holder: ChannelViewHolder, position: Int) {
-        holder.bind(items[position])
+        holder.bind(getItem(position))
     }
 
-    override fun getItemCount(): Int = items.size
+    override fun onBindViewHolder(
+        holder: ChannelViewHolder,
+        position: Int,
+        payloads: MutableList<Any>
+    ) {
+        if (payloads.contains(PagedChannelAdapter.PAYLOAD_FAVORITE)) {
+            holder.bindFavoriteState(getItem(position).isFavorite)
+        } else {
+            super.onBindViewHolder(holder, position, payloads)
+        }
+    }
 
     inner class ChannelViewHolder(itemView: View) : RecyclerView.ViewHolder(itemView) {
         private val cardRoot: View = itemView.findViewById(R.id.channel_card_root)
@@ -51,71 +54,38 @@ class ChannelAdapter(
         private val tvSub: TextView = itemView.findViewById(R.id.tv_channel_sub)
         private val ivFavStar: ImageView = itemView.findViewById(R.id.iv_fav_star)
 
+        private var boundChannel: Channel? = null
+
         init {
             FocusUtils.applyFocusHighlight(cardRoot, scale = 1.0f, elevationDp = 4f)
             FocusUtils.applyPressFeedback(cardRoot)
             cardRoot.isFocusable = true
             cardRoot.isClickable = true
             cardRoot.isLongClickable = true
-        }
 
-        fun bind(channel: Channel) {
-            tvNumber.text = channel.channelNumber.toString()
-            tvName.text = channel.name
-            val subText = if (channel.groupTitle.isNotEmpty()) {
-                channel.groupTitle
-            } else {
-                channel.playlistName
-            }
-            tvSub.text = subText
-
-            // Favorite visual state with gold glow and tactile star
-            if (channel.isFavorite) {
-                cardRoot.setBackgroundResource(R.drawable.bg_card_channel_fav)
-                ivFavStar.setImageResource(R.drawable.ic_star_filled)
-                ivFavStar.visibility = View.VISIBLE
-            } else {
-                cardRoot.setBackgroundResource(R.drawable.bg_card_channel)
-                ivFavStar.setImageResource(R.drawable.ic_star_outline)
-                ivFavStar.visibility = View.GONE
-            }
-
-            // Asynchronously load logo
-            TvImageLoader.get(itemView.context).load(ivLogo, channel.logoUrl)
-
-            // Short click -> tactile squish + launch playback
             cardRoot.setOnClickListener {
-                cardRoot.animate()
-                    .scaleX(0.97f)
-                    .scaleY(0.97f)
-                    .setDuration(70L)
-                    .withEndAction {
-                        cardRoot.animate().scaleX(1.0f).scaleY(1.0f).setDuration(80L).start()
-                        onChannelClick(channel)
-                    }
-                    .start()
+                boundChannel?.let(onChannelClick)
             }
 
-            // Direct star tap (with joyful spring burst animation!)
             ivFavStar.setOnClickListener {
+                val ch = boundChannel ?: return@setOnClickListener
                 val pos = bindingAdapterPosition
                 if (pos != RecyclerView.NO_POSITION) {
                     FocusUtils.animateFavoriteStar(ivFavStar)
-                    onChannelToggleFavorite(channel, pos)
+                    onChannelToggleFavorite(ch, pos)
                 }
             }
 
-            // Touch / Mouse Long Press
             cardRoot.setOnLongClickListener {
+                val ch = boundChannel ?: return@setOnLongClickListener true
                 val pos = bindingAdapterPosition
                 if (pos != RecyclerView.NO_POSITION) {
                     FocusUtils.animateFavoriteStar(ivFavStar)
-                    onChannelToggleFavorite(channel, pos)
+                    onChannelToggleFavorite(ch, pos)
                 }
                 true
             }
 
-            // TV Remote D-Pad Center / Enter Key Long Press
             cardRoot.setOnKeyListener { _, keyCode, event ->
                 if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER) {
                     if (event.action == KeyEvent.ACTION_DOWN) {
@@ -123,15 +93,38 @@ class ChannelAdapter(
                             event.startTracking()
                         }
                     } else if (event.action == KeyEvent.ACTION_UP && event.isLongPress) {
+                        val ch = boundChannel ?: return@setOnKeyListener true
                         val pos = bindingAdapterPosition
                         if (pos != RecyclerView.NO_POSITION) {
                             FocusUtils.animateFavoriteStar(ivFavStar)
-                            onChannelToggleFavorite(channel, pos)
+                            onChannelToggleFavorite(ch, pos)
                         }
                         return@setOnKeyListener true
                     }
                 }
                 false
+            }
+        }
+
+        fun bind(channel: Channel) {
+            boundChannel = channel
+            tvNumber.text = channel.channelNumber.toString()
+            tvName.text = channel.name
+            tvSub.text = channel.groupTitle.ifEmpty { channel.playlistName }
+
+            bindFavoriteState(channel.isFavorite)
+            TvImageLoader.get(itemView.context).load(ivLogo, channel.logoUrl)
+        }
+
+        fun bindFavoriteState(isFavorite: Boolean) {
+            if (isFavorite) {
+                cardRoot.setBackgroundResource(R.drawable.bg_card_channel_fav)
+                ivFavStar.setImageResource(R.drawable.ic_star_filled)
+                ivFavStar.visibility = View.VISIBLE
+            } else {
+                cardRoot.setBackgroundResource(R.drawable.bg_card_channel)
+                ivFavStar.setImageResource(R.drawable.ic_star_outline)
+                ivFavStar.visibility = View.GONE
             }
         }
     }

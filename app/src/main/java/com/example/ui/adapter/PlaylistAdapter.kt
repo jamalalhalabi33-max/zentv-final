@@ -6,6 +6,8 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.ImageButton
 import android.widget.TextView
+import androidx.recyclerview.widget.DiffUtil
+import androidx.recyclerview.widget.ListAdapter
 import androidx.recyclerview.widget.RecyclerView
 import com.example.R
 import com.example.data.model.Playlist
@@ -15,14 +17,16 @@ class PlaylistAdapter(
     private val onPlaylistClick: (Playlist) -> Unit,
     private val onPlaylistDelete: (Playlist) -> Unit,
     private val onPlaylistRename: (Playlist) -> Unit
-) : RecyclerView.Adapter<PlaylistAdapter.PlaylistViewHolder>() {
+) : ListAdapter<Playlist, PlaylistAdapter.PlaylistViewHolder>(PLAYLIST_DIFF) {
 
-    private val items = mutableListOf<Playlist>()
+    companion object {
+        private val PLAYLIST_DIFF = object : DiffUtil.ItemCallback<Playlist>() {
+            override fun areItemsTheSame(oldItem: Playlist, newItem: Playlist): Boolean =
+                oldItem.id == newItem.id
 
-    fun submitList(newList: List<Playlist>) {
-        items.clear()
-        items.addAll(newList)
-        notifyDataSetChanged()
+            override fun areContentsTheSame(oldItem: Playlist, newItem: Playlist): Boolean =
+                oldItem == newItem
+        }
     }
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): PlaylistViewHolder {
@@ -31,10 +35,8 @@ class PlaylistAdapter(
     }
 
     override fun onBindViewHolder(holder: PlaylistViewHolder, position: Int) {
-        holder.bind(items[position])
+        holder.bind(getItem(position))
     }
-
-    override fun getItemCount(): Int = items.size
 
     inner class PlaylistViewHolder(itemView: View) : RecyclerView.ViewHolder(itemView) {
         private val tvName: TextView = itemView.findViewById(R.id.tv_playlist_name)
@@ -42,35 +44,29 @@ class PlaylistAdapter(
         private val tvCount: TextView = itemView.findViewById(R.id.tv_playlist_count)
         private val btnDelete: ImageButton = itemView.findViewById(R.id.btn_delete_playlist)
 
+        private var boundPlaylist: Playlist? = null
+
         init {
             FocusUtils.applyFocusHighlight(itemView, scale = 1.0f, elevationDp = 4f)
             FocusUtils.applyPressFeedback(itemView)
             FocusUtils.applyFocusHighlight(btnDelete, scale = 1.0f, elevationDp = 2f)
             FocusUtils.applyPressFeedback(btnDelete)
-        }
-
-        fun bind(playlist: Playlist) {
-            tvName.text = playlist.name
-            tvSub.text = "${playlist.sourceType}: ${playlist.sourcePath}"
-            tvCount.text = "${playlist.channelCount} CH"
 
             itemView.setOnClickListener {
-                onPlaylistClick(playlist)
+                boundPlaylist?.let(onPlaylistClick)
             }
 
-            // Long click to rename playlist
             itemView.setOnLongClickListener {
-                onPlaylistRename(playlist)
+                boundPlaylist?.let(onPlaylistRename)
                 true
             }
 
-            // Remote D-Pad Center long press to rename
             itemView.setOnKeyListener { _, keyCode, event ->
                 if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER) {
                     if (event.action == KeyEvent.ACTION_DOWN) {
                         if (event.repeatCount == 0) event.startTracking()
                     } else if (event.action == KeyEvent.ACTION_UP && event.isLongPress) {
-                        onPlaylistRename(playlist)
+                        boundPlaylist?.let(onPlaylistRename)
                         return@setOnKeyListener true
                     }
                 }
@@ -78,8 +74,15 @@ class PlaylistAdapter(
             }
 
             btnDelete.setOnClickListener {
-                onPlaylistDelete(playlist)
+                boundPlaylist?.let(onPlaylistDelete)
             }
+        }
+
+        fun bind(playlist: Playlist) {
+            boundPlaylist = playlist
+            tvName.text = playlist.name
+            tvSub.text = "${playlist.sourceType} • Hold OK to rename"
+            tvCount.text = "${playlist.channelCount} CH"
         }
     }
 }

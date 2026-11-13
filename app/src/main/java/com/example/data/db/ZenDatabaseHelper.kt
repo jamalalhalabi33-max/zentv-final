@@ -13,7 +13,7 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
 
     companion object {
         private const val DATABASE_NAME = "zentv.db"
-        private const val DATABASE_VERSION = 1
+        private const val DATABASE_VERSION = 2
 
         private const val TABLE_PLAYLISTS = "playlists"
         private const val TABLE_CHANNELS = "channels"
@@ -43,6 +43,17 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
                 instance ?: ZenDatabaseHelper(context.applicationContext).also { instance = it }
             }
         }
+    }
+
+    override fun onConfigure(db: SQLiteDatabase) {
+        super.onConfigure(db)
+        // Enable Write-Ahead Logging for lock-free concurrent reads and blazing fast bulk inserts
+        db.enableWriteAheadLogging()
+        try {
+            db.rawQuery("PRAGMA synchronous = NORMAL", null).close()
+            db.rawQuery("PRAGMA temp_store = MEMORY", null).close()
+            db.rawQuery("PRAGMA cache_size = -8000", null).close()
+        } catch (_: Exception) {}
     }
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -75,22 +86,30 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
             """.trimIndent()
         )
 
-        db.execSQL("CREATE INDEX idx_c_playlist ON $TABLE_CHANNELS ($COL_C_PLAYLIST_ID, $COL_C_CHANNEL_NUMBER)")
-        db.execSQL("CREATE INDEX idx_c_playlist_group ON $TABLE_CHANNELS ($COL_C_PLAYLIST_ID, $COL_C_GROUP_TITLE)")
-        db.execSQL("CREATE INDEX idx_c_fav_order ON $TABLE_CHANNELS ($COL_C_IS_FAVORITE, $COL_C_CHANNEL_NUMBER)")
+        createIndexes(db)
+    }
+
+    private fun createIndexes(db: SQLiteDatabase) {
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_c_playlist ON $TABLE_CHANNELS ($COL_C_PLAYLIST_ID, $COL_C_CHANNEL_NUMBER)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_c_playlist_group_num ON $TABLE_CHANNELS ($COL_C_PLAYLIST_ID, $COL_C_GROUP_TITLE, $COL_C_CHANNEL_NUMBER)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_c_playlist_name ON $TABLE_CHANNELS ($COL_C_PLAYLIST_ID, $COL_C_NAME)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_c_fav_order ON $TABLE_CHANNELS ($COL_C_IS_FAVORITE, $COL_C_CHANNEL_NUMBER)")
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        db.execSQL("DROP TABLE IF EXISTS $TABLE_CHANNELS")
-        db.execSQL("DROP TABLE IF EXISTS $TABLE_PLAYLISTS")
-        onCreate(db)
+        if (oldVersion < 2) {
+            createIndexes(db)
+        } else {
+            db.execSQL("DROP TABLE IF EXISTS $TABLE_CHANNELS")
+            db.execSQL("DROP TABLE IF EXISTS $TABLE_PLAYLISTS")
+            onCreate(db)
+        }
     }
 
     fun insertPlaylist(playlist: Playlist, channels: List<Channel>) {
         val db = writableDatabase
         db.beginTransaction()
         try {
-            // Insert or replace playlist record
             val cv = ContentValues().apply {
                 put(COL_P_ID, playlist.id)
                 put(COL_P_NAME, playlist.name)
@@ -101,7 +120,6 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
             }
             db.insertWithOnConflict(TABLE_PLAYLISTS, null, cv, SQLiteDatabase.CONFLICT_REPLACE)
 
-            // Remove existing channels for this playlist if re-importing
             db.delete(TABLE_CHANNELS, "$COL_C_PLAYLIST_ID = ?", arrayOf(playlist.id))
 
             val sql = """
@@ -230,6 +248,82 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
         return list
     }
 
+    fun getChannelCount(
+        playlistId: String,
+        category: String? = null,
+        searchQuery: String? = null
+    ): Int {
+        val db = readableDatabase
+        val selection = StringBuilder("$COL_C_PLAYLIST_ID = ?")
+        val args = mutableListOf(playlistId)
+
+        if (!category.isNullOrEmpty()) {
+            selection.append(" AND $COL_C_GROUP_TITLE = ?")
+            args.add(category)
+        }
+
+        if (!searchQuery.isNullOrBlank()) {
+            selection.append(" AND ($COL_C_NAME LIKE ? OR CAST($COL_C_CHANNEL_NUMBER AS TEXT) LIKE ?)")
+            val pattern = "%${searchQuery.trim()}%"
+            args.add(pattern)
+            args.add(pattern)
+        }
+
+        val cursor = db.rawQuery(
+            "SELECT COUNT(*) FROM $TABLE_CHANNELS WHERE $selection",
+            args.toTypedArray()
+        )
+        cursor.use {
+            return if (it.moveToFirst()) it.getInt(0) else 0
+        }
+    }
+
+    /**
+     * Paged SQLite query designed for 40,000+ channel playlists.
+     * Fetches only [limit] rows at [offset] using composite covering indexes.
+     */
+    fun getChannelsPage(
+        playlistId: String,
+        category: String? = null,
+        searchQuery: String? = null,
+        limit: Int,
+        offset: Int
+    ): List<Channel> {
+        val list = ArrayList<Channel>(limit)
+        val db = readableDatabase
+
+        val selection = StringBuilder("$COL_C_PLAYLIST_ID = ?")
+        val args = mutableListOf(playlistId)
+
+        if (!category.isNullOrEmpty()) {
+            selection.append(" AND $COL_C_GROUP_TITLE = ?")
+            args.add(category)
+        }
+
+        if (!searchQuery.isNullOrBlank()) {
+            selection.append(" AND ($COL_C_NAME LIKE ? OR CAST($COL_C_CHANNEL_NUMBER AS TEXT) LIKE ?)")
+            val pattern = "%${searchQuery.trim()}%"
+            args.add(pattern)
+            args.add(pattern)
+        }
+
+        val cursor = db.query(
+            TABLE_CHANNELS,
+            null,
+            selection.toString(),
+            args.toTypedArray(),
+            null,
+            null,
+            "$COL_C_CHANNEL_NUMBER ASC",
+            "$offset, $limit"
+        )
+
+        cursor.use { c ->
+            readChannelsFromCursor(c, list)
+        }
+        return list
+    }
+
     fun getChannels(
         playlistId: String,
         category: String? = null,
@@ -272,7 +366,6 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
     fun getFavorites(): List<Channel> {
         val list = mutableListOf<Channel>()
         val db = readableDatabase
-        // Combines favorites from all playlists, preserves original playlist channel numbers and ordering
         val cursor = db.query(
             TABLE_CHANNELS,
             null,

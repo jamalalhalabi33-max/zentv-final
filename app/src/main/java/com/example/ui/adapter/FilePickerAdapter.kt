@@ -39,7 +39,7 @@ class FilePickerAdapter(
         private val tvSub: TextView = itemView.findViewById(R.id.tv_file_sub)
 
         init {
-            FocusUtils.applyFocusHighlight(itemView, scale = 1.025f, elevationDp = 8f)
+            FocusUtils.applyFocusHighlight(itemView, scale = 1.0f, elevationDp = 2f)
         }
 
         fun bind(file: File) {

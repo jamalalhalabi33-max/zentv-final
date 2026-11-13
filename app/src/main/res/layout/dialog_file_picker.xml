@@ -24,9 +24,10 @@
             android:layout_height="wrap_content"
             android:layout_marginStart="10dp"
             android:layout_weight="1"
+            android:fontFamily="@font/unbounded"
             android:text="Select File"
             android:textColor="@color/zen_text_primary"
-            android:textSize="18sp"
+            android:textSize="17sp"
             android:textStyle="bold" />
 
         <Button
