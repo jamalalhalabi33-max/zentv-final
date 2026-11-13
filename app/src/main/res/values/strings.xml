@@ -16,6 +16,10 @@
     <string name="settings_player_desc">External player for playback</string>
     <string name="favorited_toast">Added to favorites</string>
     <string name="unfavorited_toast">Removed from favorites</string>
+    <string name="category_favorited_toast">Added category to favorites</string>
+    <string name="category_unfavorited_toast">Removed category from favorites</string>
+    <string name="favorites_categories_header">Favorite Categories</string>
+    <string name="favorites_channels_header">Favorite Channels</string>
     <string name="error_playback">No video player found</string>
     <string name="error_url_download">Download failed</string>
     <string name="error_file_read">Read failed</string>

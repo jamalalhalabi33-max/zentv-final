@@ -37,7 +37,6 @@ class PagedChannelAdapter(
                 if (oldItem.isFavorite != newItem.isFavorite &&
                     oldItem.name == newItem.name &&
                     oldItem.logoUrl == newItem.logoUrl &&
-                    oldItem.channelNumber == newItem.channelNumber &&
                     oldItem.groupTitle == newItem.groupTitle
                 ) {
                     return PAYLOAD_FAVORITE
@@ -96,10 +95,8 @@ class PagedChannelAdapter(
 
     inner class ChannelViewHolder(itemView: View) : RecyclerView.ViewHolder(itemView) {
         private val cardRoot: View = itemView.findViewById(R.id.channel_card_root)
-        private val tvNumber: TextView = itemView.findViewById(R.id.tv_channel_number)
         private val ivLogo: ImageView = itemView.findViewById(R.id.iv_channel_logo)
         private val tvName: TextView = itemView.findViewById(R.id.tv_channel_name)
-        private val tvSub: TextView = itemView.findViewById(R.id.tv_channel_sub)
         private val ivFavStar: ImageView = itemView.findViewById(R.id.iv_fav_star)
 
         private var boundChannel: Channel? = null
@@ -156,9 +153,7 @@ class PagedChannelAdapter(
 
         fun bind(channel: Channel) {
             boundChannel = channel
-            tvNumber.text = channel.channelNumber.toString()
             tvName.text = channel.name
-            tvSub.text = channel.groupTitle.ifEmpty { channel.playlistName }
 
             bindFavoriteState(channel.isFavorite)
             TvImageLoader.get(itemView.context).load(ivLogo, channel.logoUrl)

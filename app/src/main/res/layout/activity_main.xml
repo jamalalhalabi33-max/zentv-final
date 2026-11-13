@@ -449,7 +449,7 @@
                         android:layout_marginTop="6dp"
                         android:gravity="center"
                         android:maxWidth="360dp"
-                        android:text="Press and hold OK on your remote (or tap the star) on any channel to keep it here."
+                        android:text="Press and hold OK on your remote on any channel or category (or tap a channel star) to keep it here."
                         android:textColor="@color/zen_text_secondary"
                         android:textSize="13sp" />
                 </LinearLayout>

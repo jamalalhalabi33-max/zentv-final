@@ -29,7 +29,6 @@ class ExampleRobolectricTest {
                 id = "${playlistId}_$i",
                 playlistId = playlistId,
                 playlistName = "Test Large",
-                channelNumber = i,
                 name = "Channel $i Ultra HD",
                 logoUrl = "http://cdn.example.com/$i.png",
                 groupTitle = if (i % 2 == 0) "Sports" else "",
@@ -46,8 +45,8 @@ class ExampleRobolectricTest {
         val page2 = db.getChannelsPage(playlistId, null, null, limit = 60, offset = 60)
         assertEquals(60, page1.size)
         assertEquals(60, page2.size)
-        assertEquals(1, page1.first().channelNumber)
-        assertEquals(61, page2.first().channelNumber)
+        assertEquals("Channel 1 Ultra HD", page1.first().name)
+        assertEquals("Channel 61 Ultra HD", page2.first().name)
     }
 
     @Test
@@ -72,5 +71,42 @@ class ExampleRobolectricTest {
         val firstPage = db.getChannelsPage("stream_test_pl", "Movies", null, limit = 30, offset = 0)
         assertEquals(30, firstPage.size)
         assertEquals("Movies", firstPage.first().groupTitle)
+    }
+
+    @Test
+    fun `favorite categories toggle and cleanup on playlist delete`() {
+        val db = ZenDatabaseHelper.getInstance(ApplicationProvider.getApplicationContext())
+        val playlist = Playlist("fav_cat_pl", "My IPTV", "URL", "http://example.com/list.m3u", 100)
+        db.insertPlaylist(playlist, emptyList())
+
+        val added = db.toggleFavoriteCategory(
+            playlistId = playlist.id,
+            playlistName = playlist.name,
+            categoryName = "Sports",
+            isAllChannels = false,
+            channelCount = 42
+        )
+        assertTrue(added)
+        val favCategories = db.getFavoriteCategories()
+        assertTrue(favCategories.any { it.playlistId == playlist.id && it.categoryName == "Sports" })
+        val ids = db.getFavoriteCategoryIds(playlist.id)
+        assertTrue(ids.contains(db.buildFavoriteCategoryId(playlist.id, "Sports", false)))
+
+        db.renamePlaylist(playlist.id, "Renamed IPTV")
+        assertEquals("Renamed IPTV", db.getFavoriteCategories().first { it.playlistId == playlist.id }.playlistName)
+
+        val removed = db.toggleFavoriteCategory(
+            playlistId = playlist.id,
+            playlistName = "Renamed IPTV",
+            categoryName = "Sports",
+            isAllChannels = false,
+            channelCount = 42
+        )
+        assertFalse(removed)
+        assertTrue(db.getFavoriteCategoryIds(playlist.id).isEmpty())
+
+        db.toggleFavoriteCategory(playlist.id, "Renamed IPTV", "", true, 100)
+        db.deletePlaylist(playlist.id)
+        assertTrue(db.getFavoriteCategoryIds(playlist.id).isEmpty())
     }
 }

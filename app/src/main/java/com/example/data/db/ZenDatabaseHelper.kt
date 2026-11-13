@@ -7,6 +7,7 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import com.example.data.model.CategorySummary
 import com.example.data.model.Channel
+import com.example.data.model.FavoriteCategory
 import com.example.data.model.Playlist
 import com.example.data.parser.M3uParser
 import java.io.InputStream
@@ -15,10 +16,11 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
 
     companion object {
         private const val DATABASE_NAME = "zentv.db"
-        private const val DATABASE_VERSION = 2
+        private const val DATABASE_VERSION = 3
 
         private const val TABLE_PLAYLISTS = "playlists"
         private const val TABLE_CHANNELS = "channels"
+        private const val TABLE_FAVORITE_CATEGORIES = "favorite_categories"
 
         private const val COL_P_ID = "id"
         private const val COL_P_NAME = "name"
@@ -36,6 +38,14 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
         private const val COL_C_GROUP_TITLE = "group_title"
         private const val COL_C_STREAM_URL = "stream_url"
         private const val COL_C_IS_FAVORITE = "is_favorite"
+
+        private const val COL_FC_ID = "id"
+        private const val COL_FC_PLAYLIST_ID = "playlist_id"
+        private const val COL_FC_PLAYLIST_NAME = "playlist_name"
+        private const val COL_FC_CATEGORY_NAME = "category_name"
+        private const val COL_FC_IS_ALL_CHANNELS = "is_all_channels"
+        private const val COL_FC_CHANNEL_COUNT = "channel_count"
+        private const val COL_FC_CREATED_AT = "created_at"
 
         @Volatile
         private var instance: ZenDatabaseHelper? = null
@@ -89,6 +99,7 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
         )
 
         createIndexes(db)
+        createFavoriteCategoriesTable(db)
     }
 
     private fun createIndexes(db: SQLiteDatabase) {
@@ -98,13 +109,29 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_c_fav_order ON $TABLE_CHANNELS ($COL_C_IS_FAVORITE, $COL_C_CHANNEL_NUMBER)")
     }
 
+    private fun createFavoriteCategoriesTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS $TABLE_FAVORITE_CATEGORIES (
+                $COL_FC_ID TEXT PRIMARY KEY,
+                $COL_FC_PLAYLIST_ID TEXT NOT NULL,
+                $COL_FC_PLAYLIST_NAME TEXT NOT NULL,
+                $COL_FC_CATEGORY_NAME TEXT NOT NULL,
+                $COL_FC_IS_ALL_CHANNELS INTEGER NOT NULL DEFAULT 0,
+                $COL_FC_CHANNEL_COUNT INTEGER NOT NULL DEFAULT 0,
+                $COL_FC_CREATED_AT INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_fc_playlist ON $TABLE_FAVORITE_CATEGORIES ($COL_FC_PLAYLIST_ID)")
+    }
+
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) {
             createIndexes(db)
-        } else {
-            db.execSQL("DROP TABLE IF EXISTS $TABLE_CHANNELS")
-            db.execSQL("DROP TABLE IF EXISTS $TABLE_PLAYLISTS")
-            onCreate(db)
+        }
+        if (oldVersion < 3) {
+            createFavoriteCategoriesTable(db)
         }
     }
 
@@ -137,6 +164,7 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
 
             val statement = db.compileStatement(sql)
             try {
+                var rowOrder = 1L
                 totalInserted = M3uParser.parseStreaming(
                     inputStream = inputStream,
                     playlistId = playlistId,
@@ -148,7 +176,7 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
                         statement.bindString(1, ch.id)
                         statement.bindString(2, ch.playlistId)
                         statement.bindString(3, ch.playlistName)
-                        statement.bindLong(4, ch.channelNumber.toLong())
+                        statement.bindLong(4, rowOrder++)
                         statement.bindString(5, ch.name)
                         if (ch.logoUrl != null) {
                             statement.bindString(6, ch.logoUrl)
@@ -216,12 +244,13 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
 
             val statement = db.compileStatement(sql)
             try {
+                var rowOrder = 1L
                 for (ch in channels) {
                     statement.clearBindings()
                     statement.bindString(1, ch.id)
                     statement.bindString(2, ch.playlistId)
                     statement.bindString(3, ch.playlistName)
-                    statement.bindLong(4, ch.channelNumber.toLong())
+                    statement.bindLong(4, rowOrder++)
                     statement.bindString(5, ch.name)
                     if (ch.logoUrl != null) {
                         statement.bindString(6, ch.logoUrl)
@@ -285,6 +314,7 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
         try {
             db.delete(TABLE_CHANNELS, "$COL_C_PLAYLIST_ID = ?", arrayOf(playlistId))
             db.delete(TABLE_PLAYLISTS, "$COL_P_ID = ?", arrayOf(playlistId))
+            db.delete(TABLE_FAVORITE_CATEGORIES, "$COL_FC_PLAYLIST_ID = ?", arrayOf(playlistId))
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -306,6 +336,11 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
                 put(COL_C_PLAYLIST_NAME, trimmed)
             }
             db.update(TABLE_CHANNELS, cvCh, "$COL_C_PLAYLIST_ID = ?", arrayOf(playlistId))
+
+            val cvFc = ContentValues().apply {
+                put(COL_FC_PLAYLIST_NAME, trimmed)
+            }
+            db.update(TABLE_FAVORITE_CATEGORIES, cvFc, "$COL_FC_PLAYLIST_ID = ?", arrayOf(playlistId))
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -351,10 +386,8 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
         }
 
         if (!searchQuery.isNullOrBlank()) {
-            selection.append(" AND ($COL_C_NAME LIKE ? OR CAST($COL_C_CHANNEL_NUMBER AS TEXT) LIKE ?)")
-            val pattern = "%${searchQuery.trim()}%"
-            args.add(pattern)
-            args.add(pattern)
+            selection.append(" AND $COL_C_NAME LIKE ?")
+            args.add("%${searchQuery.trim()}%")
         }
 
         val cursor = db.rawQuery(
@@ -385,10 +418,8 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
         }
 
         if (!searchQuery.isNullOrBlank()) {
-            selection.append(" AND ($COL_C_NAME LIKE ? OR CAST($COL_C_CHANNEL_NUMBER AS TEXT) LIKE ?)")
-            val pattern = "%${searchQuery.trim()}%"
-            args.add(pattern)
-            args.add(pattern)
+            selection.append(" AND $COL_C_NAME LIKE ?")
+            args.add("%${searchQuery.trim()}%")
         }
 
         val cursor = db.query(
@@ -425,10 +456,8 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
         }
 
         if (!searchQuery.isNullOrBlank()) {
-            selection.append(" AND ($COL_C_NAME LIKE ? OR CAST($COL_C_CHANNEL_NUMBER AS TEXT) LIKE ?)")
-            val pattern = "%${searchQuery.trim()}%"
-            args.add(pattern)
-            args.add(pattern)
+            selection.append(" AND $COL_C_NAME LIKE ?")
+            args.add("%${searchQuery.trim()}%")
         }
 
         val cursor = db.query(
@@ -505,11 +534,122 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
         db.update(TABLE_CHANNELS, cv, "$COL_C_ID = ?", arrayOf(channelId))
     }
 
+    fun buildFavoriteCategoryId(playlistId: String, categoryName: String, isAllChannels: Boolean): String {
+        return if (isAllChannels) "${playlistId}::__ALL__" else "${playlistId}::$categoryName"
+    }
+
+    fun toggleFavoriteCategory(
+        playlistId: String,
+        playlistName: String,
+        categoryName: String,
+        isAllChannels: Boolean,
+        channelCount: Int
+    ): Boolean {
+        val id = buildFavoriteCategoryId(playlistId, categoryName, isAllChannels)
+        val db = writableDatabase
+        var isNowFavorite = false
+        db.beginTransaction()
+        try {
+            val cursor = db.query(
+                TABLE_FAVORITE_CATEGORIES,
+                arrayOf(COL_FC_ID),
+                "$COL_FC_ID = ?",
+                arrayOf(id),
+                null,
+                null,
+                null
+            )
+            val exists = cursor.use { it.moveToFirst() }
+            if (exists) {
+                db.delete(TABLE_FAVORITE_CATEGORIES, "$COL_FC_ID = ?", arrayOf(id))
+                isNowFavorite = false
+            } else {
+                val cv = ContentValues().apply {
+                    put(COL_FC_ID, id)
+                    put(COL_FC_PLAYLIST_ID, playlistId)
+                    put(COL_FC_PLAYLIST_NAME, playlistName)
+                    put(COL_FC_CATEGORY_NAME, if (isAllChannels) "" else categoryName)
+                    put(COL_FC_IS_ALL_CHANNELS, if (isAllChannels) 1 else 0)
+                    put(COL_FC_CHANNEL_COUNT, channelCount)
+                    put(COL_FC_CREATED_AT, System.currentTimeMillis())
+                }
+                db.insertWithOnConflict(TABLE_FAVORITE_CATEGORIES, null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+                isNowFavorite = true
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return isNowFavorite
+    }
+
+    fun removeFavoriteCategory(favoriteCategoryId: String) {
+        val db = writableDatabase
+        db.delete(TABLE_FAVORITE_CATEGORIES, "$COL_FC_ID = ?", arrayOf(favoriteCategoryId))
+    }
+
+    fun getFavoriteCategoryIds(playlistId: String): Set<String> {
+        val ids = HashSet<String>()
+        val db = readableDatabase
+        val cursor = db.query(
+            TABLE_FAVORITE_CATEGORIES,
+            arrayOf(COL_FC_ID),
+            "$COL_FC_PLAYLIST_ID = ?",
+            arrayOf(playlistId),
+            null,
+            null,
+            null
+        )
+        cursor.use {
+            while (it.moveToNext()) {
+                ids.add(it.getString(0))
+            }
+        }
+        return ids
+    }
+
+    fun getFavoriteCategories(): List<FavoriteCategory> {
+        val list = mutableListOf<FavoriteCategory>()
+        val db = readableDatabase
+        val cursor = db.query(
+            TABLE_FAVORITE_CATEGORIES,
+            null,
+            null,
+            null,
+            null,
+            null,
+            "$COL_FC_CREATED_AT DESC"
+        )
+        cursor.use {
+            val idIdx = it.getColumnIndexOrThrow(COL_FC_ID)
+            val pIdIdx = it.getColumnIndexOrThrow(COL_FC_PLAYLIST_ID)
+            val pNameIdx = it.getColumnIndexOrThrow(COL_FC_PLAYLIST_NAME)
+            val catIdx = it.getColumnIndexOrThrow(COL_FC_CATEGORY_NAME)
+            val allIdx = it.getColumnIndexOrThrow(COL_FC_IS_ALL_CHANNELS)
+            val countIdx = it.getColumnIndexOrThrow(COL_FC_CHANNEL_COUNT)
+            val timeIdx = it.getColumnIndexOrThrow(COL_FC_CREATED_AT)
+
+            while (it.moveToNext()) {
+                list.add(
+                    FavoriteCategory(
+                        id = it.getString(idIdx),
+                        playlistId = it.getString(pIdIdx),
+                        playlistName = it.getString(pNameIdx),
+                        categoryName = it.getString(catIdx),
+                        isAllChannels = it.getInt(allIdx) == 1,
+                        channelCount = it.getInt(countIdx),
+                        createdAt = it.getLong(timeIdx)
+                    )
+                )
+            }
+        }
+        return list
+    }
+
     private fun readChannelsFromCursor(cursor: Cursor, outList: MutableList<Channel>) {
         val idIdx = cursor.getColumnIndexOrThrow(COL_C_ID)
         val pIdIdx = cursor.getColumnIndexOrThrow(COL_C_PLAYLIST_ID)
         val pNameIdx = cursor.getColumnIndexOrThrow(COL_C_PLAYLIST_NAME)
-        val noIdx = cursor.getColumnIndexOrThrow(COL_C_CHANNEL_NUMBER)
         val nameIdx = cursor.getColumnIndexOrThrow(COL_C_NAME)
         val logoIdx = cursor.getColumnIndexOrThrow(COL_C_LOGO_URL)
         val groupIdx = cursor.getColumnIndexOrThrow(COL_C_GROUP_TITLE)
@@ -529,7 +669,6 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_N
                     id = cursor.getString(idIdx),
                     playlistId = playlistIdPool.getOrPut(rawPid) { rawPid },
                     playlistName = playlistNamePool.getOrPut(rawPName) { rawPName },
-                    channelNumber = cursor.getInt(noIdx),
                     name = cursor.getString(nameIdx),
                     logoUrl = cursor.getString(logoIdx),
                     groupTitle = if (rawGroup.isEmpty()) "" else groupPool.getOrPut(rawGroup) { rawGroup },

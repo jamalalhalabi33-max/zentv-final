@@ -33,12 +33,11 @@ object M3uParser {
     ): Int {
         val reader = BufferedReader(InputStreamReader(inputStream, Charsets.UTF_8), 32 * 1024)
         val batch = ArrayList<Channel>(batchSize)
-        // Deduplicate repeated group-title strings across thousands of channels
         val groupPool = HashMap<String, String>(64)
 
         var currentExtInf: String? = null
         var currentGroupOverride: String? = null
-        var sequentialNumber = 1
+        var sequentialIndex = 1
         var totalCount = 0
 
         reader.use { br ->
@@ -61,7 +60,7 @@ object M3uParser {
                         channelName = extractAttribute(extInf, "tvg-name")?.trim() ?: ""
                     }
                     if (channelName.isEmpty()) {
-                        channelName = "Channel $sequentialNumber"
+                        channelName = "Channel $sequentialIndex"
                     }
 
                     val rawLogo = extractAttribute(extInf, "tvg-logo")
@@ -78,19 +77,13 @@ object M3uParser {
                         groupPool.getOrPut(rawGroup) { rawGroup }
                     }
 
-                    var channelNumber = sequentialNumber
-                    extractAttribute(extInf, "tvg-chno")?.toIntOrNull()?.let {
-                        if (it > 0) channelNumber = it
-                    }
-
-                    val id = "${playlistId}_${sequentialNumber}_${streamUrl.hashCode()}"
+                    val id = "${playlistId}_${sequentialIndex}_${streamUrl.hashCode()}"
 
                     batch.add(
                         Channel(
                             id = id,
                             playlistId = playlistId,
                             playlistName = playlistName,
-                            channelNumber = channelNumber,
                             name = channelName,
                             logoUrl = logoUrl,
                             groupTitle = groupTitle,
@@ -106,7 +99,7 @@ object M3uParser {
 
                     currentExtInf = null
                     currentGroupOverride = null
-                    sequentialNumber++
+                    sequentialIndex++
                     totalCount++
                 }
             }
@@ -148,10 +141,13 @@ object M3uParser {
             val found = extInf.indexOf(key, idx, ignoreCase = true)
             if (found == -1) return null
 
+            val prev = if (found > 0) extInf[found - 1] else ' '
             val validBefore = found == 0 ||
-                extInf[found - 1].isWhitespace() ||
-                extInf[found - 1] == ',' ||
-                extInf[found - 1] == ':'
+                prev.isWhitespace() ||
+                prev == ',' ||
+                prev == ':' ||
+                prev == '"' ||
+                prev == '\''
 
             if (validBefore) {
                 var eqPos = found + keyLen
@@ -185,9 +181,10 @@ object M3uParser {
         val trimmed = raw?.trim() ?: return null
         if (trimmed.isEmpty()) return null
         return when {
-            trimmed.startsWith("http://", ignoreCase = true) -> trimmed
-            trimmed.startsWith("https://", ignoreCase = true) -> trimmed
-            trimmed.startsWith("//") -> "https:$trimmed"
+            trimmed.startsWith("http://", ignoreCase = true) -> trimmed.replace(" ", "%20")
+            trimmed.startsWith("https://", ignoreCase = true) -> trimmed.replace(" ", "%20")
+            trimmed.startsWith("//") -> "https:${trimmed.replace(" ", "%20")}"
+            trimmed.startsWith("data:image/", ignoreCase = true) -> trimmed
             else -> null
         }
     }
