@@ -78,6 +78,12 @@ class TvImageLoader private constructor(context: Context) {
             }
             .build()
 
+        val favCacheDir = File(appContext.cacheDir, "zentv_fav_logos_cache")
+        val legacyCacheDir = File(appContext.cacheDir, "zentv_logo_cache")
+        if (legacyCacheDir.exists()) {
+            legacyCacheDir.deleteRecursively()
+        }
+
         imageLoader = ImageLoader.Builder(appContext)
             .okHttpClient(okHttpClient)
             .bitmapFactoryMaxParallelism(2)
@@ -94,7 +100,7 @@ class TvImageLoader private constructor(context: Context) {
             }
             .diskCache {
                 DiskCache.Builder()
-                    .directory(File(appContext.cacheDir, "zentv_logo_cache"))
+                    .directory(favCacheDir)
                     .maxSizeBytes(32L * 1024 * 1024)
                     .build()
             }
@@ -129,6 +135,9 @@ class TvImageLoader private constructor(context: Context) {
         failedUrlTimestamps.remove(url)
         return false
     }
+
+    fun getFavoriteLogoCacheDir(context: Context): File =
+        File(context.applicationContext.cacheDir, "zentv_fav_logos_cache")
 
     fun load(imageView: ImageView, url: String?) {
         if (url.isNullOrBlank()) {
@@ -187,7 +196,10 @@ class TvImageLoader private constructor(context: Context) {
         imageView.setImageResource(R.drawable.ic_tv_placeholder)
     }
 
-    fun preload(context: Context, url: String?) {
+    /**
+     * Loads and caches a logo into app cache ONLY for favorited channels.
+     */
+    fun cacheFavoriteLogo(context: Context, url: String?) {
         if (url.isNullOrBlank()) return
         if (isRecentlyFailed(url)) return
         if (imageLoader.memoryCache?.get(MemoryCache.Key(url)) != null) return
@@ -212,8 +224,22 @@ class TvImageLoader private constructor(context: Context) {
     }
 
     /**
+     * Evicts a channel logo from both memory and disk app cache when removed from Favorites.
+     */
+    @OptIn(coil.annotation.ExperimentalCoilApi::class)
+    fun evictLogo(url: String?) {
+        if (url.isNullOrBlank()) return
+        recentPreloadUrls.remove(url)
+        failedUrlTimestamps.remove(url)
+        imageLoader.memoryCache?.remove(MemoryCache.Key(url))
+        try {
+            imageLoader.diskCache?.remove(url)
+        } catch (_: Exception) {}
+    }
+
+    /**
      * Proactively frees bitmap memory cache & sockets right before/when switching to external video player,
-     * dramatically reducing LMK process kills on 1GB RAM TV sticks while keeping disk cache intact.
+     * dramatically reducing LMK process kills on 1GB RAM TV sticks while keeping Favorites disk cache intact.
      */
     fun releaseForPlayback() {
         recentPreloadUrls.evictAll()

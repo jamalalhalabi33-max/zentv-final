@@ -235,4 +235,51 @@ class ExampleRobolectricTest {
         assertEquals(expected108dp, logoContainer.layoutParams.width)
         assertEquals(expected108dp, logoContainer.layoutParams.height)
     }
+
+    @Test
+    fun `full playlist is cached in app cache dir and logos only resolve on favorite toggle`() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val db = ZenDatabaseHelper.getInstance(context)
+        val playlistId = "app_cache_pl"
+        val ch = Channel(
+            id = "${playlistId}_1",
+            playlistId = playlistId,
+            playlistName = "Cache Test",
+            name = "Showcase HD",
+            logoUrl = "http://cdn.example.com/showcase.png",
+            groupTitle = "Movies",
+            streamUrl = "http://stream/showcase.ts",
+            isFavorite = false,
+            sortOrder = 1L
+        )
+        db.insertPlaylist(Playlist(playlistId, "Cache Test", "URL", "http://example.com/p.m3u", 1), listOf(ch))
+
+        val cacheDbFile = com.example.data.db.PlaylistCacheHelper.getCacheDbFile(context)
+        assertEquals(context.cacheDir, cacheDbFile.parentFile)
+        assertEquals("zentv_playlist_cache.db", cacheDbFile.name)
+        val activeCacheFile = java.io.File(requireNotNull(db.playlistCache.databaseName))
+        assertEquals("cache", activeCacheFile.parentFile?.name)
+        assertEquals("zentv_playlist_cache.db", activeCacheFile.name)
+        assertTrue(db.hasCachedPlaylist(playlistId))
+
+        // Browse returns null logoUrl so logos never load in normal grids
+        val browsed = db.getChannelsAfterKey(playlistId, null, null, 0L, 10)
+        assertEquals(1, browsed.size)
+        assertNull(browsed.first().logoUrl)
+
+        // Adding to favorites resolves logoUrl so it can be cached exclusively for Favorites
+        val added = db.toggleFavoriteWithLogo(ch.id)
+        assertTrue(added.isFavorite)
+        assertEquals("http://cdn.example.com/showcase.png", added.logoUrl)
+        assertEquals(1, db.getFavorites().count { it.id == ch.id && it.logoUrl == "http://cdn.example.com/showcase.png" })
+
+        // Removing from favorites removes it and yields logoUrl for cache eviction
+        val removed = db.toggleFavoriteWithLogo(ch.id)
+        assertFalse(removed.isFavorite)
+        assertEquals("http://cdn.example.com/showcase.png", removed.logoUrl)
+        assertTrue(db.getFavorites().none { it.id == ch.id })
+
+        val favLogoDir = com.example.data.image.TvImageLoader.get(context).getFavoriteLogoCacheDir(context)
+        assertTrue(favLogoDir.absolutePath.startsWith(context.cacheDir.absolutePath))
+    }
 }

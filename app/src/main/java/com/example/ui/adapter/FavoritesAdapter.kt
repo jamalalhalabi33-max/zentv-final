@@ -101,7 +101,7 @@ class FavoritesAdapter(
                     for (idx in (position + 1)..maxLookahead) {
                         val next = getItem(idx)
                         if (next is FavoriteListItem.ChannelItem) {
-                            loader.preload(holder.itemView.context, next.channel.logoUrl)
+                            loader.cacheFavoriteLogo(holder.itemView.context, next.channel.logoUrl)
                         }
                     }
                 }

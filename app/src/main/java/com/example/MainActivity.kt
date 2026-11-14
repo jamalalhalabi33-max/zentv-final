@@ -143,6 +143,12 @@ class MainActivity : FragmentActivity() {
     private var pendingChannelFocusPos = RecyclerView.NO_POSITION
     private var pendingChannelFocusId: String? = null
 
+    private var cachedPlaylists: List<Playlist>? = null
+    private val cachedCategoriesByPlaylist = HashMap<String, List<CategorySummary>>(4)
+    private var favoritesLoaded = false
+    private var favoritesDirty = true
+    private var cachedPlayersList: List<com.example.data.model.VideoPlayerApp>? = null
+
     private val navPrefs by lazy {
         getSharedPreferences("zentv_nav_state", Context.MODE_PRIVATE)
     }
@@ -738,7 +744,9 @@ class MainActivity : FragmentActivity() {
         activeCategory = null
 
         lifecycleScope.launch {
-            val list = withContext(Dispatchers.IO) { db.getPlaylists() }
+            val list = cachedPlaylists ?: withContext(Dispatchers.IO) { db.getPlaylists() }.also {
+                cachedPlaylists = it
+            }
             if (list.isEmpty()) {
                 layoutPlaylistEmpty.visibility = View.VISIBLE
                 tvPlaylistEmpty.text = "Your Personal Cinema"
@@ -766,17 +774,35 @@ class MainActivity : FragmentActivity() {
 
         lifecycleScope.launch {
             val allLabel = getString(R.string.category_all)
-            val (categories, favCatIds) = withContext(Dispatchers.IO) {
-                db.getCategories(playlist.id) to db.getFavoriteCategoryIds(playlist.id)
-            }
-            val combinedCategories = ArrayList<CategorySummary>(categories.size + 1).apply {
-                // Always display "All Channels" category pinned on top of every playlist
-                val allId = db.buildFavoriteCategoryId(playlist.id, allLabel, isAllChannels = true)
-                add(CategorySummary(allLabel, playlist.channelCount, isFavorite = favCatIds.contains(allId)))
-                for (cat in categories) {
-                    val catId = db.buildFavoriteCategoryId(playlist.id, cat.name, isAllChannels = false)
-                    add(cat.copy(isFavorite = favCatIds.contains(catId)))
+            val memCached = cachedCategoriesByPlaylist[playlist.id]
+            val combinedCategories: List<CategorySummary>
+
+            if (memCached != null) {
+                combinedCategories = memCached
+            } else {
+                val (categories, favCatIds, hasCached) = withContext(Dispatchers.IO) {
+                    Triple(
+                        db.getCategories(playlist.id),
+                        db.getFavoriteCategoryIds(playlist.id),
+                        db.hasCachedPlaylist(playlist.id)
+                    )
                 }
+
+                // If Android cleared app cache on critical storage while URL playlist exists, rebuild cache once
+                if (!hasCached && playlist.channelCount > 0 && playlist.sourceType == "URL") {
+                    importPlaylistFromUrl(playlist.name, playlist.sourcePath, existingPlaylistId = playlist.id)
+                    return@launch
+                }
+
+                combinedCategories = ArrayList<CategorySummary>(categories.size + 1).apply {
+                    val allId = db.buildFavoriteCategoryId(playlist.id, allLabel, isAllChannels = true)
+                    add(CategorySummary(allLabel, playlist.channelCount, isFavorite = favCatIds.contains(allId)))
+                    for (cat in categories) {
+                        val catId = db.buildFavoriteCategoryId(playlist.id, cat.name, isAllChannels = false)
+                        add(cat.copy(isFavorite = favCatIds.contains(catId)))
+                    }
+                }
+                cachedCategoriesByPlaylist[playlist.id] = combinedCategories
             }
 
             rvPlaylists.visibility = View.GONE
@@ -954,9 +980,16 @@ class MainActivity : FragmentActivity() {
 
     private fun deletePlaylist(playlist: Playlist) {
         lifecycleScope.launch {
-            withContext(Dispatchers.IO) {
+            val removedLogos = withContext(Dispatchers.IO) {
                 db.deletePlaylist(playlist.id)
             }
+            val loader = TvImageLoader.get(this@MainActivity)
+            for (logo in removedLogos) {
+                loader.evictLogo(logo)
+            }
+            cachedPlaylists = null
+            cachedCategoriesByPlaylist.remove(playlist.id)
+            favoritesDirty = true
             Toast.makeText(this@MainActivity, "Deleted '${playlist.name}'", Toast.LENGTH_SHORT).show()
             loadPlaylists()
         }
@@ -987,6 +1020,8 @@ class MainActivity : FragmentActivity() {
                         withContext(Dispatchers.IO) {
                             db.renamePlaylist(playlist.id, newName)
                         }
+                        cachedPlaylists = null
+                        favoritesDirty = true
                         Toast.makeText(this@MainActivity, "Renamed to '$newName'", Toast.LENGTH_SHORT).show()
                         loadPlaylists()
                     }
@@ -1007,7 +1042,11 @@ class MainActivity : FragmentActivity() {
     // ==========================================
     // IMPORT PLAYLIST (URL / FILE)
     // ==========================================
-    private fun importPlaylistFromUrl(name: String, url: String) {
+    private fun importPlaylistFromUrl(
+        name: String,
+        url: String,
+        existingPlaylistId: String? = null
+    ) {
         progressLoading.visibility = View.VISIBLE
         lifecycleScope.launch {
             try {
@@ -1021,7 +1060,7 @@ class MainActivity : FragmentActivity() {
                             throw Exception("HTTP ${response.code}")
                         }
                         val body = response.body ?: throw Exception("Empty response body")
-                        val newId = UUID.randomUUID().toString()
+                        val newId = existingPlaylistId ?: UUID.randomUUID().toString()
                         body.byteStream().use { stream ->
                             db.insertPlaylistStreaming(
                                 playlistId = newId,
@@ -1033,8 +1072,12 @@ class MainActivity : FragmentActivity() {
                         }
                     }
                 }
+                cachedPlaylists = null
+                cachedCategoriesByPlaylist.remove(playlist.id)
                 progressLoading.visibility = View.GONE
-                Toast.makeText(this@MainActivity, "Added '${playlist.name}' (${playlist.channelCount} CH)", Toast.LENGTH_SHORT).show()
+                if (existingPlaylistId == null) {
+                    Toast.makeText(this@MainActivity, "Added '${playlist.name}' (${playlist.channelCount} CH)", Toast.LENGTH_SHORT).show()
+                }
                 openPlaylist(playlist)
             } catch (_: Exception) {
                 progressLoading.visibility = View.GONE
@@ -1059,6 +1102,8 @@ class MainActivity : FragmentActivity() {
                         )
                     }
                 }
+                cachedPlaylists = null
+                cachedCategoriesByPlaylist.remove(playlist.id)
                 progressLoading.visibility = View.GONE
                 Toast.makeText(this@MainActivity, "Loaded '${playlist.name}' (${playlist.channelCount} CH)", Toast.LENGTH_SHORT).show()
                 if (autoOpen) {
@@ -1090,6 +1135,12 @@ class MainActivity : FragmentActivity() {
                 )
             }
             categoryAdapter.updateFavorite(position, newState)
+            cachedCategoriesByPlaylist[playlist.id]?.let { existing ->
+                cachedCategoriesByPlaylist[playlist.id] = existing.mapIndexed { idx, item ->
+                    if (idx == position) item.copy(isFavorite = newState) else item
+                }
+            }
+            favoritesDirty = true
             val toastMsg = if (newState) {
                 getString(R.string.category_favorited_toast)
             } else {
@@ -1126,11 +1177,22 @@ class MainActivity : FragmentActivity() {
         restoreChannelId: String? = null
     ) {
         updateContentTopBar()
+        if (favoritesLoaded && !favoritesDirty && restorePosition == RecyclerView.NO_POSITION && restoreChannelId == null) {
+            val isEmpty = favoritesAdapter.itemCount == 0
+            layoutFavoritesEmpty.visibility = if (isEmpty) View.VISIBLE else View.GONE
+            rvFavorites.visibility = if (isEmpty) View.GONE else View.VISIBLE
+            if (focusGrid && !isEmpty) {
+                rvFavorites.requestFocus()
+            }
+            return
+        }
         lifecycleScope.launch {
             val (favCategories, favChannels) = withContext(Dispatchers.IO) {
                 db.getFavoriteCategories() to db.getFavorites()
             }
             val items = buildFavoriteItems(favCategories, favChannels)
+            favoritesLoaded = true
+            favoritesDirty = false
             favoritesAdapter.submitList(items) {
                 if (items.isEmpty()) {
                     layoutFavoritesEmpty.visibility = View.VISIBLE
@@ -1164,6 +1226,7 @@ class MainActivity : FragmentActivity() {
             }
             if (playlist == null) {
                 withContext(Dispatchers.IO) { db.removeFavoriteCategory(favCat.id) }
+                favoritesDirty = true
                 loadFavorites()
                 return@launch
             }
@@ -1196,6 +1259,8 @@ class MainActivity : FragmentActivity() {
             withContext(Dispatchers.IO) {
                 db.removeFavoriteCategory(favCat.id)
             }
+            cachedCategoriesByPlaylist.remove(favCat.playlistId)
+            favoritesDirty = false
             val current = favoritesAdapter.currentList
             val remainingCategories = current.filterIsInstance<FavoriteListItem.CategoryItem>()
                 .map { it.category }
@@ -1219,29 +1284,42 @@ class MainActivity : FragmentActivity() {
 
     private fun toggleChannelFavoritePaged(channel: Channel, position: Int) {
         lifecycleScope.launch {
-            val newState = withContext(Dispatchers.IO) {
-                db.toggleFavorite(channel.id)
+            val result = withContext(Dispatchers.IO) {
+                db.toggleFavoriteWithLogo(channel.id)
             }
-            channel.isFavorite = newState
-            channelAdapter.updateFavorite(position, channel.id, newState)
+            channel.isFavorite = result.isFavorite
+            channelAdapter.updateFavorite(position, channel.id, result.isFavorite)
+            favoritesDirty = true
 
-            val toastMsg = if (newState) getString(R.string.favorited_toast) else getString(R.string.unfavorited_toast)
+            val loader = TvImageLoader.get(this@MainActivity)
+            if (result.isFavorite) {
+                // Load & cache logo to app cache strictly when channel is added to Favorites
+                loader.cacheFavoriteLogo(this@MainActivity, result.logoUrl)
+            } else {
+                // Evict logo from app cache when removed from Favorites
+                loader.evictLogo(result.logoUrl)
+            }
+
+            val toastMsg = if (result.isFavorite) getString(R.string.favorited_toast) else getString(R.string.unfavorited_toast)
             Toast.makeText(this@MainActivity, "${channel.name}: $toastMsg", Toast.LENGTH_SHORT).show()
         }
     }
 
     private fun toggleFavoriteInFavoritesTab(channel: Channel, position: Int) {
         lifecycleScope.launch {
-            val newState = withContext(Dispatchers.IO) {
-                db.toggleFavorite(channel.id)
+            val result = withContext(Dispatchers.IO) {
+                db.toggleFavoriteWithLogo(channel.id)
             }
-            channel.isFavorite = newState
+            channel.isFavorite = result.isFavorite
+            if (!result.isFavorite) {
+                TvImageLoader.get(this@MainActivity).evictLogo(result.logoUrl ?: channel.logoUrl)
+            }
             val current = favoritesAdapter.currentList
             val remainingCategories = current.filterIsInstance<FavoriteListItem.CategoryItem>()
                 .map { it.category }
             val remainingChannels = current.filterIsInstance<FavoriteListItem.ChannelItem>()
                 .map { it.channel }
-                .filter { if (!newState) it.id != channel.id else true }
+                .filter { if (!result.isFavorite) it.id != channel.id else true }
             val updatedItems = buildFavoriteItems(remainingCategories, remainingChannels)
             favoritesAdapter.submitList(updatedItems) {
                 if (updatedItems.isEmpty()) {
@@ -1250,7 +1328,7 @@ class MainActivity : FragmentActivity() {
                 }
             }
 
-            val toastMsg = if (newState) getString(R.string.favorited_toast) else getString(R.string.unfavorited_toast)
+            val toastMsg = if (result.isFavorite) getString(R.string.favorited_toast) else getString(R.string.unfavorited_toast)
             Toast.makeText(this@MainActivity, "${channel.name}: $toastMsg", Toast.LENGTH_SHORT).show()
         }
     }
@@ -1260,7 +1338,9 @@ class MainActivity : FragmentActivity() {
     // ==========================================
     private fun loadSettings(focusGrid: Boolean = true) {
         updateContentTopBar()
-        val players = settingsManager.getInstalledVideoPlayers()
+        val players = cachedPlayersList ?: settingsManager.getInstalledVideoPlayers().also {
+            cachedPlayersList = it
+        }
         val currentPref = settingsManager.getPreferredPlayerPackage()
         playerAdapter.submitData(players, currentPref)
         if (focusGrid) {
