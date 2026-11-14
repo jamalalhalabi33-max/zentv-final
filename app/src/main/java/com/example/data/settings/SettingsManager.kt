@@ -18,6 +18,7 @@ class SettingsManager(private val context: Context) {
         private const val KEY_PLAYER_PACKAGE = "preferred_player_package"
         private const val KEY_PLAYER_ACTIVITY = "preferred_player_activity"
         private const val KEY_PLAYER_LABEL = "preferred_player_label"
+        const val PACKAGE_BUILT_IN = "zentv_built_in_player"
 
         private val KNOWN_TV_PLAYERS = listOf(
             "org.videolan.vlc",
@@ -33,6 +34,7 @@ class SettingsManager(private val context: Context) {
     fun getPreferredPlayerPackage(): String? = prefs.getString(KEY_PLAYER_PACKAGE, null)
     fun getPreferredPlayerActivity(): String? = prefs.getString(KEY_PLAYER_ACTIVITY, null)
     fun getPreferredPlayerLabel(): String? = prefs.getString(KEY_PLAYER_LABEL, null)
+    fun isBuiltInPlayerSelected(): Boolean = getPreferredPlayerPackage() == PACKAGE_BUILT_IN
 
     fun setPreferredPlayer(player: VideoPlayerApp) {
         if (player.isSystemDefault) {
@@ -54,7 +56,17 @@ class SettingsManager(private val context: Context) {
         val pm = context.packageManager
         val playersMap = mutableMapOf<String, VideoPlayerApp>()
 
-        // 1. System Default entry first
+        // 1. App's Built-in ZeroStream Player option first
+        val builtInPlayer = VideoPlayerApp(
+            packageName = PACKAGE_BUILT_IN,
+            activityName = com.example.player.PlayerActivity::class.java.name,
+            label = context.getString(R.string.player_built_in),
+            icon = null,
+            isSystemDefault = false,
+            isBuiltIn = true
+        )
+
+        // 2. System Default entry
         val defaultApp = VideoPlayerApp(
             packageName = "",
             activityName = null,
@@ -119,6 +131,7 @@ class SettingsManager(private val context: Context) {
         }
 
         val result = mutableListOf<VideoPlayerApp>()
+        result.add(builtInPlayer)
         result.add(defaultApp)
         result.addAll(playersMap.values.sortedBy { it.label.lowercase() })
         return result
@@ -126,6 +139,14 @@ class SettingsManager(private val context: Context) {
 
     fun buildStreamIntent(streamUrl: String, forceNewTask: Boolean = true): Intent? {
         val uri = Uri.parse(streamUrl)
+        if (isBuiltInPlayerSelected()) {
+            return Intent(context, com.example.player.PlayerActivity::class.java).apply {
+                data = uri
+                if (forceNewTask || context !is android.app.Activity) {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            }
+        }
         val prefPkg = getPreferredPlayerPackage()
         val prefAct = getPreferredPlayerActivity()
         val pm = context.packageManager

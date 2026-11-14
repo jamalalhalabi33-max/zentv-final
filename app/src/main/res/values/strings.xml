@@ -11,9 +11,11 @@
     <string name="empty_channels">No channels</string>
     <string name="empty_favorites">No favorites yet\nLong press channel to add</string>
     <string name="empty_search">No channels found</string>
+    <string name="player_built_in">Use App\'s Built-in Player</string>
+    <string name="player_built_in_desc">ZeroStream 0ms Engine (Built-in)</string>
     <string name="player_system_default">System Default</string>
     <string name="settings_player_title">Player</string>
-    <string name="settings_player_desc">External player for playback</string>
+    <string name="settings_player_desc">Select built-in or external player for playback</string>
     <string name="favorited_toast">Added to favorites</string>
     <string name="unfavorited_toast">Removed from favorites</string>
     <string name="category_favorited_toast">Added category to favorites</string>

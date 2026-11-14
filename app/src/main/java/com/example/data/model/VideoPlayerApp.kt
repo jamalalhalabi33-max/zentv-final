@@ -7,5 +7,6 @@ data class VideoPlayerApp(
     val activityName: String?,
     val label: String,
     val icon: Drawable?,
-    val isSystemDefault: Boolean = false
+    val isSystemDefault: Boolean = false,
+    val isBuiltIn: Boolean = false
 )

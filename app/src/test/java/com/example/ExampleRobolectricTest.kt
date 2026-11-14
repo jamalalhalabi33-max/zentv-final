@@ -282,4 +282,30 @@ class ExampleRobolectricTest {
         val favLogoDir = com.example.data.image.TvImageLoader.get(context).getFavoriteLogoCacheDir(context)
         assertTrue(favLogoDir.absolutePath.startsWith(context.cacheDir.absolutePath))
     }
+
+    @Test
+    fun `built in player option appears first in players tab and routes to PlayerActivity`() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val settingsManager = com.example.data.settings.SettingsManager(context)
+        val players = settingsManager.getInstalledVideoPlayers()
+
+        assertTrue(players.size >= 2)
+        val builtInOption = players.first()
+        assertTrue(builtInOption.isBuiltIn)
+        assertEquals(context.getString(R.string.player_built_in), builtInOption.label)
+        assertEquals(com.example.data.settings.SettingsManager.PACKAGE_BUILT_IN, builtInOption.packageName)
+
+        settingsManager.setPreferredPlayer(builtInOption)
+        assertTrue(settingsManager.isBuiltInPlayerSelected())
+
+        val intent = settingsManager.buildStreamIntent("http://stream.example.com/live.ts")
+        assertNotNull(intent)
+        assertEquals(com.example.player.PlayerActivity::class.java.name, intent?.component?.className)
+        assertEquals("http://stream.example.com/live.ts", intent?.dataString)
+
+        val defaultOption = players[1]
+        assertTrue(defaultOption.isSystemDefault)
+        settingsManager.setPreferredPlayer(defaultOption)
+        assertFalse(settingsManager.isBuiltInPlayerSelected())
+    }
 }

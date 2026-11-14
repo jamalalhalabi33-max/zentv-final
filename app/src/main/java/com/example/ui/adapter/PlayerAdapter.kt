@@ -48,7 +48,11 @@ class PlayerAdapter(
 
         fun bind(player: VideoPlayerApp) {
             tvName.text = player.label
-            tvPkg.text = if (player.isSystemDefault) "System Intent Chooser" else player.packageName
+            tvPkg.text = when {
+                player.isBuiltIn -> itemView.context.getString(R.string.player_built_in_desc)
+                player.isSystemDefault -> "System Intent Chooser"
+                else -> player.packageName
+            }
 
             if (player.icon != null) {
                 ivIcon.setImageDrawable(player.icon)
