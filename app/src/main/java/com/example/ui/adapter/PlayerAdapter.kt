@@ -42,7 +42,7 @@ class PlayerAdapter(
         private val tvSelected: TextView = itemView.findViewById(R.id.tv_player_selected)
 
         init {
-            FocusUtils.applyFocusHighlight(itemView, scale = 1.0f, elevationDp = 4f)
+            FocusUtils.applyFocusHighlight(itemView, scale = 1.0f, elevationDp = 0f)
             FocusUtils.applyPressFeedback(itemView)
         }
 

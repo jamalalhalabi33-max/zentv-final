@@ -380,27 +380,36 @@
                     android:id="@+id/rv_playlists"
                     android:layout_width="match_parent"
                     android:layout_height="match_parent"
-                    android:clipChildren="false"
-                    android:clipToPadding="false"
-                    android:padding="2dp"
+                    android:clipChildren="true"
+                    android:clipToPadding="true"
+                    android:descendantFocusability="afterDescendants"
+                    android:fadingEdgeLength="14dp"
+                    android:overScrollMode="never"
+                    android:requiresFadingEdge="vertical"
                     android:visibility="gone" />
 
                 <androidx.recyclerview.widget.RecyclerView
                     android:id="@+id/rv_categories"
                     android:layout_width="match_parent"
                     android:layout_height="match_parent"
-                    android:clipChildren="false"
-                    android:clipToPadding="false"
-                    android:padding="2dp"
+                    android:clipChildren="true"
+                    android:clipToPadding="true"
+                    android:descendantFocusability="afterDescendants"
+                    android:fadingEdgeLength="14dp"
+                    android:overScrollMode="never"
+                    android:requiresFadingEdge="vertical"
                     android:visibility="gone" />
 
                 <androidx.recyclerview.widget.RecyclerView
                     android:id="@+id/rv_channels"
                     android:layout_width="match_parent"
                     android:layout_height="match_parent"
-                    android:clipChildren="false"
-                    android:clipToPadding="false"
-                    android:padding="2dp"
+                    android:clipChildren="true"
+                    android:clipToPadding="true"
+                    android:descendantFocusability="afterDescendants"
+                    android:fadingEdgeLength="14dp"
+                    android:overScrollMode="never"
+                    android:requiresFadingEdge="vertical"
                     android:visibility="gone" />
             </FrameLayout>
 
@@ -458,9 +467,12 @@
                     android:id="@+id/rv_favorites"
                     android:layout_width="match_parent"
                     android:layout_height="match_parent"
-                    android:clipChildren="false"
-                    android:clipToPadding="false"
-                    android:padding="2dp"
+                    android:clipChildren="true"
+                    android:clipToPadding="true"
+                    android:descendantFocusability="afterDescendants"
+                    android:fadingEdgeLength="14dp"
+                    android:overScrollMode="never"
+                    android:requiresFadingEdge="vertical"
                     android:visibility="gone" />
             </FrameLayout>
 
@@ -475,10 +487,14 @@
                     android:id="@+id/rv_players"
                     android:layout_width="match_parent"
                     android:layout_height="match_parent"
-                    android:clipChildren="false"
-                    android:clipToPadding="false"
+                    android:clipChildren="true"
+                    android:clipToPadding="true"
+                    android:descendantFocusability="afterDescendants"
+                    android:fadingEdgeLength="14dp"
+                    android:overScrollMode="never"
                     android:paddingTop="4dp"
-                    android:paddingBottom="14dp" />
+                    android:paddingBottom="14dp"
+                    android:requiresFadingEdge="vertical" />
             </FrameLayout>
 
         </ViewFlipper>

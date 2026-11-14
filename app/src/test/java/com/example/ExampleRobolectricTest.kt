@@ -15,9 +15,29 @@ import org.robolectric.annotation.Config
 class ExampleRobolectricTest {
 
     @Test
-    fun `launch MainActivity`() {
+    fun `launch MainActivity starts on Favorites tab with search unfocused`() {
         val activity = org.robolectric.Robolectric.buildActivity(MainActivity::class.java).setup().get()
         assertNotNull(activity)
+        val favTab = activity.findViewById<android.view.View>(R.id.nav_tab_favorites)
+        val playlistsTab = activity.findViewById<android.view.View>(R.id.nav_tab_playlists)
+        val flipper = activity.findViewById<android.widget.ViewFlipper>(R.id.content_flipper)
+        val searchInput = activity.findViewById<android.widget.EditText>(R.id.et_search_query)
+
+        assertTrue("Favorites tab should be selected on launch", favTab.isSelected)
+        assertFalse("Playlists tab should not be selected on launch", playlistsTab.isSelected)
+        assertEquals("Content flipper should open on Favorites (index 1)", 1, flipper.displayedChild)
+        assertFalse("Search bar must not steal initial focus", searchInput.isCursorVisible)
+    }
+
+    @Test
+    fun `getPlaylistById retrieves exact playlist quickly`() {
+        val db = ZenDatabaseHelper.getInstance(ApplicationProvider.getApplicationContext())
+        val playlist = Playlist("lookup_pl", "Sports Pack", "URL", "http://example.com/s.m3u", 12)
+        db.insertPlaylist(playlist, emptyList())
+        val loaded = db.getPlaylistById("lookup_pl")
+        assertNotNull(loaded)
+        assertEquals("Sports Pack", loaded?.name)
+        assertNull(db.getPlaylistById("does_not_exist"))
     }
 
     @Test

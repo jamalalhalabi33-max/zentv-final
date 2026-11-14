@@ -47,9 +47,9 @@ class PlaylistAdapter(
         private var boundPlaylist: Playlist? = null
 
         init {
-            FocusUtils.applyFocusHighlight(itemView, scale = 1.0f, elevationDp = 4f)
+            FocusUtils.applyFocusHighlight(itemView, scale = 1.0f, elevationDp = 0f)
             FocusUtils.applyPressFeedback(itemView)
-            FocusUtils.applyFocusHighlight(btnDelete, scale = 1.0f, elevationDp = 2f)
+            FocusUtils.applyFocusHighlight(btnDelete, scale = 1.0f, elevationDp = 0f)
             FocusUtils.applyPressFeedback(btnDelete)
 
             itemView.setOnClickListener {

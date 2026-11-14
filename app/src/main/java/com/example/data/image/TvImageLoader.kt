@@ -156,6 +156,21 @@ class TvImageLoader private constructor(context: Context) {
         imageView.setImageResource(R.drawable.ic_tv_placeholder)
     }
 
+    fun preload(context: Context, url: String?) {
+        if (url.isNullOrBlank()) return
+        if (imageLoader.memoryCache?.get(MemoryCache.Key(url)) != null) return
+        val request = coil.request.ImageRequest.Builder(context.applicationContext)
+            .data(url)
+            .memoryCacheKey(url)
+            .diskCacheKey(url)
+            .size(112, 112)
+            .precision(Precision.INEXACT)
+            .allowHardware(false)
+            .allowRgb565(true)
+            .build()
+        imageLoader.enqueue(request)
+    }
+
     fun trimMemory(level: Int) {
         if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
             level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL

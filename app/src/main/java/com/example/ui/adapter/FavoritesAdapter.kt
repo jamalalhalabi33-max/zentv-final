@@ -38,7 +38,7 @@ sealed class FavoriteListItem {
 class FavoritesAdapter(
     private val onCategoryClick: (FavoriteCategory) -> Unit,
     private val onCategoryLongClick: (FavoriteCategory) -> Unit,
-    private val onChannelClick: (Channel) -> Unit,
+    private val onChannelClick: (Channel, Int) -> Unit,
     private val onChannelToggleFavorite: (Channel, Int) -> Unit
 ) : ListAdapter<FavoriteListItem, RecyclerView.ViewHolder>(DIFF) {
 
@@ -83,7 +83,19 @@ class FavoritesAdapter(
         when (val item = getItem(position)) {
             is FavoriteListItem.Header -> (holder as HeaderViewHolder).bind(item)
             is FavoriteListItem.CategoryItem -> (holder as FavCategoryViewHolder).bind(item)
-            is FavoriteListItem.ChannelItem -> (holder as FavChannelViewHolder).bind(item.channel)
+            is FavoriteListItem.ChannelItem -> {
+                (holder as FavChannelViewHolder).bind(item.channel)
+                val maxLookahead = minOf(itemCount - 1, position + 6)
+                if (position + 1 <= maxLookahead) {
+                    val loader = TvImageLoader.get(holder.itemView.context)
+                    for (idx in (position + 1)..maxLookahead) {
+                        val next = getItem(idx)
+                        if (next is FavoriteListItem.ChannelItem) {
+                            loader.preload(holder.itemView.context, next.channel.logoUrl)
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -113,7 +125,7 @@ class FavoritesAdapter(
         private var boundCategory: FavoriteCategory? = null
 
         init {
-            FocusUtils.applyFocusHighlight(itemView, scale = 1.0f, elevationDp = 4f)
+            FocusUtils.applyFocusHighlight(itemView, scale = 1.0f, elevationDp = 0f)
             FocusUtils.applyPressFeedback(itemView)
             itemView.isLongClickable = true
 
@@ -171,14 +183,15 @@ class FavoritesAdapter(
         private var boundChannel: Channel? = null
 
         init {
-            FocusUtils.applyFocusHighlight(cardRoot, scale = 1.0f, elevationDp = 4f)
+            FocusUtils.applyFocusHighlight(cardRoot, scale = 1.0f, elevationDp = 0f)
             FocusUtils.applyPressFeedback(cardRoot)
             cardRoot.isFocusable = true
             cardRoot.isClickable = true
             cardRoot.isLongClickable = true
 
             cardRoot.setOnClickListener {
-                boundChannel?.let(onChannelClick)
+                val ch = boundChannel ?: return@setOnClickListener
+                onChannelClick(ch, bindingAdapterPosition)
             }
 
             ivFavStar.setOnClickListener {

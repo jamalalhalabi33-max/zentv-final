@@ -80,7 +80,7 @@ class CategoryAdapter(
         private var boundCategory: CategorySummary? = null
 
         init {
-            FocusUtils.applyFocusHighlight(itemView, scale = 1.0f, elevationDp = 4f)
+            FocusUtils.applyFocusHighlight(itemView, scale = 1.0f, elevationDp = 0f)
             FocusUtils.applyPressFeedback(itemView)
             itemView.isLongClickable = true
 

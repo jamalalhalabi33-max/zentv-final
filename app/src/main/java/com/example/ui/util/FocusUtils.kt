@@ -8,15 +8,20 @@ import android.view.animation.OvershootInterpolator
 object FocusUtils {
 
     /**
-     * Applies tactile TV card focus without overflowing container boundaries.
-     * When scale is 1.0f, the card relies on the gold border state and elevation.
+     * Applies zero-allocation TV focus handling when scale == 1.0f (selector drawables handle the crisp gold highlight
+     * with zero GPU elevation/shadow churn), and optional scaling when requested.
      */
     fun applyFocusHighlight(
         view: View,
         scale: Float = 1.0f,
-        elevationDp: Float = 4f,
+        elevationDp: Float = 0f,
         duration: Long = 140L
     ) {
+        if (scale == 1.0f && elevationDp == 0f) {
+            view.onFocusChangeListener = null
+            return
+        }
+
         val density = view.resources.displayMetrics.density
         val elevationPx = elevationDp * density
 
@@ -26,7 +31,7 @@ object FocusUtils {
                 if (scale != 1.0f) {
                     anim.scaleX(scale).scaleY(scale).setInterpolator(OvershootInterpolator(1.1f))
                 } else {
-                    anim.scaleX(1.0f).scaleY(1.0f).setInterpolator(DecelerateInterpolator())
+                    anim.setInterpolator(DecelerateInterpolator())
                 }
                 anim.start()
             } else {
@@ -69,8 +74,7 @@ object FocusUtils {
     }
 
     /**
-     * Joyful spring burst animation when a channel is starred/favorited.
-     * Brings instant dopamine, character, and tactile celebration.
+     * Joyful spring burst animation when a channel or category is starred/favorited.
      */
     fun animateFavoriteStar(view: View) {
         view.scaleX = 0.4f

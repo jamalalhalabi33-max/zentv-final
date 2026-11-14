@@ -19,7 +19,7 @@ import com.example.ui.util.FocusUtils
  * Supports partial favorite payload binding so starring a channel never reloads logos or jitters.
  */
 class PagedChannelAdapter(
-    private val onChannelClick: (Channel) -> Unit,
+    private val onChannelClick: (Channel, Int) -> Unit,
     private val onChannelToggleFavorite: (Channel, Int) -> Unit
 ) : PagingDataAdapter<Channel, PagedChannelAdapter.ChannelViewHolder>(CHANNEL_DIFF) {
 
@@ -71,6 +71,15 @@ class PagedChannelAdapter(
         val effectiveFav = favoriteOverrides[channel.id] ?: channel.isFavorite
         channel.isFavorite = effectiveFav
         holder.bind(channel)
+
+        // Prefetch next 6 logos ahead so logos appear instantaneously as user scrolls
+        val maxLookahead = minOf(itemCount - 1, position + 6)
+        if (position + 1 <= maxLookahead) {
+            val loader = TvImageLoader.get(holder.itemView.context)
+            for (idx in (position + 1)..maxLookahead) {
+                peek(idx)?.logoUrl?.let { loader.preload(holder.itemView.context, it) }
+            }
+        }
     }
 
     override fun onBindViewHolder(
@@ -102,14 +111,15 @@ class PagedChannelAdapter(
         private var boundChannel: Channel? = null
 
         init {
-            FocusUtils.applyFocusHighlight(cardRoot, scale = 1.0f, elevationDp = 4f)
+            FocusUtils.applyFocusHighlight(cardRoot, scale = 1.0f, elevationDp = 0f)
             FocusUtils.applyPressFeedback(cardRoot)
             cardRoot.isFocusable = true
             cardRoot.isClickable = true
             cardRoot.isLongClickable = true
 
             cardRoot.setOnClickListener {
-                boundChannel?.let(onChannelClick)
+                val ch = boundChannel ?: return@setOnClickListener
+                onChannelClick(ch, bindingAdapterPosition)
             }
 
             ivFavStar.setOnClickListener {

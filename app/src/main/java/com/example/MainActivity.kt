@@ -38,9 +38,7 @@ import androidx.paging.LoadState
 import androidx.paging.Pager
 import androidx.paging.PagingConfig
 import androidx.recyclerview.widget.GridLayoutManager
-import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
-import androidx.recyclerview.widget.SimpleItemAnimator
 import com.example.data.db.ChannelPagingSource
 import com.example.data.db.ZenDatabaseHelper
 import com.example.data.image.TvImageLoader
@@ -57,6 +55,8 @@ import com.example.ui.adapter.PlayerAdapter
 import com.example.ui.adapter.PlaylistAdapter
 import com.example.ui.dialog.AddPlaylistDialog
 import com.example.ui.util.FocusUtils
+import com.example.ui.util.TvGridLayoutManager
+import com.example.ui.util.TvLinearLayoutManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -121,7 +121,7 @@ class MainActivity : FragmentActivity() {
     private lateinit var playerAdapter: PlayerAdapter
 
     // State tracking
-    private var currentTab = 0 // 0 = Playlists, 1 = Favorites, 2 = Settings
+    private var currentTab = 1 // 0 = Playlists, 1 = Favorites (default), 2 = Settings
     private var browseLevel = 0 // 0 = Playlists, 1 = Categories, 2 = Channels
     private var activePlaylist: Playlist? = null
     private var activeCategory: String? = null
@@ -129,6 +129,16 @@ class MainActivity : FragmentActivity() {
     private var currentSearchQuery = ""
     private var searchJob: Job? = null
     private var pagingJob: Job? = null
+    private var countJob: Job? = null
+
+    private var awaitingPlayerReturn = false
+    private var lastPlayedChannelPos = RecyclerView.NO_POSITION
+    private var lastPlayedInFavorites = false
+    private var pendingChannelFocusPos = RecyclerView.NO_POSITION
+
+    private val navPrefs by lazy {
+        getSharedPreferences("zentv_nav_state", Context.MODE_PRIVATE)
+    }
 
     private val httpClientLazy = lazy {
         OkHttpClient.Builder()
@@ -157,12 +167,53 @@ class MainActivity : FragmentActivity() {
         setupNavigation()
         setupBackHandler()
 
-        // Mark initial active tab cleanly
-        navTabPlaylists.isSelected = true
-        loadPlaylists()
+        val shouldRestoreFromPlayer = navPrefs.getBoolean(KEY_AWAITING_PLAYER_RETURN, false)
+        if (savedInstanceState != null || shouldRestoreFromPlayer) {
+            restoreNavigationState(savedInstanceState)
+        } else {
+            // Always start on Favorites tab when opening the app fresh
+            selectTab(1)
+            navTabFavorites.requestFocus()
+            if (!navPrefs.getBoolean(KEY_STORAGE_PROMPTED, false)) {
+                navPrefs.edit().putBoolean(KEY_STORAGE_PROMPTED, true).apply()
+                checkAndRequestStoragePermission()
+            }
+        }
+    }
 
-        // Ask for file access on first launch so built-in file browser works cleanly
-        checkAndRequestStoragePermission()
+    override fun onResume() {
+        super.onResume()
+        if (awaitingPlayerReturn) {
+            awaitingPlayerReturn = false
+            navPrefs.edit().putBoolean(KEY_AWAITING_PLAYER_RETURN, false).apply()
+            restoreLastPlayedFocus()
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putInt(KEY_TAB, currentTab)
+        outState.putInt(KEY_LEVEL, browseLevel)
+        outState.putString(KEY_PLAYLIST_ID, activePlaylist?.id)
+        outState.putString(KEY_CATEGORY, activeCategory)
+        outState.putBoolean(KEY_RETURN_TO_FAV, returnToFavoritesOnBack)
+        outState.putString(KEY_SEARCH, currentSearchQuery)
+        outState.putInt(KEY_CHANNEL_POS, lastPlayedChannelPos)
+        outState.putBoolean(KEY_IN_FAV_TAB, lastPlayedInFavorites)
+        persistNavigationState(awaitingPlayer = awaitingPlayerReturn)
+    }
+
+    companion object {
+        private const val KEY_TAB = "nav_tab"
+        private const val KEY_LEVEL = "nav_level"
+        private const val KEY_PLAYLIST_ID = "nav_playlist_id"
+        private const val KEY_CATEGORY = "nav_category"
+        private const val KEY_RETURN_TO_FAV = "nav_return_to_fav"
+        private const val KEY_SEARCH = "nav_search"
+        private const val KEY_CHANNEL_POS = "nav_channel_pos"
+        private const val KEY_IN_FAV_TAB = "nav_in_fav_tab"
+        private const val KEY_AWAITING_PLAYER_RETURN = "nav_awaiting_player"
+        private const val KEY_STORAGE_PROMPTED = "storage_prompted_once"
     }
 
     private fun getPlaylistAndCategorySpanCount(): Int {
@@ -215,11 +266,13 @@ class MainActivity : FragmentActivity() {
 
         val playlistSpan = getPlaylistAndCategorySpanCount()
         val channelSpan = getChannelSpanCount()
+        val sidebarProvider = { activeSidebarTabView() }
 
-        rvPlaylists.layoutManager = GridLayoutManager(this, playlistSpan)
+        rvPlaylists.layoutManager = TvGridLayoutManager(this, playlistSpan, sidebarProvider)
         rvPlaylists.setHasFixedSize(true)
+        rvPlaylists.itemAnimator = null
 
-        val catLm = GridLayoutManager(this, playlistSpan).apply {
+        val catLm = TvGridLayoutManager(this, playlistSpan, sidebarProvider).apply {
             spanSizeLookup = object : GridLayoutManager.SpanSizeLookup() {
                 override fun getSpanSize(position: Int): Int {
                     // Index 0 ("All Channels") always crowns the top across full width
@@ -229,16 +282,17 @@ class MainActivity : FragmentActivity() {
         }
         rvCategories.layoutManager = catLm
         rvCategories.setHasFixedSize(true)
+        rvCategories.itemAnimator = null
 
-        // Tight pools & zero-blink animators tuned for 40,000+ channels on 1GB RAM TV sticks
-        rvChannels.layoutManager = GridLayoutManager(this, channelSpan)
+        // Tight pools & zero-animator rendering tuned for 40,000+ channels on 1GB RAM TV sticks
+        rvChannels.layoutManager = TvGridLayoutManager(this, channelSpan, sidebarProvider)
         rvChannels.setHasFixedSize(true)
         rvChannels.setItemViewCacheSize(10)
         rvChannels.recycledViewPool.setMaxRecycledViews(0, 18)
-        (rvChannels.itemAnimator as? SimpleItemAnimator)?.supportsChangeAnimations = false
+        rvChannels.itemAnimator = null
 
         val favSpanCount = if (channelSpan == 3) 6 else channelSpan
-        val favLm = GridLayoutManager(this, favSpanCount).apply {
+        val favLm = TvGridLayoutManager(this, favSpanCount, sidebarProvider).apply {
             spanSizeLookup = object : GridLayoutManager.SpanSizeLookup() {
                 override fun getSpanSize(position: Int): Int {
                     return when (favoritesAdapter.getItemViewType(position)) {
@@ -255,10 +309,11 @@ class MainActivity : FragmentActivity() {
         rvFavorites.recycledViewPool.setMaxRecycledViews(FavoritesAdapter.VIEW_TYPE_HEADER, 2)
         rvFavorites.recycledViewPool.setMaxRecycledViews(FavoritesAdapter.VIEW_TYPE_CATEGORY, 8)
         rvFavorites.recycledViewPool.setMaxRecycledViews(FavoritesAdapter.VIEW_TYPE_CHANNEL, 14)
-        (rvFavorites.itemAnimator as? SimpleItemAnimator)?.supportsChangeAnimations = false
+        rvFavorites.itemAnimator = null
 
-        rvPlayers.layoutManager = LinearLayoutManager(this)
+        rvPlayers.layoutManager = TvLinearLayoutManager(this, sidebarProvider)
         rvPlayers.setHasFixedSize(true)
+        rvPlayers.itemAnimator = null
 
         // Apply focus highlights with scale = 1.0f to guarantee zero overflow
         FocusUtils.applyFocusHighlight(navTabPlaylists, scale = 1.0f)
@@ -290,13 +345,17 @@ class MainActivity : FragmentActivity() {
 
         categoryAdapter = CategoryAdapter(
             allChannelsLabel = getString(R.string.category_all),
-            onCategoryClick = { category -> openCategory(category.name) },
+            onCategoryClick = { category -> openCategory(category.name, category.count) },
             onCategoryLongClick = { category, pos -> toggleCategoryFavorite(category, pos) }
         )
         rvCategories.adapter = categoryAdapter
 
         channelAdapter = PagedChannelAdapter(
-            onChannelClick = { channel -> playChannel(channel) },
+            onChannelClick = { channel, pos ->
+                lastPlayedInFavorites = false
+                lastPlayedChannelPos = pos
+                playChannel(channel)
+            },
             onChannelToggleFavorite = { channel, pos -> toggleChannelFavoritePaged(channel, pos) }
         )
         rvChannels.adapter = channelAdapter
@@ -319,6 +378,11 @@ class MainActivity : FragmentActivity() {
                         }
                     } else {
                         layoutPlaylistEmpty.visibility = View.GONE
+                        val restorePos = pendingChannelFocusPos
+                        if (restorePos in 0 until channelAdapter.itemCount) {
+                            pendingChannelFocusPos = RecyclerView.NO_POSITION
+                            scrollToPositionAndFocus(rvChannels, restorePos)
+                        }
                     }
                 }
             }
@@ -327,7 +391,11 @@ class MainActivity : FragmentActivity() {
         favoritesAdapter = FavoritesAdapter(
             onCategoryClick = { favCat -> openFavoriteCategory(favCat) },
             onCategoryLongClick = { favCat -> removeFavoriteCategoryFromTab(favCat) },
-            onChannelClick = { channel -> playChannel(channel) },
+            onChannelClick = { channel, pos ->
+                lastPlayedInFavorites = true
+                lastPlayedChannelPos = pos
+                playChannel(channel)
+            },
             onChannelToggleFavorite = { channel, pos -> toggleFavoriteInFavoritesTab(channel, pos) }
         )
         rvFavorites.adapter = favoritesAdapter
@@ -425,10 +493,11 @@ class MainActivity : FragmentActivity() {
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
                 val query = s?.toString()?.trim() ?: ""
                 btnClearSearch.visibility = if (query.isNotEmpty()) View.VISIBLE else View.GONE
+                if (query == currentSearchQuery) return
 
                 searchJob?.cancel()
                 searchJob = lifecycleScope.launch {
-                    delay(180)
+                    delay(220)
                     currentSearchQuery = query
                     handleSearchQueryChanged()
                 }
@@ -449,6 +518,15 @@ class MainActivity : FragmentActivity() {
         }
     }
 
+    private fun activeSidebarTabView(): View {
+        return when {
+            currentTab == 0 && returnToFavoritesOnBack -> navTabFavorites
+            currentTab == 0 -> navTabPlaylists
+            currentTab == 1 -> navTabFavorites
+            else -> navTabSettings
+        }
+    }
+
     private fun deactivateSearchCursor() {
         etSearchQuery.isCursorVisible = false
         etSearchQuery.isFocusableInTouchMode = false
@@ -465,13 +543,14 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun handleSearchQueryChanged() {
+        val searchFocused = etSearchQuery.hasFocus() || etSearchQuery.isCursorVisible
         if (currentTab != 0) {
-            selectTab(0)
+            selectTab(0, focusTarget = false)
         }
 
         if (currentSearchQuery.isEmpty()) {
             if (browseLevel == 2) {
-                loadChannelsForActiveSelection()
+                loadChannelsForActiveSelection(focusGrid = !searchFocused)
             }
             return
         }
@@ -487,11 +566,12 @@ class MainActivity : FragmentActivity() {
                     rvCategories.visibility = View.GONE
                     rvChannels.visibility = View.VISIBLE
                     updateContentTopBar()
-                    loadChannelsForActiveSelection()
+                    // Keep focus in search input while typing so user is never kicked out after 1 letter
+                    loadChannelsForActiveSelection(focusGrid = !searchFocused)
                 }
             }
         } else {
-            loadChannelsForActiveSelection()
+            loadChannelsForActiveSelection(focusGrid = !searchFocused)
         }
     }
 
@@ -532,7 +612,7 @@ class MainActivity : FragmentActivity() {
                     currentSearchQuery = ""
                     btnClearSearch.visibility = View.GONE
                     if (browseLevel == 2) {
-                        loadChannelsForActiveSelection()
+                        loadChannelsForActiveSelection(focusGrid = true)
                     }
                     return
                 }
@@ -542,20 +622,22 @@ class MainActivity : FragmentActivity() {
                     return
                 }
 
-                if (currentTab != 0) {
-                    selectTab(0)
-                    navTabPlaylists.requestFocus()
+                val focused = currentFocus
+                val inSidebar = focused == navTabPlaylists ||
+                    focused == navTabFavorites ||
+                    focused == navTabSettings ||
+                    focused == btnAddPlaylist ||
+                    focused == etSearchQuery ||
+                    focused == btnClearSearch
+
+                if (!inSidebar) {
+                    activeSidebarTabView().requestFocus()
                     return
                 }
 
-                val focused = currentFocus
-                if (focused != null &&
-                    focused != navTabPlaylists &&
-                    focused != navTabFavorites &&
-                    focused != navTabSettings &&
-                    focused != etSearchQuery
-                ) {
-                    navTabPlaylists.requestFocus()
+                if (currentTab != 1) {
+                    selectTab(1)
+                    navTabFavorites.requestFocus()
                     return
                 }
 
@@ -565,7 +647,7 @@ class MainActivity : FragmentActivity() {
         })
     }
 
-    private fun selectTab(index: Int) {
+    private fun selectTab(index: Int, focusTarget: Boolean = true) {
         currentTab = index
         contentFlipper.displayedChild = index
 
@@ -574,9 +656,15 @@ class MainActivity : FragmentActivity() {
         navTabSettings.isSelected = (index == 2)
 
         when (index) {
-            0 -> updateContentTopBar()
-            1 -> loadFavorites()
-            2 -> loadSettings()
+            0 -> {
+                if (browseLevel == 0 && playlistAdapter.itemCount == 0) {
+                    loadPlaylists()
+                } else {
+                    updateContentTopBar()
+                }
+            }
+            1 -> loadFavorites(focusGrid = focusTarget)
+            2 -> loadSettings(focusGrid = focusTarget)
         }
     }
 
@@ -644,7 +732,7 @@ class MainActivity : FragmentActivity() {
         }
     }
 
-    private fun openCategory(categoryName: String) {
+    private fun openCategory(categoryName: String, knownCount: Int? = null) {
         returnToFavoritesOnBack = false
         browseLevel = 2
         activeCategory = if (categoryName == getString(R.string.category_all)) null else categoryName
@@ -653,25 +741,44 @@ class MainActivity : FragmentActivity() {
         layoutPlaylistEmpty.visibility = View.GONE
 
         updateContentTopBar()
-        loadChannelsForActiveSelection()
+        loadChannelsForActiveSelection(focusGrid = true, knownTotalCount = knownCount)
     }
 
-    private fun loadChannelsForActiveSelection() {
+    private fun loadChannelsForActiveSelection(
+        focusGrid: Boolean = true,
+        knownTotalCount: Int? = null,
+        restoreScrollPosition: Int = RecyclerView.NO_POSITION
+    ) {
         val playlist = activePlaylist ?: return
         val cat = activeCategory
         val query = currentSearchQuery.ifBlank { null }
 
         pagingJob?.cancel()
+        countJob?.cancel()
         channelAdapter.clearOverrides()
-        rvChannels.scrollToPosition(0)
+        pendingChannelFocusPos = if (restoreScrollPosition >= 0) restoreScrollPosition else RecyclerView.NO_POSITION
+        rvChannels.scrollToPosition(if (restoreScrollPosition >= 0) restoreScrollPosition else 0)
 
-        lifecycleScope.launch {
-            val totalCount = withContext(Dispatchers.IO) {
-                db.getChannelCount(playlist.id, cat, query)
-            }
+        val immediateCount = when {
+            knownTotalCount != null -> knownTotalCount
+            cat == null && query == null -> playlist.channelCount
+            else -> null
+        }
+
+        if (immediateCount != null) {
             if (browseLevel == 2 && currentTab == 0) {
-                tvBreadcrumbBadge.text = "$totalCount CH"
+                tvBreadcrumbBadge.text = "$immediateCount CH"
                 tvBreadcrumbBadge.visibility = View.VISIBLE
+            }
+        } else {
+            countJob = lifecycleScope.launch {
+                val totalCount = withContext(Dispatchers.IO) {
+                    db.getChannelCount(playlist.id, cat, query)
+                }
+                if (browseLevel == 2 && currentTab == 0) {
+                    tvBreadcrumbBadge.text = "$totalCount CH"
+                    tvBreadcrumbBadge.visibility = View.VISIBLE
+                }
             }
         }
 
@@ -696,7 +803,9 @@ class MainActivity : FragmentActivity() {
                 channelAdapter.submitData(pagingData)
             }
         }
-        rvChannels.requestFocus()
+        if (focusGrid) {
+            rvChannels.requestFocus()
+        }
     }
 
     private fun handleBackInsidePlaylists() {
@@ -935,7 +1044,7 @@ class MainActivity : FragmentActivity() {
         return items
     }
 
-    private fun loadFavorites() {
+    private fun loadFavorites(focusGrid: Boolean = true, restorePosition: Int = RecyclerView.NO_POSITION) {
         updateContentTopBar()
         lifecycleScope.launch {
             val (favCategories, favChannels) = withContext(Dispatchers.IO) {
@@ -946,10 +1055,17 @@ class MainActivity : FragmentActivity() {
                 if (items.isEmpty()) {
                     layoutFavoritesEmpty.visibility = View.VISIBLE
                     rvFavorites.visibility = View.GONE
+                    if (focusGrid && etSearchQuery.hasFocus()) {
+                        navTabFavorites.requestFocus()
+                    }
                 } else {
                     layoutFavoritesEmpty.visibility = View.GONE
                     rvFavorites.visibility = View.VISIBLE
-                    rvFavorites.requestFocus()
+                    if (restorePosition in items.indices) {
+                        scrollToPositionAndFocus(rvFavorites, restorePosition)
+                    } else if (focusGrid) {
+                        rvFavorites.requestFocus()
+                    }
                 }
             }
         }
@@ -958,7 +1074,7 @@ class MainActivity : FragmentActivity() {
     private fun openFavoriteCategory(favCat: FavoriteCategory) {
         lifecycleScope.launch {
             val playlist = withContext(Dispatchers.IO) {
-                db.getPlaylists().firstOrNull { it.id == favCat.playlistId }
+                db.getPlaylistById(favCat.playlistId)
             }
             if (playlist == null) {
                 withContext(Dispatchers.IO) { db.removeFavoriteCategory(favCat.id) }
@@ -983,7 +1099,8 @@ class MainActivity : FragmentActivity() {
             layoutPlaylistEmpty.visibility = View.GONE
 
             updateContentTopBar()
-            loadChannelsForActiveSelection()
+            val expectedCount = if (favCat.isAllChannels) playlist.channelCount else favCat.channelCount
+            loadChannelsForActiveSelection(focusGrid = true, knownTotalCount = expectedCount)
         }
     }
 
@@ -1055,21 +1172,138 @@ class MainActivity : FragmentActivity() {
     // ==========================================
     // SETTINGS TAB
     // ==========================================
-    private fun loadSettings() {
+    private fun loadSettings(focusGrid: Boolean = true) {
         updateContentTopBar()
         val players = settingsManager.getInstalledVideoPlayers()
         val currentPref = settingsManager.getPreferredPlayerPackage()
         playerAdapter.submitData(players, currentPref)
-        rvPlayers.requestFocus()
+        if (focusGrid) {
+            rvPlayers.requestFocus()
+        }
     }
 
     // ==========================================
-    // STREAM PLAYBACK
+    // STREAM PLAYBACK & RETURN RESTORATION
     // ==========================================
     private fun playChannel(channel: Channel) {
+        awaitingPlayerReturn = true
+        persistNavigationState(awaitingPlayer = true)
         val success = settingsManager.launchStream(channel.streamUrl)
         if (!success) {
+            awaitingPlayerReturn = false
+            navPrefs.edit().putBoolean(KEY_AWAITING_PLAYER_RETURN, false).apply()
             Toast.makeText(this, "Could not open stream: ${channel.name}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun persistNavigationState(awaitingPlayer: Boolean) {
+        navPrefs.edit()
+            .putInt(KEY_TAB, currentTab)
+            .putInt(KEY_LEVEL, browseLevel)
+            .putString(KEY_PLAYLIST_ID, activePlaylist?.id)
+            .putString(KEY_CATEGORY, activeCategory)
+            .putBoolean(KEY_RETURN_TO_FAV, returnToFavoritesOnBack)
+            .putString(KEY_SEARCH, currentSearchQuery)
+            .putInt(KEY_CHANNEL_POS, lastPlayedChannelPos)
+            .putBoolean(KEY_IN_FAV_TAB, lastPlayedInFavorites)
+            .putBoolean(KEY_AWAITING_PLAYER_RETURN, awaitingPlayer)
+            .apply()
+    }
+
+    private fun restoreNavigationState(savedInstanceState: Bundle?) {
+        val tab = savedInstanceState?.getInt(KEY_TAB, 1) ?: navPrefs.getInt(KEY_TAB, 1)
+        val level = savedInstanceState?.getInt(KEY_LEVEL, 0) ?: navPrefs.getInt(KEY_LEVEL, 0)
+        val playlistId = savedInstanceState?.getString(KEY_PLAYLIST_ID) ?: navPrefs.getString(KEY_PLAYLIST_ID, null)
+        val category = savedInstanceState?.getString(KEY_CATEGORY) ?: navPrefs.getString(KEY_CATEGORY, null)
+        val returnFav = savedInstanceState?.getBoolean(KEY_RETURN_TO_FAV, false)
+            ?: navPrefs.getBoolean(KEY_RETURN_TO_FAV, false)
+        val savedSearch = savedInstanceState?.getString(KEY_SEARCH) ?: navPrefs.getString(KEY_SEARCH, "") ?: ""
+        val channelPos = savedInstanceState?.getInt(KEY_CHANNEL_POS, RecyclerView.NO_POSITION)
+            ?: navPrefs.getInt(KEY_CHANNEL_POS, RecyclerView.NO_POSITION)
+        val inFavTab = savedInstanceState?.getBoolean(KEY_IN_FAV_TAB, false)
+            ?: navPrefs.getBoolean(KEY_IN_FAV_TAB, false)
+
+        awaitingPlayerReturn = false
+        navPrefs.edit().putBoolean(KEY_AWAITING_PLAYER_RETURN, false).apply()
+
+        lastPlayedChannelPos = channelPos
+        lastPlayedInFavorites = inFavTab
+        returnToFavoritesOnBack = returnFav
+        currentSearchQuery = savedSearch
+        if (savedSearch.isNotEmpty()) {
+            etSearchQuery.setText(savedSearch)
+            btnClearSearch.visibility = View.VISIBLE
+        }
+
+        if (tab == 1) {
+            selectTab(1, focusTarget = false)
+            loadFavorites(focusGrid = true, restorePosition = channelPos)
+            return
+        }
+
+        if (tab == 2) {
+            selectTab(2, focusTarget = true)
+            return
+        }
+
+        // tab == 0: restore playlist / category / channels view cleanly
+        currentTab = 0
+        contentFlipper.displayedChild = 0
+        navTabPlaylists.isSelected = !returnFav
+        navTabFavorites.isSelected = returnFav
+        navTabSettings.isSelected = false
+
+        if (level == 0 || playlistId.isNullOrBlank()) {
+            loadPlaylists()
+            return
+        }
+
+        lifecycleScope.launch {
+            val playlist = withContext(Dispatchers.IO) { db.getPlaylistById(playlistId) }
+            if (playlist == null) {
+                selectTab(1)
+                return@launch
+            }
+            activePlaylist = playlist
+            if (level == 1) {
+                openPlaylist(playlist)
+            } else {
+                browseLevel = 2
+                activeCategory = category
+                rvPlaylists.visibility = View.GONE
+                rvCategories.visibility = View.GONE
+                rvChannels.visibility = View.VISIBLE
+                layoutPlaylistEmpty.visibility = View.GONE
+                updateContentTopBar()
+                loadChannelsForActiveSelection(focusGrid = true, restoreScrollPosition = channelPos)
+            }
+        }
+    }
+
+    private fun restoreLastPlayedFocus() {
+        val pos = lastPlayedChannelPos
+        if (pos < 0) return
+        if (lastPlayedInFavorites && currentTab == 1 && rvFavorites.visibility == View.VISIBLE) {
+            scrollToPositionAndFocus(rvFavorites, pos)
+        } else if (!lastPlayedInFavorites && currentTab == 0 && browseLevel == 2 && rvChannels.visibility == View.VISIBLE) {
+            scrollToPositionAndFocus(rvChannels, pos)
+        }
+    }
+
+    private fun scrollToPositionAndFocus(rv: RecyclerView, position: Int) {
+        val count = rv.adapter?.itemCount ?: 0
+        if (position !in 0 until count) return
+        rv.scrollToPosition(position)
+        rv.post {
+            val holder = rv.findViewHolderForAdapterPosition(position)
+            if (holder != null) {
+                holder.itemView.requestFocus()
+            } else {
+                rv.layoutManager?.scrollToPosition(position)
+                rv.post {
+                    rv.findViewHolderForAdapterPosition(position)?.itemView?.requestFocus() ?: rv.requestFocus()
+                }
+            }
         }
     }
 
