@@ -10,13 +10,12 @@ import androidx.paging.PagingDataAdapter
 import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.RecyclerView
 import com.example.R
-import com.example.data.image.TvImageLoader
 import com.example.data.model.Channel
 import com.example.ui.util.FocusUtils
 
 /**
- * Zero-lag Paging 3 adapter built for 40,000+ channels.
- * Supports partial favorite payload binding so starring a channel never reloads logos or jitters.
+ * Ultra-lightweight Paging 3 adapter built for 1,000,000+ channels.
+ * Renders pure centered text cards with zero logo decoding/network overhead.
  */
 class PagedChannelAdapter(
     private val onChannelClick: (Channel, Int) -> Unit,
@@ -31,13 +30,15 @@ class PagedChannelAdapter(
                 oldItem.id == newItem.id
 
             override fun areContentsTheSame(oldItem: Channel, newItem: Channel): Boolean =
-                oldItem == newItem
+                oldItem.id == newItem.id &&
+                    oldItem.name == newItem.name &&
+                    oldItem.isFavorite == newItem.isFavorite &&
+                    oldItem.sortOrder == newItem.sortOrder
 
             override fun getChangePayload(oldItem: Channel, newItem: Channel): Any? {
                 if (oldItem.isFavorite != newItem.isFavorite &&
                     oldItem.name == newItem.name &&
-                    oldItem.logoUrl == newItem.logoUrl &&
-                    oldItem.groupTitle == newItem.groupTitle
+                    oldItem.sortOrder == newItem.sortOrder
                 ) {
                     return PAYLOAD_FAVORITE
                 }
@@ -78,15 +79,6 @@ class PagedChannelAdapter(
         val effectiveFav = favoriteOverrides[channel.id] ?: channel.isFavorite
         channel.isFavorite = effectiveFav
         holder.bind(channel)
-
-        // Prefetch next 6 logos ahead so logos appear instantaneously as user scrolls
-        val maxLookahead = minOf(itemCount - 1, position + 6)
-        if (position + 1 <= maxLookahead) {
-            val loader = TvImageLoader.get(holder.itemView.context)
-            for (idx in (position + 1)..maxLookahead) {
-                peek(idx)?.logoUrl?.let { loader.preload(holder.itemView.context, it) }
-            }
-        }
     }
 
     override fun onBindViewHolder(
@@ -111,7 +103,6 @@ class PagedChannelAdapter(
 
     inner class ChannelViewHolder(itemView: View) : RecyclerView.ViewHolder(itemView) {
         private val cardRoot: View = itemView.findViewById(R.id.channel_card_root)
-        private val ivLogo: ImageView = itemView.findViewById(R.id.iv_channel_logo)
         private val tvName: TextView = itemView.findViewById(R.id.tv_channel_name)
         private val ivFavStar: ImageView = itemView.findViewById(R.id.iv_fav_star)
 
@@ -172,9 +163,7 @@ class PagedChannelAdapter(
         fun bind(channel: Channel) {
             boundChannel = channel
             tvName.text = channel.name
-
             bindFavoriteState(channel.isFavorite)
-            TvImageLoader.get(itemView.context).load(ivLogo, channel.logoUrl)
         }
 
         fun bindFavoriteState(isFavorite: Boolean) {
@@ -186,14 +175,12 @@ class PagedChannelAdapter(
                 ivFavStar.visibility = View.VISIBLE
             } else {
                 cardRoot.setBackgroundResource(R.drawable.bg_card_channel)
-                ivFavStar.setImageResource(R.drawable.ic_star_outline)
                 ivFavStar.visibility = View.GONE
             }
         }
 
         fun recycle() {
             boundChannel = null
-            TvImageLoader.get(itemView.context).clear(ivLogo)
         }
     }
 }

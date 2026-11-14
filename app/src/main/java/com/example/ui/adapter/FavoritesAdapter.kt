@@ -84,7 +84,7 @@ class FavoritesAdapter(
                 inflater.inflate(R.layout.item_category_card, parent, false)
             )
             else -> FavChannelViewHolder(
-                inflater.inflate(R.layout.item_channel_row, parent, false)
+                inflater.inflate(R.layout.item_favorite_channel_card, parent, false)
             )
         }
     }

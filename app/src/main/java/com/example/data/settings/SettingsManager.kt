@@ -124,7 +124,7 @@ class SettingsManager(private val context: Context) {
         return result
     }
 
-    fun buildStreamIntent(streamUrl: String, allowNewTask: Boolean = context !is android.app.Activity): Intent? {
+    fun buildStreamIntent(streamUrl: String, forceNewTask: Boolean = true): Intent? {
         val uri = Uri.parse(streamUrl)
         val prefPkg = getPreferredPlayerPackage()
         val prefAct = getPreferredPlayerActivity()
@@ -137,7 +137,7 @@ class SettingsManager(private val context: Context) {
                 if (!prefAct.isNullOrEmpty()) {
                     setClassName(prefPkg, prefAct)
                 }
-                if (allowNewTask) {
+                if (forceNewTask) {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
             }
@@ -148,13 +148,13 @@ class SettingsManager(private val context: Context) {
 
         val genericIntent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, "video/*")
-            if (allowNewTask) {
+            if (forceNewTask) {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
         }
         return if (genericIntent.resolveActivity(pm) != null) {
             Intent.createChooser(genericIntent, "Play channel with").apply {
-                if (allowNewTask) {
+                if (forceNewTask && context !is android.app.Activity) {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
             }

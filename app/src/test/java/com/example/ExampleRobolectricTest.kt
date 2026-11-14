@@ -191,4 +191,48 @@ class ExampleRobolectricTest {
         assertTrue(searchInput.isFocusable)
         assertFalse(searchInput.isFocusableInTouchMode)
     }
+
+    @Test
+    fun `cached playlist categories and logo-free channel browse vs favorite logos work`() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val db = ZenDatabaseHelper.getInstance(context)
+        val playlistId = "cached_cat_pl"
+        val channels = listOf(
+            Channel("${playlistId}_1", playlistId, "Cached", "Alpha TV", "http://cdn.example.com/a.png", "News", "http://stream/1", isFavorite = true, sortOrder = 1L),
+            Channel("${playlistId}_2", playlistId, "Cached", "Beta TV", "http://cdn.example.com/b.png", "Sports", "http://stream/2", isFavorite = false, sortOrder = 2L),
+            Channel("${playlistId}_3", playlistId, "Cached", "Gamma TV", "http://cdn.example.com/c.png", "Sports", "http://stream/3", isFavorite = false, sortOrder = 3L)
+        )
+        db.insertPlaylist(Playlist(playlistId, "Cached", "URL", "http://example.com/c.m3u", channels.size), channels)
+
+        // Categories come directly from persistent playlist_categories storage cache
+        val categories = db.getCategories(playlistId)
+        assertEquals(2, categories.size)
+        assertEquals("News", categories[0].name)
+        assertEquals(1, categories[0].count)
+        assertEquals("Sports", categories[1].name)
+        assertEquals(2, categories[1].count)
+
+        // Channel browse queries skip logo URLs for zero heap overhead
+        val browsed = db.getChannelsAfterKey(playlistId, null, null, 0L, 10)
+        assertEquals(3, browsed.size)
+        assertTrue(browsed.all { it.logoUrl == null })
+
+        // Favorites query retains logo URLs for showcase display
+        val favs = db.getFavorites().filter { it.playlistId == playlistId }
+        assertEquals(1, favs.size)
+        assertEquals("http://cdn.example.com/a.png", favs.first().logoUrl)
+
+        // Verify centered text-only browse card vs 2x logo Favorites showcase card
+        val inflater = android.view.LayoutInflater.from(context)
+        val browseCard = inflater.inflate(R.layout.item_channel_row, null)
+        assertNull(browseCard.findViewById<android.view.View>(R.id.iv_channel_logo))
+        assertNotNull(browseCard.findViewById<android.widget.TextView>(R.id.tv_channel_name))
+
+        val favCard = inflater.inflate(R.layout.item_favorite_channel_card, null)
+        assertNotNull(favCard.findViewById<android.widget.ImageView>(R.id.iv_channel_logo))
+        val logoContainer = favCard.findViewById<android.view.View>(R.id.fl_logo_container)
+        val expected108dp = (108 * context.resources.displayMetrics.density).toInt()
+        assertEquals(expected108dp, logoContainer.layoutParams.width)
+        assertEquals(expected108dp, logoContainer.layoutParams.height)
+    }
 }

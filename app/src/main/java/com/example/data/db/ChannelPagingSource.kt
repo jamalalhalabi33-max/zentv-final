@@ -44,13 +44,24 @@ class ChannelPagingSource(
                     }
                     is LoadParams.Refresh -> {
                         val anchor = params.key ?: initialAnchorOrder
-                        db.getChannelsAfterKey(
+                        val fetched = db.getChannelsAfterKey(
                             playlistId = playlistId,
                             category = category,
                             searchQuery = searchQuery,
                             afterSortOrder = anchor,
                             limit = loadSize
                         )
+                        if (fetched.isEmpty() && anchor > 0L) {
+                            db.getChannelsAfterKey(
+                                playlistId = playlistId,
+                                category = category,
+                                searchQuery = searchQuery,
+                                afterSortOrder = 0L,
+                                limit = loadSize
+                            )
+                        } else {
+                            fetched
+                        }
                     }
                 }
             }
@@ -60,7 +71,7 @@ class ChannelPagingSource(
                 items.first().sortOrder <= 1L -> null
                 params is LoadParams.Append -> null
                 params is LoadParams.Prepend && items.size < loadSize -> null
-                params is LoadParams.Refresh && (params.key ?: initialAnchorOrder) <= 0L -> null
+                params is LoadParams.Refresh && ((params.key ?: initialAnchorOrder) <= 0L || items.first().sortOrder <= 1L) -> null
                 else -> items.first().sortOrder
             }
 

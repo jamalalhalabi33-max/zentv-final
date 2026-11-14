@@ -30,7 +30,6 @@ import android.widget.TextView
 import android.widget.Toast
 import android.widget.ViewFlipper
 import androidx.activity.OnBackPressedCallback
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -135,6 +134,7 @@ class MainActivity : FragmentActivity() {
 
     private var awaitingPlayerReturn = false
     private var backKeyDownInWindow = false
+    private var isRestoringUi = false
     private var returnedFromPlayerElapsedMs = 0L
     private var lastPlayedChannelPos = RecyclerView.NO_POSITION
     private var lastPlayedChannelId: String? = null
@@ -145,13 +145,6 @@ class MainActivity : FragmentActivity() {
 
     private val navPrefs by lazy {
         getSharedPreferences("zentv_nav_state", Context.MODE_PRIVATE)
-    }
-
-    private val playerLauncher = registerForActivityResult(
-        ActivityResultContracts.StartActivityForResult()
-    ) {
-        returnedFromPlayerElapsedMs = SystemClock.elapsedRealtime()
-        backKeyDownInWindow = false
     }
 
     private val httpClientLazy = lazy {
@@ -195,16 +188,6 @@ class MainActivity : FragmentActivity() {
         }
     }
 
-    override fun onStart() {
-        super.onStart()
-        if (::rvChannels.isInitialized) {
-            rvChannels.setItemViewCacheSize(4)
-        }
-        if (::rvFavorites.isInitialized) {
-            rvFavorites.setItemViewCacheSize(4)
-        }
-    }
-
     override fun onResume() {
         super.onResume()
         backKeyDownInWindow = false
@@ -219,26 +202,12 @@ class MainActivity : FragmentActivity() {
     override fun onStop() {
         super.onStop()
         if (awaitingPlayerReturn) {
-            // Aggressively release caches before/during external video decoding on 1GB RAM sticks
+            // Release Favorites image cache & DB scratch buffers safely without mutating active RecyclerView pools
             TvImageLoader.get(this).releaseForPlayback()
             if (httpClientLazy.isInitialized()) {
                 httpClient.connectionPool.evictAll()
             }
             SQLiteDatabase.releaseMemory()
-            if (::rvChannels.isInitialized) {
-                rvChannels.setItemViewCacheSize(0)
-                rvChannels.recycledViewPool.clear()
-            }
-            if (::rvFavorites.isInitialized) {
-                rvFavorites.setItemViewCacheSize(0)
-                rvFavorites.recycledViewPool.clear()
-            }
-            if (::rvCategories.isInitialized) {
-                rvCategories.recycledViewPool.clear()
-            }
-            if (::rvPlaylists.isInitialized) {
-                rvPlaylists.recycledViewPool.clear()
-            }
         }
     }
 
@@ -581,7 +550,7 @@ class MainActivity : FragmentActivity() {
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
                 val query = s?.toString()?.trim() ?: ""
                 btnClearSearch.visibility = if (query.isNotEmpty()) View.VISIBLE else View.GONE
-                if (query == currentSearchQuery) return
+                if (isRestoringUi || query == currentSearchQuery) return
 
                 searchJob?.cancel()
                 searchJob = lifecycleScope.launch {
@@ -1303,7 +1272,7 @@ class MainActivity : FragmentActivity() {
     // STREAM PLAYBACK & RETURN RESTORATION
     // ==========================================
     private fun playChannel(channel: Channel) {
-        val intent = settingsManager.buildStreamIntent(channel.streamUrl, allowNewTask = false)
+        val intent = settingsManager.buildStreamIntent(channel.streamUrl, forceNewTask = true)
         if (intent == null) {
             Toast.makeText(this, R.string.error_playback, Toast.LENGTH_LONG).show()
             return
@@ -1315,7 +1284,7 @@ class MainActivity : FragmentActivity() {
         persistNavigationState(awaitingPlayer = true)
 
         try {
-            playerLauncher.launch(intent)
+            startActivity(intent)
         } catch (_: Exception) {
             awaitingPlayerReturn = false
             navPrefs.edit().putBoolean(KEY_AWAITING_PLAYER_RETURN, false).apply()
@@ -1367,8 +1336,10 @@ class MainActivity : FragmentActivity() {
         returnToFavoritesOnBack = returnFav
         currentSearchQuery = savedSearch
         if (savedSearch.isNotEmpty()) {
+            isRestoringUi = true
             etSearchQuery.setText(savedSearch)
             btnClearSearch.visibility = View.VISIBLE
+            isRestoringUi = false
         }
 
         if (tab == 1) {
@@ -1451,12 +1422,14 @@ class MainActivity : FragmentActivity() {
         if (position !in 0 until count) return
         rv.scrollToPosition(position)
         rv.post {
+            if (isFinishing || isDestroyed || !rv.isAttachedToWindow) return@post
             val holder = rv.findViewHolderForAdapterPosition(position)
             if (holder != null) {
                 holder.itemView.requestFocus()
             } else {
                 rv.layoutManager?.scrollToPosition(position)
                 rv.post {
+                    if (isFinishing || isDestroyed || !rv.isAttachedToWindow) return@post
                     rv.findViewHolderForAdapterPosition(position)?.itemView?.requestFocus() ?: rv.requestFocus()
                 }
             }

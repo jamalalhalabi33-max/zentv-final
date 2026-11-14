@@ -102,13 +102,13 @@ class TvImageLoader private constructor(context: Context) {
             .diskCachePolicy(CachePolicy.ENABLED)
             .networkCachePolicy(CachePolicy.ENABLED)
             .allowHardware(false)
-            .allowRgb565(true)
+            .allowRgb565(false)
             .crossfade(false)
             .build()
     }
 
     companion object {
-        private const val LOGO_DECODE_PX = 96
+        private const val LOGO_DECODE_PX = 216
         private const val FAILED_TTL_MS = 5 * 60 * 1000L
 
         @Volatile
@@ -168,7 +168,7 @@ class TvImageLoader private constructor(context: Context) {
             size(LOGO_DECODE_PX, LOGO_DECODE_PX)
             precision(Precision.INEXACT)
             allowHardware(false)
-            allowRgb565(true)
+            allowRgb565(false)
             crossfade(false)
             listener(
                 onError = { _, _ ->
@@ -201,7 +201,7 @@ class TvImageLoader private constructor(context: Context) {
             .size(LOGO_DECODE_PX, LOGO_DECODE_PX)
             .precision(Precision.INEXACT)
             .allowHardware(false)
-            .allowRgb565(true)
+            .allowRgb565(false)
             .listener(
                 onError = { _, _ ->
                     failedUrlTimestamps.put(url, System.currentTimeMillis())
