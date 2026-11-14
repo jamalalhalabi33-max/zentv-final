@@ -52,6 +52,13 @@ class PagedChannelAdapter(
         favoriteOverrides.clear()
     }
 
+    fun findPositionByChannelId(channelId: String): Int {
+        for (i in 0 until itemCount) {
+            if (peek(i)?.id == channelId) return i
+        }
+        return RecyclerView.NO_POSITION
+    }
+
     fun updateFavorite(position: Int, channelId: String, isFav: Boolean) {
         favoriteOverrides[channelId] = isFav
         if (position in 0 until itemCount) {
@@ -109,6 +116,7 @@ class PagedChannelAdapter(
         private val ivFavStar: ImageView = itemView.findViewById(R.id.iv_fav_star)
 
         private var boundChannel: Channel? = null
+        private var lastBoundFavorite: Boolean? = false
 
         init {
             FocusUtils.applyFocusHighlight(cardRoot, scale = 1.0f, elevationDp = 0f)
@@ -170,6 +178,8 @@ class PagedChannelAdapter(
         }
 
         fun bindFavoriteState(isFavorite: Boolean) {
+            if (lastBoundFavorite == isFavorite) return
+            lastBoundFavorite = isFavorite
             if (isFavorite) {
                 cardRoot.setBackgroundResource(R.drawable.bg_card_channel_fav)
                 ivFavStar.setImageResource(R.drawable.ic_star_filled)

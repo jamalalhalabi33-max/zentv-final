@@ -56,6 +56,16 @@ class FavoritesAdapter(
         }
     }
 
+    fun findPositionByChannelId(channelId: String): Int {
+        for (i in 0 until itemCount) {
+            val item = getItem(i)
+            if (item is FavoriteListItem.ChannelItem && item.channel.id == channelId) {
+                return i
+            }
+        }
+        return RecyclerView.NO_POSITION
+    }
+
     override fun getItemViewType(position: Int): Int {
         return when (getItem(position)) {
             is FavoriteListItem.Header -> VIEW_TYPE_HEADER
@@ -181,6 +191,7 @@ class FavoritesAdapter(
         private val ivFavStar: ImageView = itemView.findViewById(R.id.iv_fav_star)
 
         private var boundChannel: Channel? = null
+        private var lastBoundFavorite: Boolean? = null
 
         init {
             FocusUtils.applyFocusHighlight(cardRoot, scale = 1.0f, elevationDp = 0f)
@@ -235,14 +246,17 @@ class FavoritesAdapter(
             boundChannel = channel
             tvName.text = channel.name
 
-            if (channel.isFavorite) {
-                cardRoot.setBackgroundResource(R.drawable.bg_card_channel_fav)
-                ivFavStar.setImageResource(R.drawable.ic_star_filled)
-                ivFavStar.visibility = View.VISIBLE
-            } else {
-                cardRoot.setBackgroundResource(R.drawable.bg_card_channel)
-                ivFavStar.setImageResource(R.drawable.ic_star_outline)
-                ivFavStar.visibility = View.GONE
+            if (lastBoundFavorite != channel.isFavorite) {
+                lastBoundFavorite = channel.isFavorite
+                if (channel.isFavorite) {
+                    cardRoot.setBackgroundResource(R.drawable.bg_card_channel_fav)
+                    ivFavStar.setImageResource(R.drawable.ic_star_filled)
+                    ivFavStar.visibility = View.VISIBLE
+                } else {
+                    cardRoot.setBackgroundResource(R.drawable.bg_card_channel)
+                    ivFavStar.setImageResource(R.drawable.ic_star_outline)
+                    ivFavStar.visibility = View.GONE
+                }
             }
 
             TvImageLoader.get(itemView.context).load(ivLogo, channel.logoUrl)

@@ -6,6 +6,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.drawable.BitmapDrawable
 import android.util.Base64
+import android.util.LruCache
 import android.widget.ImageView
 import coil.ImageLoader
 import coil.decode.DataSource
@@ -30,33 +31,38 @@ import java.io.File
 import java.util.concurrent.TimeUnit
 
 /**
- * Fast, zero-glitch Coil image loader for PNG / JPEG / WebP / SVG / base64 channel logos:
- * - respectCacheHeaders(false) prevents IPTV servers without cache headers from resetting logos on category switches
- * - Synchronous MemoryCache check + URL tag guard eliminates wrong-logo flash on ViewHolder reuse
- * - Fast-fail timeouts (2.5s connect / 3.5s read) keep slow/dead logo servers from delaying other logos
- * - Software-backed ARGB_8888 / RGB_565 (112x112 max) avoids Amlogic TV hardware-bitmap quirks at ~36KB/logo
+ * Low-RAM, zero-glitch Coil image loader tuned for 1GB Amlogic TV sticks & 1M+ channel playlists:
+ * - Decodes at 96x96 RGB_565/ARGB_8888 (27% smaller bitmaps than 112x112, crisp in 54dp frame)
+ * - Strictly 8% max memory cache on 1GB sticks + instant release when launching video playback
+ * - Negative failed-URL cache (5-minute TTL) stops broken logos from stalling scrolling
+ * - Preload deduplication + synchronous MemoryCache hit eliminates wrong-logo flicker
  */
 class TvImageLoader private constructor(context: Context) {
 
     private val imageLoader: ImageLoader
     private val okHttpClient: OkHttpClient
+    private val isLowRamDevice: Boolean
+
+    // Small bounded negative cache so dead/404 IPTV logo hosts never re-stall fast scrolling
+    private val failedUrlTimestamps = LruCache<String, Long>(256)
+    private val recentPreloadUrls = LruCache<String, Boolean>(128)
 
     init {
         val appContext = context.applicationContext
         val am = appContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-        val isLowRam = am?.isLowRamDevice == true || (am?.memoryClass ?: 128) <= 128
-        val memoryPercent = if (isLowRam) 0.10 else 0.14
+        isLowRamDevice = am?.isLowRamDevice == true || (am?.memoryClass ?: 128) <= 128
+        val memoryPercent = if (isLowRamDevice) 0.08 else 0.12
 
         val dispatcher = Dispatcher().apply {
-            maxRequests = if (isLowRam) 12 else 20
-            maxRequestsPerHost = 6
+            maxRequests = if (isLowRamDevice) 10 else 18
+            maxRequestsPerHost = 5
         }
 
         okHttpClient = OkHttpClient.Builder()
             .dispatcher(dispatcher)
-            .connectionPool(ConnectionPool(4, 30, TimeUnit.SECONDS))
-            .connectTimeout(2500, TimeUnit.MILLISECONDS)
-            .readTimeout(3500, TimeUnit.MILLISECONDS)
+            .connectionPool(ConnectionPool(3, 25, TimeUnit.SECONDS))
+            .connectTimeout(2000, TimeUnit.MILLISECONDS)
+            .readTimeout(3000, TimeUnit.MILLISECONDS)
             .retryOnConnectionFailure(false)
             .followRedirects(true)
             .followSslRedirects(true)
@@ -74,7 +80,7 @@ class TvImageLoader private constructor(context: Context) {
 
         imageLoader = ImageLoader.Builder(appContext)
             .okHttpClient(okHttpClient)
-            .bitmapFactoryMaxParallelism(3)
+            .bitmapFactoryMaxParallelism(2)
             .respectCacheHeaders(false)
             .components {
                 add(DataUriFetcher.Factory())
@@ -89,7 +95,7 @@ class TvImageLoader private constructor(context: Context) {
             .diskCache {
                 DiskCache.Builder()
                     .directory(File(appContext.cacheDir, "zentv_logo_cache"))
-                    .maxSizeBytes(48L * 1024 * 1024)
+                    .maxSizeBytes(32L * 1024 * 1024)
                     .build()
             }
             .memoryCachePolicy(CachePolicy.ENABLED)
@@ -102,6 +108,9 @@ class TvImageLoader private constructor(context: Context) {
     }
 
     companion object {
+        private const val LOGO_DECODE_PX = 96
+        private const val FAILED_TTL_MS = 5 * 60 * 1000L
+
         @Volatile
         private var instance: TvImageLoader? = null
 
@@ -110,6 +119,15 @@ class TvImageLoader private constructor(context: Context) {
                 instance ?: TvImageLoader(context).also { instance = it }
             }
         }
+    }
+
+    private fun isRecentlyFailed(url: String): Boolean {
+        val failedAt = failedUrlTimestamps.get(url) ?: return false
+        if (System.currentTimeMillis() - failedAt < FAILED_TTL_MS) {
+            return true
+        }
+        failedUrlTimestamps.remove(url)
+        return false
     }
 
     fun load(imageView: ImageView, url: String?) {
@@ -135,6 +153,11 @@ class TvImageLoader private constructor(context: Context) {
             return
         }
 
+        if (isRecentlyFailed(url)) {
+            imageView.setImageResource(R.drawable.ic_tv_placeholder)
+            return
+        }
+
         imageView.setImageResource(R.drawable.ic_tv_placeholder)
 
         imageView.load(url, imageLoader) {
@@ -142,11 +165,19 @@ class TvImageLoader private constructor(context: Context) {
             diskCacheKey(url)
             placeholder(R.drawable.ic_tv_placeholder)
             error(R.drawable.ic_tv_placeholder)
-            size(112, 112)
+            size(LOGO_DECODE_PX, LOGO_DECODE_PX)
             precision(Precision.INEXACT)
             allowHardware(false)
             allowRgb565(true)
             crossfade(false)
+            listener(
+                onError = { _, _ ->
+                    failedUrlTimestamps.put(url, System.currentTimeMillis())
+                },
+                onSuccess = { _, _ ->
+                    failedUrlTimestamps.remove(url)
+                }
+            )
         }
     }
 
@@ -158,23 +189,45 @@ class TvImageLoader private constructor(context: Context) {
 
     fun preload(context: Context, url: String?) {
         if (url.isNullOrBlank()) return
+        if (isRecentlyFailed(url)) return
         if (imageLoader.memoryCache?.get(MemoryCache.Key(url)) != null) return
+        if (recentPreloadUrls.get(url) != null) return
+        recentPreloadUrls.put(url, true)
+
         val request = coil.request.ImageRequest.Builder(context.applicationContext)
             .data(url)
             .memoryCacheKey(url)
             .diskCacheKey(url)
-            .size(112, 112)
+            .size(LOGO_DECODE_PX, LOGO_DECODE_PX)
             .precision(Precision.INEXACT)
             .allowHardware(false)
             .allowRgb565(true)
+            .listener(
+                onError = { _, _ ->
+                    failedUrlTimestamps.put(url, System.currentTimeMillis())
+                }
+            )
             .build()
         imageLoader.enqueue(request)
     }
 
+    /**
+     * Proactively frees bitmap memory cache & sockets right before/when switching to external video player,
+     * dramatically reducing LMK process kills on 1GB RAM TV sticks while keeping disk cache intact.
+     */
+    fun releaseForPlayback() {
+        recentPreloadUrls.evictAll()
+        okHttpClient.dispatcher.cancelAll()
+        okHttpClient.connectionPool.evictAll()
+        imageLoader.memoryCache?.clear()
+    }
+
     fun trimMemory(level: Int) {
         if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
-            level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+            level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+            (isLowRamDevice && level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN)
         ) {
+            recentPreloadUrls.evictAll()
             imageLoader.memoryCache?.clear()
             okHttpClient.connectionPool.evictAll()
         } else if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||

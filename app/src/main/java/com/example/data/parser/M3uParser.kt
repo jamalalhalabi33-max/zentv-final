@@ -8,8 +8,8 @@ import java.io.InputStreamReader
 object M3uParser {
 
     /**
-     * Parses M3U into a single list (useful for small playlists and unit tests).
-     * For 40,000+ channel imports on low-RAM devices, prefer [parseStreamingRaw].
+     * Parses M3U into a list (used for small playlists and unit tests).
+     * For 40k–1M channel imports on low-RAM TV sticks, prefer [parseStreamingRaw].
      */
     fun parse(inputStream: InputStream, playlistId: String, playlistName: String): List<Channel> {
         val all = ArrayList<Channel>(512)
@@ -30,10 +30,36 @@ object M3uParser {
         return all
     }
 
+    class ExtInfScratch {
+        var title: String = ""
+        var tvgName: String? = null
+        var logoUrl: String? = null
+        var groupTitle: String? = null
+
+        fun reset() {
+            title = ""
+            tvgName = null
+            logoUrl = null
+            groupTitle = null
+        }
+    }
+
+    data class ExtInfData(
+        val title: String,
+        val tvgName: String?,
+        val logoUrl: String?,
+        val groupTitle: String?
+    )
+
+    fun parseExtInfSinglePass(extInf: String): ExtInfData {
+        val scratch = ExtInfScratch()
+        parseExtInfInto(extInf, scratch)
+        return ExtInfData(scratch.title, scratch.tvgName, scratch.logoUrl, scratch.groupTitle)
+    }
+
     /**
-     * Ultra-fast single-pass streaming M3U / M3U8 parser.
-     * Scans each #EXTINF line in a single pass and emits raw fields directly without intermediate Channel lists.
-     * Peak heap remains under ~512KB even for 40,000+ channel playlists.
+     * Zero-object-allocation single-pass streaming M3U / M3U8 parser.
+     * Scans with 128KB buffered IO and reuses scratch state so parsing 1,000,000 channels keeps heap flat.
      */
     inline fun parseStreamingRaw(
         inputStream: InputStream,
@@ -46,8 +72,11 @@ object M3uParser {
             streamUrl: String
         ) -> Unit
     ): Int {
-        val reader = BufferedReader(InputStreamReader(inputStream, Charsets.UTF_8), 64 * 1024)
-        val groupPool = HashMap<String, String>(64)
+        val reader = BufferedReader(InputStreamReader(inputStream, Charsets.UTF_8), 128 * 1024)
+        val groupPool = HashMap<String, String>(128)
+        val scratch = ExtInfScratch()
+        val idBuilder = StringBuilder(playlistId.length + 24)
+        val idPrefix = "${playlistId}_"
 
         var currentExtInf: String? = null
         var currentGroupOverride: String? = null
@@ -57,14 +86,14 @@ object M3uParser {
         reader.use { br ->
             while (true) {
                 val rawLine = br.readLine() ?: break
-                val line = rawLine.trim()
+                val line = trimFast(rawLine)
                 if (line.isEmpty()) continue
 
                 if (line[0] == '#') {
                     if (line.length >= 8 && line.regionMatches(0, "#EXTINF:", 0, 8, ignoreCase = true)) {
                         currentExtInf = line
                     } else if (line.length >= 8 && line.regionMatches(0, "#EXTGRP:", 0, 8, ignoreCase = true)) {
-                        val grp = line.substring(8).trim()
+                        val grp = trimFast(line.substring(8))
                         if (grp.isNotEmpty()) currentGroupOverride = grp
                     }
                 } else {
@@ -76,14 +105,15 @@ object M3uParser {
                     var rawGroup = currentGroupOverride ?: ""
 
                     if (!extInf.isNullOrEmpty()) {
-                        val parsed = parseExtInfSinglePass(extInf)
-                        channelName = parsed.title
+                        parseExtInfInto(extInf, scratch)
+                        channelName = scratch.title
                         if (channelName.isEmpty()) {
-                            channelName = parsed.tvgName ?: ""
+                            channelName = scratch.tvgName ?: ""
                         }
-                        logoUrl = parsed.logoUrl
-                        if (!parsed.groupTitle.isNullOrEmpty()) {
-                            rawGroup = parsed.groupTitle
+                        logoUrl = scratch.logoUrl
+                        val parsedGroup = scratch.groupTitle
+                        if (!parsedGroup.isNullOrEmpty()) {
+                            rawGroup = parsedGroup
                         }
                     }
 
@@ -97,8 +127,9 @@ object M3uParser {
                         groupPool.getOrPut(rawGroup) { rawGroup }
                     }
 
-                    val id = "${playlistId}_${sequentialIndex}_${streamUrl.hashCode()}"
-                    onChannel(id, channelName, logoUrl, groupTitle, streamUrl)
+                    idBuilder.setLength(0)
+                    idBuilder.append(idPrefix).append(sequentialIndex).append('_').append(streamUrl.hashCode())
+                    onChannel(idBuilder.toString(), channelName, logoUrl, groupTitle, streamUrl)
 
                     currentExtInf = null
                     currentGroupOverride = null
@@ -111,14 +142,15 @@ object M3uParser {
         return totalCount
     }
 
-    data class ExtInfData(
-        val title: String,
-        val tvgName: String?,
-        val logoUrl: String?,
-        val groupTitle: String?
-    )
+    fun trimFast(s: String): String {
+        val len = s.length
+        if (len == 0) return s
+        if (s[0] > ' ' && s[len - 1] > ' ') return s
+        return s.trim()
+    }
 
-    fun parseExtInfSinglePass(extInf: String): ExtInfData {
+    fun parseExtInfInto(extInf: String, out: ExtInfScratch) {
+        out.reset()
         val len = extInf.length
         var inDoubleQuotes = false
         var inSingleQuotes = false
@@ -126,8 +158,6 @@ object M3uParser {
 
         var logoPrimary: String? = null
         var logoSecondary: String? = null
-        var groupTitle: String? = null
-        var tvgName: String? = null
 
         var i = if (extInf.startsWith("#EXTINF:", ignoreCase = true)) 8 else 0
         while (i < len) {
@@ -139,13 +169,8 @@ object M3uParser {
             }
 
             if (!inDoubleQuotes && !inSingleQuotes) {
-                // Only inspect attribute keys outside quotes and before the title comma
-                val prevValid = i == 0 ||
-                    extInf[i - 1].isWhitespace() ||
-                    extInf[i - 1] == ',' ||
-                    extInf[i - 1] == ':' ||
-                    extInf[i - 1] == '"' ||
-                    extInf[i - 1] == '\''
+                val prev = if (i > 0) extInf[i - 1] else ' '
+                val prevValid = i == 0 || prev <= ' ' || prev == ',' || prev == ':' || prev == '"' || prev == '\''
 
                 if (prevValid) {
                     val attrLen = when {
@@ -159,10 +184,10 @@ object M3uParser {
 
                     if (attrLen > 0) {
                         var eqPos = i + attrLen
-                        while (eqPos < len && extInf[eqPos].isWhitespace()) eqPos++
+                        while (eqPos < len && extInf[eqPos] <= ' ') eqPos++
                         if (eqPos < len && extInf[eqPos] == '=') {
                             var valStart = eqPos + 1
-                            while (valStart < len && extInf[valStart].isWhitespace()) valStart++
+                            while (valStart < len && extInf[valStart] <= ' ') valStart++
                             if (valStart < len) {
                                 val quoteChar = extInf[valStart]
                                 val rawValue: String?
@@ -178,7 +203,7 @@ object M3uParser {
                                     }
                                 } else {
                                     var valEnd = valStart
-                                    while (valEnd < len && !extInf[valEnd].isWhitespace() && extInf[valEnd] != ',') {
+                                    while (valEnd < len && extInf[valEnd] > ' ' && extInf[valEnd] != ',') {
                                         valEnd++
                                     }
                                     rawValue = if (valEnd > valStart) extInf.substring(valStart, valEnd) else null
@@ -188,16 +213,18 @@ object M3uParser {
                                 if (rawValue != null) {
                                     when (attrLen) {
                                         8 -> {
-                                            if (extInf[i] == 't' || extInf[i] == 'T') {
-                                                if (extInf[i + 4] == 'l' || extInf[i + 4] == 'L') {
+                                            val first = extInf[i]
+                                            if (first == 't' || first == 'T') {
+                                                val fifth = extInf[i + 4]
+                                                if (fifth == 'l' || fifth == 'L') {
                                                     if (logoPrimary == null) logoPrimary = normalizeLogoUrl(rawValue)
-                                                } else if (tvgName == null) {
-                                                    tvgName = rawValue.trim()
+                                                } else if (out.tvgName == null) {
+                                                    out.tvgName = trimFast(rawValue)
                                                 }
                                             }
                                         }
                                         4 -> if (logoSecondary == null) logoSecondary = normalizeLogoUrl(rawValue)
-                                        11 -> if (groupTitle == null) groupTitle = rawValue.trim()
+                                        11 -> if (out.groupTitle == null) out.groupTitle = trimFast(rawValue)
                                     }
                                 }
                                 i = nextIndex
@@ -210,18 +237,12 @@ object M3uParser {
             i++
         }
 
-        val title = if (lastComma != -1 && lastComma < len - 1) {
-            extInf.substring(lastComma + 1).trim()
+        out.title = if (lastComma != -1 && lastComma < len - 1) {
+            trimFast(extInf.substring(lastComma + 1))
         } else {
             ""
         }
-
-        return ExtInfData(
-            title = title,
-            tvgName = tvgName,
-            logoUrl = logoPrimary ?: logoSecondary,
-            groupTitle = groupTitle
-        )
+        out.logoUrl = logoPrimary ?: logoSecondary
     }
 
     private fun matchAttr(text: String, offset: Int, attr: String): Boolean {
@@ -230,12 +251,18 @@ object M3uParser {
     }
 
     private fun normalizeLogoUrl(raw: String?): String? {
-        val trimmed = raw?.trim() ?: return null
+        if (raw == null) return null
+        val trimmed = trimFast(raw)
         if (trimmed.isEmpty()) return null
         return when {
-            trimmed.startsWith("http://", ignoreCase = true) -> trimmed.replace(" ", "%20")
-            trimmed.startsWith("https://", ignoreCase = true) -> trimmed.replace(" ", "%20")
-            trimmed.startsWith("//") -> "https:${trimmed.replace(" ", "%20")}"
+            trimmed.startsWith("http://", ignoreCase = true) ||
+                trimmed.startsWith("https://", ignoreCase = true) -> {
+                if (trimmed.indexOf(' ') >= 0) trimmed.replace(" ", "%20") else trimmed
+            }
+            trimmed.startsWith("//") -> {
+                val safe = if (trimmed.indexOf(' ') >= 0) trimmed.replace(" ", "%20") else trimmed
+                "https:$safe"
+            }
             trimmed.startsWith("data:image/", ignoreCase = true) -> trimmed
             else -> null
         }

@@ -124,11 +124,11 @@ class SettingsManager(private val context: Context) {
         return result
     }
 
-    fun launchStream(streamUrl: String): Boolean {
+    fun buildStreamIntent(streamUrl: String, allowNewTask: Boolean = context !is android.app.Activity): Intent? {
         val uri = Uri.parse(streamUrl)
         val prefPkg = getPreferredPlayerPackage()
         val prefAct = getPreferredPlayerActivity()
-        val needsNewTask = context !is android.app.Activity
+        val pm = context.packageManager
 
         if (!prefPkg.isNullOrEmpty()) {
             val targetedIntent = Intent(Intent.ACTION_VIEW).apply {
@@ -137,33 +137,40 @@ class SettingsManager(private val context: Context) {
                 if (!prefAct.isNullOrEmpty()) {
                     setClassName(prefPkg, prefAct)
                 }
-                if (needsNewTask) {
+                if (allowNewTask) {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
             }
-
-            try {
-                context.startActivity(targetedIntent)
-                return true
-            } catch (_: Exception) {
-                // If specific player launch failed, fall back to chooser
+            if (targetedIntent.resolveActivity(pm) != null) {
+                return targetedIntent
             }
         }
 
-        // Fallback: generic viewer or chooser
         val genericIntent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, "video/*")
-            if (needsNewTask) {
+            if (allowNewTask) {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
         }
-
-        return try {
-            val chooser = Intent.createChooser(genericIntent, "Play channel with")
-            if (needsNewTask) {
-                chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return if (genericIntent.resolveActivity(pm) != null) {
+            Intent.createChooser(genericIntent, "Play channel with").apply {
+                if (allowNewTask) {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
             }
-            context.startActivity(chooser)
+        } else {
+            null
+        }
+    }
+
+    fun launchStream(streamUrl: String): Boolean {
+        val intent = buildStreamIntent(streamUrl)
+        if (intent == null) {
+            Toast.makeText(context, R.string.error_playback, Toast.LENGTH_LONG).show()
+            return false
+        }
+        return try {
+            context.startActivity(intent)
             true
         } catch (_: Exception) {
             Toast.makeText(context, R.string.error_playback, Toast.LENGTH_LONG).show()

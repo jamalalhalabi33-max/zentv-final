@@ -49,6 +49,7 @@
             android:layout_width="match_parent"
             android:layout_height="42dp"
             android:layout_marginBottom="12dp"
+            android:addStatesFromChildren="true"
             android:background="@drawable/bg_search_rail"
             android:gravity="center_vertical"
             android:orientation="horizontal"

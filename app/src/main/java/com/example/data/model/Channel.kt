@@ -8,5 +8,6 @@ data class Channel(
     val logoUrl: String?,
     val groupTitle: String,
     val streamUrl: String,
-    var isFavorite: Boolean = false
+    var isFavorite: Boolean = false,
+    val sortOrder: Long = 0L
 )

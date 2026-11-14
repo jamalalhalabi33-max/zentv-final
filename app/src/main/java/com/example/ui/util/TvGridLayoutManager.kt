@@ -22,6 +22,11 @@ class TvGridLayoutManager(
 
     private val edgePaddingPx = (8 * context.resources.displayMetrics.density).toInt()
 
+    init {
+        isItemPrefetchEnabled = true
+        initialPrefetchItemCount = 6
+    }
+
     override fun requestChildRectangleOnScreen(
         parent: RecyclerView,
         child: View,

@@ -129,4 +129,66 @@ class ExampleRobolectricTest {
         db.deletePlaylist(playlist.id)
         assertTrue(db.getFavoriteCategoryIds(playlist.id).isEmpty())
     }
+
+    @Test
+    fun `fts4 search and keyset seek pagination work without offset scans`() {
+        val db = ZenDatabaseHelper.getInstance(ApplicationProvider.getApplicationContext())
+        val playlistId = "fts_keyset_pl"
+        val channels = (1..400).map { i ->
+            val label = when {
+                i % 10 == 0 -> "|AR| BEIN SPORTS $i HD"
+                i % 5 == 0 -> "CNN News $i"
+                else -> "Entertainment $i"
+            }
+            Channel(
+                id = "${playlistId}_$i",
+                playlistId = playlistId,
+                playlistName = "Big Test",
+                name = label,
+                logoUrl = null,
+                groupTitle = if (i % 2 == 0) "Sports" else "General",
+                streamUrl = "http://stream.example.com/$i.ts",
+                sortOrder = i.toLong()
+            )
+        }
+        db.insertPlaylist(
+            Playlist(playlistId, "Big Test", "URL", "http://example.com/big.m3u", channels.size),
+            channels
+        )
+
+        // O(log N) forward seek starting right before channel #250
+        val forward = db.getChannelsAfterKey(playlistId, null, null, afterSortOrder = 249L, limit = 20)
+        assertEquals(20, forward.size)
+        assertEquals(250L, forward.first().sortOrder)
+        assertEquals(269L, forward.last().sortOrder)
+
+        // O(log N) backward seek immediately preceding channel #250
+        val backward = db.getChannelsBeforeKey(playlistId, null, null, beforeSortOrder = 250L, limit = 20)
+        assertEquals(20, backward.size)
+        assertEquals(230L, backward.first().sortOrder)
+        assertEquals(249L, backward.last().sortOrder)
+
+        // FTS4 prefix query with special punctuation characters & capped count
+        assertEquals("bein* sports*", ZenDatabaseHelper.buildFtsMatchQuery("|AR| BEIN-SPORTS")
+            ?.replace("ar* ", ""))
+        val matchedBein = db.getChannelsAfterKey(playlistId, null, "bein sport", afterSortOrder = 0L, limit = 25)
+        assertEquals(25, matchedBein.size)
+        assertTrue(matchedBein.all { it.name.contains("BEIN SPORTS") })
+
+        val cappedCount = db.getChannelCountCapped(playlistId, null, "bein", cap = 15)
+        assertEquals(15, cappedCount)
+        val exactCount = db.getChannelCount(playlistId, null, "bein")
+        assertEquals(40, exactCount)
+    }
+
+    @Test
+    fun `search bar container propagates child focus state for dpad highlight`() {
+        val activity = org.robolectric.Robolectric.buildActivity(MainActivity::class.java).setup().get()
+        val searchContainer = activity.findViewById<android.widget.LinearLayout>(R.id.ll_rail_search)
+        val searchInput = activity.findViewById<android.widget.EditText>(R.id.et_search_query)
+
+        assertTrue(searchContainer.addStatesFromChildren())
+        assertTrue(searchInput.isFocusable)
+        assertFalse(searchInput.isFocusableInTouchMode)
+    }
 }
