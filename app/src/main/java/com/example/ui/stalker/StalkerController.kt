@@ -316,7 +316,7 @@ class StalkerController(
         hasMore = false
         loadingMore = false
         onBadgeUpdate(null)
-        adapter.setImageHeaders(StalkerPortalClient.buildStreamPlaybackHeaders(portal))
+        adapter.setImageHeaders(StalkerPortalClient.buildImageHeaders(portal))
 
         val sections = listOf(
             StalkerListItem.SectionRow(StalkerMediaType.ITV, "Live Channels & TV Streams"),
@@ -353,7 +353,7 @@ class StalkerController(
         progressLoading.visibility = View.VISIBLE
         fetchJob = activity.lifecycleScope.launch {
             try {
-                val cacheKey = "cat:${portal.id}:${mediaType.apiType}"
+                val cacheKey = "cat_v2:${portal.id}:${mediaType.apiType}"
                 var latestPortal = portal
                 var rawJson = withContext(Dispatchers.IO) {
                     db.playlistCache.getStalkerCache(cacheKey)
@@ -402,7 +402,7 @@ class StalkerController(
                 onBadgeUpdate("${parsed.size} CAT")
                 layoutEmpty.visibility = View.GONE
                 rvStalker.visibility = View.VISIBLE
-                adapter.setImageHeaders(StalkerPortalClient.buildStreamPlaybackHeaders(latestPortal))
+                adapter.setImageHeaders(StalkerPortalClient.buildImageHeaders(latestPortal))
                 adapter.submitList(parsed.map { StalkerListItem.CategoryRow(it) }) {
                     if (expectedGen == loadGeneration &&
                         !activity.isFinishing &&
@@ -455,7 +455,7 @@ class StalkerController(
                         mediaType = activeMediaType,
                         isAllCategory = true
                     )
-                    adapter.setImageHeaders(StalkerPortalClient.buildStreamPlaybackHeaders(targetPortal))
+                    adapter.setImageHeaders(StalkerPortalClient.buildImageHeaders(targetPortal))
                     level = 3
                     onTopBarUpdate()
                     loadItemsPage(page = 1, append = false, focusGrid = focusGrid)
@@ -521,7 +521,7 @@ class StalkerController(
             try {
                 val origin = StalkerPortalClient.extractPortalOrigin(portal.endpointUrl ?: portal.portalUrl)
                 val cacheKey =
-                    "list:${portal.id}:${activeMediaType.apiType}:$catId:$effectiveMovieId:$effectiveSeasonId:$query:p$page"
+                    "list_v2:${portal.id}:${activeMediaType.apiType}:$catId:$effectiveMovieId:$effectiveSeasonId:$query:p$page"
 
                 var latestPortal = portal
                 var rawJson = withContext(Dispatchers.IO) {
@@ -557,7 +557,7 @@ class StalkerController(
                         portalOrigin = origin,
                         mediaType = activeMediaType,
                         categoryId = catId,
-                        fallbackParentCmd = activeSeason?.cmd ?: activeShow?.cmd ?: "",
+                        fallbackParentCmd = activeSeason?.cmd?.ifBlank { activeShow?.cmd } ?: activeShow?.cmd ?: "",
                         movieIdContext = effectiveMovieId,
                         seasonIdContext = effectiveSeasonId
                     )
@@ -596,7 +596,7 @@ class StalkerController(
 
                 progressLoading.visibility = View.GONE
                 loadingMore = false
-                adapter.setImageHeaders(StalkerPortalClient.buildStreamPlaybackHeaders(latestPortal))
+                adapter.setImageHeaders(StalkerPortalClient.buildImageHeaders(latestPortal))
 
                 if (!append) {
                     loadedItems.clear()
@@ -686,7 +686,7 @@ class StalkerController(
             returnToFavoritesOnBack = true
         }
         val portal = activePortal ?: return
-        adapter.setImageHeaders(StalkerPortalClient.buildStreamPlaybackHeaders(portal))
+        adapter.setImageHeaders(StalkerPortalClient.buildImageHeaders(portal))
 
         // Fast local expansion when portal embedded "series": [1,2,3...] directly on the item
         if (item.seriesNumbers.isNotEmpty() &&
@@ -764,16 +764,16 @@ class StalkerController(
                         db.updateStalkerPortalSession(portal.id, hs.endpointUrl, hs.token)
                     }
                 }
-                val headers = StalkerPortalClient.buildStreamPlaybackHeaders(updatedPortal)
                 if (activePortal?.id == updatedPortal.id) {
                     activePortal = updatedPortal
-                    adapter.setImageHeaders(headers)
+                    adapter.setImageHeaders(StalkerPortalClient.buildImageHeaders(updatedPortal))
                 }
                 progressLoading.visibility = View.GONE
                 if (streamUrl.isNullOrBlank() || !StalkerPortalClient.isValidPlayableUrl(streamUrl)) {
                     Toast.makeText(activity, "Could not resolve stream link for '${item.name}'", Toast.LENGTH_LONG).show()
                     return@launch
                 }
+                val headers = StalkerPortalClient.buildStreamPlaybackHeaders(updatedPortal, streamUrl)
                 onLaunchPlayback(streamUrl, headers, item.name, item.id, position, fromFavorites)
             } catch (e: Throwable) {
                 if (e is CancellationException) throw e
@@ -798,7 +798,7 @@ class StalkerController(
                     returnToFavoritesOnBack = true
                     activePortal = portal
                     activeMediaType = fav.mediaType
-                    adapter.setImageHeaders(StalkerPortalClient.buildStreamPlaybackHeaders(portal))
+                    adapter.setImageHeaders(StalkerPortalClient.buildImageHeaders(portal))
                     val cat = StalkerCategory(
                         id = fav.categoryId.ifBlank { "*" },
                         title = fav.name,
@@ -814,7 +814,7 @@ class StalkerController(
                     activePortal = portal
                     activeMediaType = fav.mediaType
                     activeCategory = null
-                    adapter.setImageHeaders(StalkerPortalClient.buildStreamPlaybackHeaders(portal))
+                    adapter.setImageHeaders(StalkerPortalClient.buildImageHeaders(portal))
                     val container = StalkerMediaItem(
                         id = fav.itemId,
                         portalId = portal.id,

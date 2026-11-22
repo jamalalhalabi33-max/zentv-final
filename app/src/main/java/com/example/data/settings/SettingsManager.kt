@@ -142,7 +142,7 @@ class SettingsManager(private val context: Context) {
         forceNewTask: Boolean = true,
         headers: Map<String, String> = emptyMap()
     ): Intent? {
-        val cleanUrl = streamUrl.trim().replace(" ", "%20")
+        val cleanUrl = streamUrl.replace("\r", "").replace("\n", "").trim().replace(" ", "%20")
         if (cleanUrl.isEmpty()) return null
         val uri = try {
             Uri.parse(cleanUrl)

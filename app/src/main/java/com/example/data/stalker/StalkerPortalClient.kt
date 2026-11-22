@@ -185,19 +185,28 @@ class StalkerPortalClient(
             }
         }
 
-        private fun buildCookieHeader(portal: StalkerPortal): String {
-            val macEncoded = try {
-                URLEncoder.encode(portal.macAddress, "UTF-8")
+        private fun encodeQueryComponent(value: String): String {
+            return try {
+                URLEncoder.encode(value, "UTF-8").replace("+", "%20")
             } catch (_: Exception) {
-                portal.macAddress
+                value
             }
-            val sb = StringBuilder("mac=$macEncoded; stb_lang=en; timezone=UTC")
-            val host = extractHostKey(portal.endpointUrl ?: portal.portalUrl)
-            val cookies = if (host.isNotEmpty()) hostSessionCookies[host] else null
-            if (!cookies.isNullOrEmpty()) {
-                for ((k, v) in cookies) {
-                    if (k != "mac" && k != "stb_lang" && k != "timezone" && v.isNotBlank()) {
-                        sb.append("; ").append(k).append('=').append(v)
+        }
+
+        private fun buildCookieHeader(
+            portal: StalkerPortal,
+            includeSessionCookies: Boolean = true
+        ): String {
+            val cleanMac = sanitizeHeaderValue(portal.macAddress)
+            val sb = StringBuilder("mac=$cleanMac; stb_lang=en; timezone=UTC")
+            if (includeSessionCookies) {
+                val host = extractHostKey(portal.endpointUrl ?: portal.portalUrl)
+                val cookies = if (host.isNotEmpty()) hostSessionCookies[host] else null
+                if (!cookies.isNullOrEmpty()) {
+                    for ((k, v) in cookies) {
+                        if (k != "mac" && k != "stb_lang" && k != "timezone" && v.isNotBlank()) {
+                            sb.append("; ").append(k).append('=').append(v)
+                        }
                     }
                 }
             }
@@ -209,7 +218,7 @@ class StalkerPortalClient(
             val map = LinkedHashMap<String, String>()
             map["User-Agent"] = MAG_USER_AGENT
             map["X-User-Agent"] = MAG_X_USER_AGENT
-            map["Cookie"] = buildCookieHeader(portal)
+            map["Cookie"] = buildCookieHeader(portal, includeSessionCookies = true)
             val ep = portal.endpointUrl ?: portal.portalUrl
             val ref = buildRefererUrl(portal.portalUrl, ep)
             if (ref.isNotBlank()) map["Referer"] = ref
@@ -220,17 +229,18 @@ class StalkerPortalClient(
             return map
         }
 
-        fun buildStreamPlaybackHeaders(portal: StalkerPortal): Map<String, String> {
+        fun buildImageHeaders(portal: StalkerPortal): Map<String, String> = buildHeadersForPortal(portal)
+
+        fun buildStreamPlaybackHeaders(portal: StalkerPortal, streamUrl: String? = null): Map<String, String> {
             val headers = LinkedHashMap<String, String>()
             headers["User-Agent"] = MAG_USER_AGENT
             headers["X-User-Agent"] = MAG_X_USER_AGENT
-            headers["Cookie"] = buildCookieHeader(portal)
-            val ep = portal.endpointUrl ?: portal.portalUrl
-            val ref = buildRefererUrl(portal.portalUrl, ep)
-            if (ref.isNotBlank()) headers["Referer"] = ref
-            val token = portal.lastToken?.trim()
-            if (!token.isNullOrBlank()) {
-                headers["Authorization"] = "Bearer ${sanitizeHeaderValue(token)}"
+            val portalHost = extractHostKey(portal.endpointUrl ?: portal.portalUrl)
+            val streamHost = if (!streamUrl.isNullOrBlank()) extractHostKey(streamUrl) else ""
+            // Only attach MAG Cookie on portal-hosted streams; omit Authorization/Referer/PHPSESSID
+            // so load balancers, /play/*.php endpoints, and 302 CDN redirects do not return 401/403.
+            if (streamHost.isEmpty() || portalHost.isEmpty() || streamHost == portalHost) {
+                headers["Cookie"] = buildCookieHeader(portal, includeSessionCookies = false)
             }
             return headers
         }
@@ -470,6 +480,7 @@ class StalkerPortalClient(
                 val obj = arr.optJSONObject(i) ?: continue
                 val id = optClean(obj, "id")
                     .ifBlank { optClean(obj, "ch_id") }
+                    .ifBlank { optClean(obj, "stream_id") }
                     .ifBlank { optClean(obj, "file_id") }
                     .ifBlank { "row_$i" }
                 val name = optClean(obj, "name")
@@ -483,30 +494,37 @@ class StalkerPortalClient(
                 if (cmd.isBlank()) {
                     cmd = optClean(obj, "url")
                 }
+                var nestedFileId = ""
                 var hasNestedCmds = false
-                if (cmd.isBlank()) {
-                    val cmds = obj.optJSONArray("cmds")
-                    if (cmds != null && cmds.length() > 0) {
-                        hasNestedCmds = true
-                        val firstCmd = cmds.optJSONObject(0)
-                        cmd = optClean(firstCmd, "url").ifBlank { optClean(firstCmd, "cmd") }
-                        if (cmd.isBlank()) {
-                            val fileId = optClean(firstCmd, "id")
-                            if (fileId.isNotBlank()) cmd = "/media/file_$fileId.mpg"
+                fun extractFromContainer(rawContainer: Any?): String {
+                    val firstObj: JSONObject? = when (rawContainer) {
+                        is JSONArray -> if (rawContainer.length() > 0) {
+                            val elem = rawContainer.opt(0)
+                            if (elem is String && elem.isNotBlank() && !elem.equals("null", ignoreCase = true)) {
+                                hasNestedCmds = true
+                                return elem.trim()
+                            }
+                            rawContainer.optJSONObject(0)
+                        } else null
+                        is JSONObject -> {
+                            val firstKey = rawContainer.keys().asSequence().firstOrNull()
+                            if (firstKey != null) rawContainer.optJSONObject(firstKey) else null
                         }
+                        else -> null
                     }
+                    if (firstObj == null) return ""
+                    hasNestedCmds = true
+                    val fUrl = optClean(firstObj, "url").ifBlank { optClean(firstObj, "cmd") }
+                    val fId = optClean(firstObj, "id").ifBlank { optClean(firstObj, "file_id") }
+                    if (fId.isNotBlank() && nestedFileId.isBlank()) nestedFileId = fId
+                    if (fUrl.isNotBlank()) return fUrl
+                    return if (fId.isNotBlank()) "/media/file_$fId.mpg" else ""
                 }
                 if (cmd.isBlank()) {
-                    val files = obj.optJSONArray("files")
-                    if (files != null && files.length() > 0) {
-                        hasNestedCmds = true
-                        val firstFile = files.optJSONObject(0)
-                        cmd = optClean(firstFile, "url").ifBlank { optClean(firstFile, "cmd") }
-                        if (cmd.isBlank()) {
-                            val fileId = optClean(firstFile, "id")
-                            if (fileId.isNotBlank()) cmd = "/media/file_$fileId.mpg"
-                        }
-                    }
+                    cmd = extractFromContainer(obj.opt("cmds"))
+                }
+                if (cmd.isBlank()) {
+                    cmd = extractFromContainer(obj.opt("files"))
                 }
 
                 val isSeriesFlag = isTruthy(obj.opt("is_series"))
@@ -514,6 +532,13 @@ class StalkerPortalClient(
                 val isEpisodeFlag = isTruthy(obj.opt("is_episode"))
                 val isFolderFlag = isTruthy(obj.opt("is_folder")) || optClean(obj, "type").equals("folder", ignoreCase = true)
                 val hasFilesFlag = isTruthy(obj.opt("has_files")) || optClean(obj, "has_files") == "1"
+
+                val rawContainerExt = optClean(obj, "container_extension")
+                    .ifBlank { optClean(obj, "target_container") }
+                    .ifBlank { optClean(obj, "extension") }
+                    .ifBlank { optClean(obj, "ext") }
+                    .ifBlank { extractExtensionFromText(cmd) }
+                val containerExtension = normalizeExtension(rawContainerExt)
 
                 val seriesArr = parseSeriesArray(obj.opt("series"))
                 val episodeNum = optIntSafe(obj, "episode_number").takeIf { it > 0 }
@@ -537,8 +562,10 @@ class StalkerPortalClient(
                         movieIdContext.isNotBlank() -> {
                             val looksPlayable = hasNestedCmds ||
                                 episodeNum > 0 ||
-                                cmd.contains("/media/file_", ignoreCase = true) ||
-                                hasPlayableScheme(cmd)
+                                cmd.contains("/media/", ignoreCase = true) ||
+                                hasPlayableScheme(cmd) ||
+                                (containerExtension.isNotBlank() && seriesArr.isEmpty() && seasonNum <= 0) ||
+                                (cmd.isNotBlank() && seriesArr.isEmpty() && seasonNum <= 0)
                             if (looksPlayable && !isSeasonFlag && seriesArr.isEmpty()) {
                                 StalkerItemKind.EPISODE
                             } else {
@@ -568,6 +595,12 @@ class StalkerPortalClient(
                     .ifBlank { movieIdContext.ifBlank { id } }
                 val resolvedSeasonId = optClean(obj, "season_id")
                     .ifBlank { if (kind == StalkerItemKind.FOLDER) id else seasonIdContext }
+                val resolvedStreamId = optClean(obj, "stream_id")
+                    .ifBlank { optClean(obj, "ch_id") }
+                    .ifBlank { nestedFileId }
+                    .ifBlank { extractStreamIdFromText(cmd) }
+                    .ifBlank { extractStreamIdFromText(id) }
+                    .ifBlank { if (!id.startsWith("row_")) id else "" }
 
                 val itemCatId = optClean(obj, "tv_genre_id")
                     .ifBlank { optClean(obj, "category_id") }
@@ -591,7 +624,9 @@ class StalkerPortalClient(
                         seasonId = resolvedSeasonId,
                         seriesNumbers = seriesArr,
                         seriesNumber = episodeNum,
-                        hasFiles = hasFilesFlag
+                        hasFiles = hasFilesFlag,
+                        streamId = resolvedStreamId,
+                        containerExtension = containerExtension
                     )
                 )
             }
@@ -636,15 +671,146 @@ class StalkerPortalClient(
                     seasonId = parent.seasonId.ifBlank { if (parent.kind == StalkerItemKind.FOLDER) parent.id else "0" },
                     seriesNumbers = emptyList(),
                     seriesNumber = epNum,
-                    hasFiles = parent.hasFiles
+                    hasFiles = parent.hasFiles,
+                    streamId = parent.streamId,
+                    containerExtension = parent.containerExtension
                 )
             }
+        }
+
+        private fun normalizeExtension(raw: String): String {
+            val first = raw.trim()
+                .substringBefore(',')
+                .substringBefore(';')
+                .trim()
+                .removePrefix(".")
+                .lowercase()
+            return if (first.length in 2..6 && first.all { it in 'a'..'z' || it in '0'..'9' }) first else ""
+        }
+
+        private fun extractExtensionFromText(text: String): String {
+            if (text.isBlank()) return ""
+            val queryMatch = Regex("""(?:^|[?&])extension=([a-zA-Z0-9]{2,6})(?:&|$)""", RegexOption.IGNORE_CASE).find(text)
+            if (queryMatch != null) return queryMatch.groupValues[1].lowercase()
+            val pathPart = text.substringBefore('?').substringBefore(' ')
+            val extMatch = Regex("""\.([a-zA-Z0-9]{2,5})$""").find(pathPart)
+            return extMatch?.groupValues?.get(1)?.lowercase().orEmpty()
+        }
+
+        private fun extractStreamIdFromText(text: String): String {
+            val clean = text.trim()
+            if (clean.isBlank()) return ""
+            if (clean.all { it in '0'..'9' }) return clean
+            Regex("""^(\d+)_+$""").find(clean)?.let { return it.groupValues[1] }
+            Regex("""(?:^|[?&])stream=([a-zA-Z0-9._-]+)""").find(clean)?.let { match ->
+                val v = match.groupValues[1].substringBefore('.')
+                if (v.isNotBlank()) return v
+            }
+            Regex("""/(?:ch|live|movie|series)/(\d+)_?(?:$|[.?/])""", RegexOption.IGNORE_CASE).find(clean)?.let {
+                return it.groupValues[1]
+            }
+            Regex("""/file_(\d+)\.[a-zA-Z0-9]+""", RegexOption.IGNORE_CASE).find(clean)?.let {
+                return it.groupValues[1]
+            }
+            Regex("""/(\d+)\.(?:mpg|mp4|mkv|avi|ts|m3u8)(?:$|[?])""", RegexOption.IGNORE_CASE).find(clean)?.let {
+                return it.groupValues[1]
+            }
+            return ""
+        }
+
+        private fun isPlayPhpEndpoint(url: String): Boolean {
+            val lower = url.lowercase()
+            return lower.contains("/play/live.php") ||
+                lower.contains("/play/movie.php") ||
+                lower.contains("/play/series.php") ||
+                (lower.contains("/play/") && lower.contains(".php"))
+        }
+
+        private fun needsPlayToken(url: String): Boolean {
+            if (!isPlayPhpEndpoint(url)) return false
+            val match = Regex("""(?:^|[?&])(?:play_token|token)=([^&#]*)""", RegexOption.IGNORE_CASE).find(url)
+            return match == null || match.groupValues[1].trim().isBlank()
+        }
+
+        fun repairPlayEndpointUrl(
+            url: String,
+            macAddress: String,
+            mediaType: StalkerMediaType,
+            fallbackStreamId: String = "",
+            fallbackExtension: String = "",
+            tokenFromJson: String = ""
+        ): String {
+            if (!isPlayPhpEndpoint(url)) return url
+            val qIdx = url.indexOf('?')
+            val base = if (qIdx >= 0) url.substring(0, qIdx) else url
+            val rawQuery = if (qIdx >= 0) url.substring(qIdx + 1).substringBefore('#') else ""
+            val fragment = if (url.contains('#')) "#" + url.substringAfter('#') else ""
+
+            val queryMap = LinkedHashMap<String, String>()
+            if (rawQuery.isNotBlank()) {
+                for (pair in rawQuery.split('&')) {
+                    if (pair.isBlank()) continue
+                    val eq = pair.indexOf('=')
+                    if (eq >= 0) {
+                        val k = pair.substring(0, eq).trim()
+                        val v = pair.substring(eq + 1).trim()
+                        if (k.isNotEmpty()) queryMap[k] = v
+                    } else {
+                        queryMap[pair.trim()] = ""
+                    }
+                }
+            }
+
+            if (macAddress.isNotBlank()) {
+                val existingMac = queryMap["mac"].orEmpty()
+                if (existingMac.isBlank() || existingMac.contains("%3A", ignoreCase = true)) {
+                    queryMap["mac"] = macAddress
+                }
+            }
+
+            if (queryMap["stream"].isNullOrBlank() && fallbackStreamId.isNotBlank()) {
+                queryMap["stream"] = fallbackStreamId
+            }
+
+            val lowerBase = base.lowercase()
+            val isLivePlay = lowerBase.contains("/play/live.php") || mediaType == StalkerMediaType.ITV
+            if (isLivePlay) {
+                val curExt = queryMap["extension"]?.lowercase().orEmpty()
+                if (curExt.isBlank() || curExt == "m3u8" || curExt == "hls") {
+                    queryMap["extension"] = "ts"
+                }
+            } else {
+                val curStream = queryMap["stream"].orEmpty()
+                val streamHasExt = Regex("""\.[a-zA-Z0-9]{2,5}$""").containsMatchIn(curStream)
+                if (queryMap.containsKey("extension") && queryMap["extension"].isNullOrBlank()) {
+                    queryMap["extension"] = normalizeExtension(fallbackExtension).ifBlank { "mp4" }
+                } else if (!queryMap.containsKey("extension") && !streamHasExt && fallbackExtension.isNotBlank()) {
+                    queryMap["extension"] = normalizeExtension(fallbackExtension)
+                }
+            }
+
+            if (queryMap["play_token"].isNullOrBlank() && tokenFromJson.isNotBlank()) {
+                queryMap["play_token"] = tokenFromJson
+            }
+
+            val rebuiltQuery = queryMap.entries.joinToString("&") { (k, v) ->
+                if (k.equals("mac", ignoreCase = true)) {
+                    "$k=$v"
+                } else {
+                    "$k=${v.replace(" ", "%20")}"
+                }
+            }
+            return if (rebuiltQuery.isNotEmpty()) "$base?$rebuiltQuery$fragment" else "$base$fragment"
         }
 
         fun parseCreateLinkUrl(
             jsonText: String,
             portalOrigin: String,
-            fallbackCmd: String = ""
+            fallbackCmd: String = "",
+            macAddress: String = "",
+            mediaType: StalkerMediaType = StalkerMediaType.ITV,
+            fallbackStreamId: String = "",
+            fallbackExtension: String = ""
         ): String? {
             try {
                 val trimmed = jsonText.trim()
@@ -659,10 +825,28 @@ class StalkerPortalClient(
                         is String -> js.trim()
                         else -> optClean(root, "cmd").ifBlank { optClean(root, "url") }
                     }
+                    val tokenFromJson = when (js) {
+                        is JSONObject -> optClean(js, "play_token").ifBlank { optClean(js, "token") }
+                        else -> ""
+                    }.ifBlank { optClean(root, "play_token") }
+                    val idFromJson = when (js) {
+                        is JSONObject -> optClean(js, "stream_id").ifBlank { optClean(js, "id") }
+                        else -> ""
+                    }
+                    val effectiveFallbackId = fallbackStreamId.ifBlank { extractStreamIdFromText(idFromJson) }
+
                     val decoded = tryDecodeBase64Command(rawCmd) ?: rawCmd
                     val cleaned = cleanCommandPrefix(decoded)
                     if (isAcceptableResolvedTarget(cleaned)) {
-                        return resolveStreamUrl(portalOrigin, cleaned)
+                        val resolved = resolveStreamUrl(portalOrigin, cleaned)
+                        return repairPlayEndpointUrl(
+                            url = resolved,
+                            macAddress = macAddress,
+                            mediaType = mediaType,
+                            fallbackStreamId = effectiveFallbackId,
+                            fallbackExtension = fallbackExtension,
+                            tokenFromJson = tokenFromJson
+                        )
                     }
                 }
             } catch (_: Exception) {}
@@ -670,7 +854,13 @@ class StalkerPortalClient(
             val decodedFallback = tryDecodeBase64Command(fallbackCmd) ?: fallbackCmd
             val cleanedFallback = cleanCommandPrefix(decodedFallback)
             if (isValidPlayableUrl(cleanedFallback) && !isLoopbackUrl(cleanedFallback)) {
-                return cleanedFallback
+                return repairPlayEndpointUrl(
+                    url = cleanedFallback,
+                    macAddress = macAddress,
+                    mediaType = mediaType,
+                    fallbackStreamId = fallbackStreamId,
+                    fallbackExtension = fallbackExtension
+                )
             }
             return null
         }
@@ -1028,6 +1218,9 @@ class StalkerPortalClient(
         seriesNumber: Int,
         forcedStorage: String,
         allowSessionRefresh: Boolean,
+        mediaType: StalkerMediaType,
+        fallbackStreamId: String,
+        fallbackExtension: String,
         extraParams: Map<String, String> = emptyMap(),
         onSessionUpdated: ((HandshakeResult) -> Unit)?
     ): Pair<StalkerPortal, String?> {
@@ -1053,7 +1246,15 @@ class StalkerPortalClient(
         } catch (_: Exception) {
             return portal to null
         }
-        var resolved = parseCreateLinkUrl(body, origin, "")
+        var resolved = parseCreateLinkUrl(
+            jsonText = body,
+            portalOrigin = origin,
+            fallbackCmd = "",
+            macAddress = current.macAddress,
+            mediaType = mediaType,
+            fallbackStreamId = fallbackStreamId,
+            fallbackExtension = fallbackExtension
+        )
 
         if (resolved == null && allowSessionRefresh && (isEmptyJsResponse(body) || isAuthErrorResponse(body))) {
             current = try {
@@ -1066,7 +1267,15 @@ class StalkerPortalClient(
             } catch (_: Exception) {
                 ""
             }
-            resolved = parseCreateLinkUrl(retryBody, origin, "")
+            resolved = parseCreateLinkUrl(
+                jsonText = retryBody,
+                portalOrigin = origin,
+                fallbackCmd = "",
+                macAddress = current.macAddress,
+                mediaType = mediaType,
+                fallbackStreamId = fallbackStreamId,
+                fallbackExtension = fallbackExtension
+            )
         }
 
         return current to resolved
@@ -1087,7 +1296,7 @@ class StalkerPortalClient(
             item.kind == StalkerItemKind.EPISODE &&
             item.id != targetMovieId &&
             !item.id.startsWith("row_") &&
-            !item.id.contains("_ep_")
+            !itLooksSyntheticEpisode(item.id)
         ) {
             item.id
         } else {
@@ -1136,6 +1345,8 @@ class StalkerPortalClient(
         return current to emptyList()
     }
 
+    private fun itLooksSyntheticEpisode(id: String): Boolean = id.contains("_ep_")
+
     fun resolvePlaybackUrl(
         portal: StalkerPortal,
         item: StalkerMediaItem,
@@ -1146,10 +1357,30 @@ class StalkerPortalClient(
         val rawCmd = item.cmd.takeUnless { it.equals("null", ignoreCase = true) }?.trim().orEmpty()
         val rawParentCmd = item.parentCmd.takeUnless { it.equals("null", ignoreCase = true) }?.trim().orEmpty()
         val effectiveCmd = rawCmd.ifBlank { rawParentCmd }
+        val resolvedStreamId = item.streamId.ifBlank {
+            extractStreamIdFromText(effectiveCmd)
+                .ifBlank { extractStreamIdFromText(item.id) }
+                .ifBlank { if (!item.id.startsWith("row_") && !item.id.contains("_ep_")) item.id else "" }
+        }
+        val resolvedExt = item.containerExtension.ifBlank { extractExtensionFromText(effectiveCmd) }
+        var fallbackCandidateUrl: String? = null
 
         if (item.mediaType == StalkerMediaType.ITV) {
-            val chExtra = if (item.id.isNotBlank() && !item.id.startsWith("row_")) mapOf("ch_id" to item.id) else emptyMap()
+            val chExtra = if (resolvedStreamId.isNotBlank()) {
+                mapOf("ch_id" to resolvedStreamId)
+            } else if (item.id.isNotBlank() && !item.id.startsWith("row_")) {
+                mapOf("ch_id" to item.id)
+            } else {
+                emptyMap()
+            }
+
             val itvCandidates = LinkedHashSet<String>()
+            val cmdIsTokenlessPlayUrl = effectiveCmd.isNotBlank() && needsPlayToken(effectiveCmd)
+            if (cmdIsTokenlessPlayUrl && resolvedStreamId.isNotBlank()) {
+                // XUI.one create_link issues a fresh play_token when given ffrt http://localhost/ch/<id>
+                itvCandidates.add("ffrt http://localhost/ch/$resolvedStreamId")
+                itvCandidates.add("ffmpeg http://localhost/ch/$resolvedStreamId")
+            }
             if (effectiveCmd.isNotBlank()) {
                 itvCandidates.add(effectiveCmd)
                 val cleaned = cleanCommandPrefix(effectiveCmd)
@@ -1160,9 +1391,14 @@ class StalkerPortalClient(
                     if (decClean.isNotBlank()) itvCandidates.add(decClean)
                 }
             }
-            if (item.id.isNotBlank() && !item.id.startsWith("row_")) {
+            if (resolvedStreamId.isNotBlank()) {
+                itvCandidates.add("ffrt http://localhost/ch/$resolvedStreamId")
+                itvCandidates.add("ffmpeg http://localhost/ch/$resolvedStreamId")
+                itvCandidates.add("/ch/$resolvedStreamId")
+                itvCandidates.add(resolvedStreamId)
+            }
+            if (item.id.isNotBlank() && !item.id.startsWith("row_") && item.id != resolvedStreamId) {
                 itvCandidates.add("ffrt http://localhost/ch/${item.id}")
-                itvCandidates.add("ffmpeg http://localhost/ch/${item.id}")
                 itvCandidates.add("/ch/${item.id}")
             }
 
@@ -1176,12 +1412,50 @@ class StalkerPortalClient(
                     seriesNumber = 0,
                     forcedStorage = "0",
                     allowSessionRefresh = !refreshedOnce,
+                    mediaType = StalkerMediaType.ITV,
+                    fallbackStreamId = resolvedStreamId,
+                    fallbackExtension = resolvedExt,
                     extraParams = chExtra,
                     onSessionUpdated = onSessionUpdated
                 )
                 current = u
                 refreshedOnce = true
-                if (resolved != null) return current to resolved
+                if (resolved != null) {
+                    if (!needsPlayToken(resolved)) {
+                        return current to resolved
+                    } else if (fallbackCandidateUrl == null) {
+                        fallbackCandidateUrl = resolved
+                    }
+                }
+            }
+
+            // Secondary attempt with forced_storage=undefined & no ch_id (some strict portals reject ch_id)
+            val primaryItvCand = itvCandidates.firstOrNull()
+            if (primaryItvCand != null) {
+                val (u, resolved) = tryCreateLink(
+                    portal = current,
+                    origin = origin,
+                    apiType = "itv",
+                    cmd = primaryItvCand,
+                    seriesNumber = 0,
+                    forcedStorage = "undefined",
+                    allowSessionRefresh = !refreshedOnce,
+                    mediaType = StalkerMediaType.ITV,
+                    fallbackStreamId = resolvedStreamId,
+                    fallbackExtension = resolvedExt,
+                    extraParams = emptyMap(),
+                    onSessionUpdated = onSessionUpdated
+                )
+                current = u
+                if (resolved != null && !needsPlayToken(resolved)) {
+                    return current to resolved
+                } else if (resolved != null && fallbackCandidateUrl == null) {
+                    fallbackCandidateUrl = resolved
+                }
+            }
+
+            if (fallbackCandidateUrl != null) {
+                return current to fallbackCandidateUrl
             }
 
             // Final fallback: direct playable stream URL embedded directly in channel cmd
@@ -1189,7 +1463,13 @@ class StalkerPortalClient(
                 val decoded = tryDecodeBase64Command(effectiveCmd) ?: effectiveCmd
                 val direct = cleanCommandPrefix(decoded)
                 if (isValidPlayableUrl(direct) && !isLoopbackUrl(direct)) {
-                    return current to direct
+                    return current to repairPlayEndpointUrl(
+                        url = direct,
+                        macAddress = current.macAddress,
+                        mediaType = StalkerMediaType.ITV,
+                        fallbackStreamId = resolvedStreamId,
+                        fallbackExtension = resolvedExt
+                    )
                 }
             }
             return current to null
@@ -1224,11 +1504,20 @@ class StalkerPortalClient(
                     seriesNumber = item.seriesNumber,
                     forcedStorage = forcedStorage,
                     allowSessionRefresh = !refreshedOnce,
+                    mediaType = item.mediaType,
+                    fallbackStreamId = resolvedStreamId,
+                    fallbackExtension = resolvedExt,
                     onSessionUpdated = onSessionUpdated
                 )
                 current = u
                 refreshedOnce = true
-                if (resolved != null) return current to resolved
+                if (resolved != null) {
+                    if (!needsPlayToken(resolved)) {
+                        return current to resolved
+                    } else if (fallbackCandidateUrl == null) {
+                        fallbackCandidateUrl = resolved
+                    }
+                }
             }
         }
 
@@ -1242,6 +1531,13 @@ class StalkerPortalClient(
                 fileItems.first()
             }
 
+            val chosenStreamId = chosen.streamId.ifBlank {
+                extractStreamIdFromText(chosen.cmd)
+                    .ifBlank { extractStreamIdFromText(chosen.id) }
+                    .ifBlank { resolvedStreamId }
+            }
+            val chosenExt = chosen.containerExtension.ifBlank { resolvedExt }
+
             val fileCmds = LinkedHashSet<String>()
             if (chosen.cmd.isNotBlank()) {
                 fileCmds.add(chosen.cmd)
@@ -1251,6 +1547,8 @@ class StalkerPortalClient(
             if (chosen.id.isNotBlank() && !chosen.id.startsWith("row_")) {
                 fileCmds.add("/media/file_${chosen.id}.mpg")
                 fileCmds.add("/media/${chosen.id}.mpg")
+                fileCmds.add("ffrt http://localhost/movie/${chosen.id}")
+                fileCmds.add(chosen.id)
             }
 
             for (cand in fileCmds) {
@@ -1263,27 +1561,45 @@ class StalkerPortalClient(
                         seriesNumber = item.seriesNumber,
                         forcedStorage = forcedStorage,
                         allowSessionRefresh = !refreshedOnce,
+                        mediaType = item.mediaType,
+                        fallbackStreamId = chosenStreamId,
+                        fallbackExtension = chosenExt,
                         onSessionUpdated = onSessionUpdated
                     )
                     current = u
                     refreshedOnce = true
-                    if (resolved != null) return current to resolved
+                    if (resolved != null) {
+                        if (!needsPlayToken(resolved)) {
+                            return current to resolved
+                        } else if (fallbackCandidateUrl == null) {
+                            fallbackCandidateUrl = resolved
+                        }
+                    }
                 }
             }
             for (cand in fileCmds) {
                 val decoded = tryDecodeBase64Command(cand) ?: cand
                 val direct = cleanCommandPrefix(decoded)
                 if (isValidPlayableUrl(direct) && !isLoopbackUrl(direct)) {
-                    return current to direct
+                    val repaired = repairPlayEndpointUrl(
+                        url = direct,
+                        macAddress = current.macAddress,
+                        mediaType = item.mediaType,
+                        fallbackStreamId = chosenStreamId,
+                        fallbackExtension = chosenExt
+                    )
+                    if (!needsPlayToken(repaired)) return current to repaired
+                    if (fallbackCandidateUrl == null) fallbackCandidateUrl = repaired
                 }
             }
         }
 
-        // Fallback /media/<id>.mpg candidates when portal expects standard Stalker path syntax
+        // Fallback /media/<id>.mpg & XUI movie/series candidates
         val mediaIdCandidates = LinkedHashSet<String>()
         if (item.id.isNotBlank() && !item.id.startsWith("row_") && !item.id.contains("_ep_")) {
             mediaIdCandidates.add("/media/file_${item.id}.mpg")
             mediaIdCandidates.add("/media/${item.id}.mpg")
+            mediaIdCandidates.add("ffrt http://localhost/movie/${item.id}")
         }
         if (item.movieId.isNotBlank() && item.movieId != item.id && !item.movieId.startsWith("row_")) {
             mediaIdCandidates.add("/media/file_${item.movieId}.mpg")
@@ -1299,12 +1615,25 @@ class StalkerPortalClient(
                     seriesNumber = item.seriesNumber,
                     forcedStorage = forcedStorage,
                     allowSessionRefresh = !refreshedOnce,
+                    mediaType = item.mediaType,
+                    fallbackStreamId = resolvedStreamId,
+                    fallbackExtension = resolvedExt,
                     onSessionUpdated = onSessionUpdated
                 )
                 current = u
                 refreshedOnce = true
-                if (resolved != null) return current to resolved
+                if (resolved != null) {
+                    if (!needsPlayToken(resolved)) {
+                        return current to resolved
+                    } else if (fallbackCandidateUrl == null) {
+                        fallbackCandidateUrl = resolved
+                    }
+                }
             }
+        }
+
+        if (fallbackCandidateUrl != null) {
+            return current to fallbackCandidateUrl
         }
 
         // Final fallback: direct playable URL already present in cmd
@@ -1312,7 +1641,13 @@ class StalkerPortalClient(
             val decoded = tryDecodeBase64Command(effectiveCmd) ?: effectiveCmd
             val direct = cleanCommandPrefix(decoded)
             if (isValidPlayableUrl(direct) && !isLoopbackUrl(direct)) {
-                return current to direct
+                return current to repairPlayEndpointUrl(
+                    url = direct,
+                    macAddress = current.macAddress,
+                    mediaType = item.mediaType,
+                    fallbackStreamId = resolvedStreamId,
+                    fallbackExtension = resolvedExt
+                )
             }
         }
 
@@ -1345,7 +1680,7 @@ class StalkerPortalClient(
     ): String {
         val sep = if (baseUrl.contains('?')) '&' else '?'
         val query = params.entries.joinToString("&") { (k, v) ->
-            "${URLEncoder.encode(k, "UTF-8")}=${URLEncoder.encode(v, "UTF-8")}"
+            "${encodeQueryComponent(k)}=${encodeQueryComponent(v)}"
         }
         val fullUrl = "$baseUrl$sep$query"
         val reqBuilder = Request.Builder().url(fullUrl).get()
@@ -1357,6 +1692,7 @@ class StalkerPortalClient(
         }
         httpClient.newCall(reqBuilder.build()).execute().use { resp ->
             storeCookiesFromResponse(baseUrl, resp.headers)
+            storeCookiesFromResponse(resp.request.url.toString(), resp.headers)
             val body = resp.body?.string().orEmpty()
             if (!resp.isSuccessful && body.isBlank()) {
                 throw IllegalStateException("HTTP ${resp.code}")

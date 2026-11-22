@@ -370,11 +370,22 @@ class ExampleRobolectricTest {
         sm.setPreferredPlayer(sm.getInstalledVideoPlayers().first { it.isBuiltIn })
         val playIntent = sm.buildStreamIntent(
             streamUrl = requireNotNull(streamUrl),
-            headers = com.example.data.stalker.StalkerPortalClient.buildStreamPlaybackHeaders(portal)
+            headers = com.example.data.stalker.StalkerPortalClient.buildStreamPlaybackHeaders(portal, streamUrl)
         )
         assertNotNull(playIntent)
-        assertTrue(playIntent!!.getStringExtra("header_Cookie")?.contains("00%3A1A%3A79%3AAB%3ACD%3AEF") == true)
+        assertNull(playIntent!!.getStringExtra("header_Cookie"))
+        assertNull(playIntent.getStringExtra("header_Authorization"))
         assertTrue(playIntent.getStringExtra("header_User-Agent")?.contains("MAG200") == true)
+
+        val sameHostIntent = sm.buildStreamIntent(
+            streamUrl = "http://my.portal.tv:8080/play/live.php?mac=00:1A:79:AB:CD:EF&stream=42&extension=ts&play_token=abc",
+            headers = com.example.data.stalker.StalkerPortalClient.buildStreamPlaybackHeaders(
+                portal,
+                "http://my.portal.tv:8080/play/live.php?mac=00:1A:79:AB:CD:EF&stream=42&extension=ts&play_token=abc"
+            )
+        )
+        assertTrue(sameHostIntent!!.getStringExtra("header_Cookie")?.contains("mac=00:1A:79:AB:CD:EF") == true)
+        assertNull(sameHostIntent.getStringExtra("header_Authorization"))
     }
 
     @Test
@@ -694,9 +705,14 @@ class ExampleRobolectricTest {
             assertEquals("http://cdn.example.tv/live/ch42.ts?tok=ok", itvUrl)
             assertEquals("FRESH_TOK", updatedPortal.lastToken)
 
-            val headers = com.example.data.stalker.StalkerPortalClient.buildStreamPlaybackHeaders(updatedPortal)
-            assertEquals("Bearer FRESH_TOK", headers["Authorization"])
-            assertTrue(headers["Cookie"]?.contains("PHPSESSID=sess999") == true)
+            val imageHeaders = com.example.data.stalker.StalkerPortalClient.buildImageHeaders(updatedPortal)
+            assertEquals("Bearer FRESH_TOK", imageHeaders["Authorization"])
+            assertTrue(imageHeaders["Cookie"]?.contains("PHPSESSID=sess999") == true)
+
+            val streamHeaders = com.example.data.stalker.StalkerPortalClient.buildStreamPlaybackHeaders(updatedPortal, itvUrl)
+            assertNull(streamHeaders["Authorization"])
+            assertNull(streamHeaders["Cookie"])
+            assertTrue(streamHeaders["User-Agent"]?.contains("MAG200") == true)
 
             // 2. VOD movie without direct cmd resolves via 2-step get_ordered_list(movie_id) -> file_77 -> encoded URL
             val vodItem = com.example.data.stalker.StalkerMediaItem(
@@ -746,5 +762,137 @@ class ExampleRobolectricTest {
             mapOf("Authorization" to "Bearer tok\n123", "Bad Key:" to "abc")
         )
         loader.clear(imageView)
+    }
+
+    @Test
+    fun `stalker XUI play_php urls repair missing stream mac extension=ts and percent20 query encoding`() {
+        val repairedLive = com.example.data.stalker.StalkerPortalClient.repairPlayEndpointUrl(
+            url = "http://main.light-ott.net:80/play/live.php?mac=A0%3ABB%3A3E%3A02%3A40%3A2B&stream=&extension=m3u8&play_token=i6n5CjcEVj",
+            macAddress = "A0:BB:3E:02:40:2B",
+            mediaType = com.example.data.stalker.StalkerMediaType.ITV,
+            fallbackStreamId = "1141382"
+        )
+        assertEquals(
+            "http://main.light-ott.net:80/play/live.php?mac=A0:BB:3E:02:40:2B&stream=1141382&extension=ts&play_token=i6n5CjcEVj",
+            repairedLive
+        )
+
+        val repairedVod = com.example.data.stalker.StalkerPortalClient.repairPlayEndpointUrl(
+            url = "http://main.light-ott.net:80/play/movie.php?mac=&stream=&extension=&play_token=tokVod",
+            macAddress = "A0:BB:3E:02:40:2B",
+            mediaType = com.example.data.stalker.StalkerMediaType.VOD,
+            fallbackStreamId = "554433",
+            fallbackExtension = "mkv"
+        )
+        assertEquals(
+            "http://main.light-ott.net:80/play/movie.php?mac=A0:BB:3E:02:40:2B&stream=554433&extension=mkv&play_token=tokVod",
+            repairedVod
+        )
+
+        val server = java.net.ServerSocket(0)
+        val port = server.localPort
+        val recordedRequests = java.util.Collections.synchronizedList(ArrayList<String>())
+        val serverThread = Thread {
+            try {
+                while (!server.isClosed) {
+                    val socket = server.accept()
+                    Thread {
+                        socket.use { s ->
+                            val reader = s.getInputStream().bufferedReader()
+                            val requestLine = reader.readLine() ?: return@use
+                            recordedRequests.add(requestLine)
+                            while (true) {
+                                val line = reader.readLine() ?: break
+                                if (line.isEmpty()) break
+                            }
+                            val body = when {
+                                requestLine.contains("action=handshake") ->
+                                    """{"js":{"token":"XUI_TOK","random":"r1"}}"""
+                                requestLine.contains("action=get_profile") ->
+                                    """{"js":{"id":"1","token":"XUI_TOK"}}"""
+                                requestLine.contains("type=itv") &&
+                                    requestLine.contains("action=create_link") &&
+                                    requestLine.contains("ffrt%20http") ->
+                                    """{"js":{"cmd":"ffmpeg http://main.light-ott.net:80/play/live.php?mac=A0:BB:3E:02:40:2B&stream=&extension=m3u8&play_token=i6n5CjcEVj"}}"""
+                                requestLine.contains("type=series") && requestLine.contains("action=create_link") ->
+                                    """{"js":{"cmd":"http://127.0.0.1:$port/play/series.php?mac=A0:BB:3E:02:40:2B&stream=998877&extension=mp4&play_token=serTok1"}}"""
+                                else -> """{"js":false}"""
+                            }
+                            val bytes = body.toByteArray(Charsets.UTF_8)
+                            val resp = "HTTP/1.1 200 OK\r\n" +
+                                "Content-Type: application/json\r\n" +
+                                "Content-Length: ${bytes.size}\r\n" +
+                                "Connection: close\r\n\r\n"
+                            val out = s.getOutputStream()
+                            out.write(resp.toByteArray(Charsets.US_ASCII))
+                            out.write(bytes)
+                            out.flush()
+                        }
+                    }.start()
+                }
+            } catch (_: Exception) {}
+        }
+        serverThread.isDaemon = true
+        serverThread.start()
+
+        try {
+            val client = com.example.data.stalker.StalkerPortalClient()
+            val portal = com.example.data.stalker.StalkerPortal(
+                id = "xui_p1",
+                name = "Light OTT",
+                portalUrl = "http://127.0.0.1:$port/c/",
+                endpointUrl = "http://127.0.0.1:$port/portal.php",
+                macAddress = "A0:BB:3E:02:40:2B",
+                serialNumber = "SN1",
+                deviceId = "DEV1",
+                lastToken = "XUI_TOK"
+            )
+
+            // Item has tokenless /play/live.php cmd -> client must query create_link with %20-encoded ffrt cmd to obtain play_token and repair extension=ts + stream id
+            val itvItem = com.example.data.stalker.StalkerMediaItem(
+                id = "1141382",
+                portalId = portal.id,
+                mediaType = com.example.data.stalker.StalkerMediaType.ITV,
+                kind = com.example.data.stalker.StalkerItemKind.CHANNEL,
+                name = "Sports 1 HD",
+                cmd = "http://main.light-ott.net:80/play/live.php?mac=A0:BB:3E:02:40:2B&stream=1141382&extension=ts",
+                streamId = "1141382"
+            )
+            val (_, resolvedItv) = client.resolvePlaybackUrl(portal, itvItem)
+            assertEquals(
+                "http://main.light-ott.net:80/play/live.php?mac=A0:BB:3E:02:40:2B&stream=1141382&extension=ts&play_token=i6n5CjcEVj",
+                resolvedItv
+            )
+            assertTrue(
+                "Query parameter must encode spaces with %20 rather than +",
+                recordedRequests.any { it.contains("ffrt%20http") && !it.contains("ffrt+http") }
+            )
+
+            val seriesEp = com.example.data.stalker.StalkerMediaItem(
+                id = "998877",
+                portalId = portal.id,
+                mediaType = com.example.data.stalker.StalkerMediaType.SERIES,
+                kind = com.example.data.stalker.StalkerItemKind.EPISODE,
+                name = "Episode 1",
+                cmd = "/media/file_998877.mpg",
+                movieId = "show_10",
+                seasonId = "season_1",
+                seriesNumber = 1,
+                streamId = "998877",
+                containerExtension = "mp4"
+            )
+            val (_, resolvedSeries) = client.resolvePlaybackUrl(portal, seriesEp)
+            assertEquals(
+                "http://127.0.0.1:$port/play/series.php?mac=A0:BB:3E:02:40:2B&stream=998877&extension=mp4&play_token=serTok1",
+                resolvedSeries
+            )
+            val sameHostHeaders = com.example.data.stalker.StalkerPortalClient.buildStreamPlaybackHeaders(portal, resolvedSeries)
+            assertTrue(sameHostHeaders["Cookie"]?.contains("mac=A0:BB:3E:02:40:2B") == true)
+            assertFalse(sameHostHeaders["Cookie"]?.contains("PHPSESSID") == true)
+            assertNull(sameHostHeaders["Authorization"])
+            assertNull(sameHostHeaders["Referer"])
+        } finally {
+            server.close()
+        }
     }
 }

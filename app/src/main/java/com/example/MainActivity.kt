@@ -1704,7 +1704,7 @@ class MainActivity : FragmentActivity() {
                 val stkFavs = db.getStalkerFavorites()
                 val headersMap = if (stkFavs.isNotEmpty()) {
                     db.getStalkerPortals().associate { p ->
-                        p.id to StalkerPortalClient.buildStreamPlaybackHeaders(p)
+                        p.id to StalkerPortalClient.buildImageHeaders(p)
                     }
                 } else {
                     emptyMap()
