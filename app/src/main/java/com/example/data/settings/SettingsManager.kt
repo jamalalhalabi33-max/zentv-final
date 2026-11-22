@@ -142,14 +142,32 @@ class SettingsManager(private val context: Context) {
         forceNewTask: Boolean = true,
         headers: Map<String, String> = emptyMap()
     ): Intent? {
-        val uri = Uri.parse(streamUrl)
+        val cleanUrl = streamUrl.trim().replace(" ", "%20")
+        if (cleanUrl.isEmpty()) return null
+        val uri = try {
+            Uri.parse(cleanUrl)
+        } catch (_: Exception) {
+            return null
+        }
+        val scheme = uri.scheme?.lowercase()
+        if (scheme.isNullOrBlank()) return null
+
+        val cleanHeaders = LinkedHashMap<String, String>(headers.size)
+        for ((k, v) in headers) {
+            val cleanK = k.trim().filter { it.code in 33..126 && it != ':' }
+            val cleanV = v.filter { it.code in 32..126 }.trim()
+            if (cleanK.isNotEmpty() && cleanV.isNotEmpty()) {
+                cleanHeaders[cleanK] = cleanV
+            }
+        }
+
         if (isBuiltInPlayerSelected()) {
             return Intent(context, com.example.player.PlayerActivity::class.java).apply {
                 data = uri
                 if (forceNewTask || context !is android.app.Activity) {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
-                for ((key, value) in headers) {
+                for ((key, value) in cleanHeaders) {
                     putExtra("header_$key", value)
                 }
             }
@@ -159,10 +177,10 @@ class SettingsManager(private val context: Context) {
         val pm = context.packageManager
 
         val applyExternalHeaders: (Intent) -> Unit = { intent ->
-            if (headers.isNotEmpty()) {
-                val headerPairs = headers.entries.flatMap { listOf(it.key, it.value) }.toTypedArray()
+            if (cleanHeaders.isNotEmpty()) {
+                val headerPairs = cleanHeaders.entries.flatMap { listOf(it.key, it.value) }.toTypedArray()
                 intent.putExtra("headers", headerPairs)
-                headers["User-Agent"]?.let { intent.putExtra("user_agent", it) }
+                cleanHeaders["User-Agent"]?.let { intent.putExtra("user_agent", it) }
             }
         }
 

@@ -704,6 +704,7 @@ class MainActivity : FragmentActivity() {
             spanSizeLookup = object : GridLayoutManager.SpanSizeLookup() {
                 override fun getSpanSize(position: Int): Int {
                     val activeSpan = getFavoritesSpanCount()
+                    if (position !in 0 until favoritesAdapter.itemCount) return activeSpan
                     return when (favoritesAdapter.getItemViewType(position)) {
                         FavoritesAdapter.VIEW_TYPE_HEADER -> activeSpan
                         FavoritesAdapter.VIEW_TYPE_CATEGORY -> when (activeSpan) {

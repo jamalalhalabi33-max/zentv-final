@@ -54,6 +54,7 @@ data class StalkerMediaItem(
     val seasonId: String = "",
     val seriesNumbers: List<Int> = emptyList(),
     val seriesNumber: Int = 0,
+    val hasFiles: Boolean = false,
     var isFavorite: Boolean = false
 )
 

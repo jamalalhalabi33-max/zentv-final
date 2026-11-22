@@ -137,6 +137,7 @@ class StalkerBrowseAdapter(
     }
 
     override fun getItemViewType(position: Int): Int {
+        if (position !in 0 until itemCount) return VIEW_TYPE_CHANNEL
         return when (val row = getItem(position)) {
             is StalkerListItem.PortalRow -> VIEW_TYPE_PORTAL
             is StalkerListItem.SectionRow -> VIEW_TYPE_SECTION

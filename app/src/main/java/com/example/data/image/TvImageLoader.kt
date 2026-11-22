@@ -139,54 +139,89 @@ class TvImageLoader private constructor(context: Context) {
     fun getFavoriteLogoCacheDir(context: Context): File =
         File(context.applicationContext.cacheDir, "zentv_fav_logos_cache")
 
+    private fun isSupportedImageUrl(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        val trimmed = url.trim()
+        return trimmed.startsWith("http://", ignoreCase = true) ||
+            trimmed.startsWith("https://", ignoreCase = true) ||
+            trimmed.startsWith("data:image/", ignoreCase = true)
+    }
+
+    private fun sanitizeHeaderKey(raw: String): String {
+        val sb = StringBuilder(raw.length)
+        for (ch in raw.trim()) {
+            if (ch.code in 33..126 && ch != ':') {
+                sb.append(ch)
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun sanitizeHeaderValue(raw: String): String {
+        val sb = StringBuilder(raw.length)
+        for (ch in raw) {
+            if (ch.code in 32..126) {
+                sb.append(ch)
+            }
+        }
+        return sb.toString().trim()
+    }
+
     fun load(imageView: ImageView, url: String?) {
-        if (url.isNullOrBlank()) {
+        val cleanUrl = url?.trim()
+        if (!isSupportedImageUrl(cleanUrl)) {
             imageView.setTag(R.id.iv_channel_logo, null)
             imageView.dispose()
             imageView.setImageResource(R.drawable.ic_tv_placeholder)
             return
         }
+        val validUrl = requireNotNull(cleanUrl)
 
         val currentTag = imageView.getTag(R.id.iv_channel_logo) as? String
-        if (currentTag == url && imageView.drawable != null) {
+        if (currentTag == validUrl && imageView.drawable != null) {
             return
         }
 
         imageView.dispose()
-        imageView.setTag(R.id.iv_channel_logo, url)
+        imageView.setTag(R.id.iv_channel_logo, validUrl)
 
-        val memCached = imageLoader.memoryCache?.get(MemoryCache.Key(url))
+        val memCached = imageLoader.memoryCache?.get(MemoryCache.Key(validUrl))
         val cachedBitmap: Bitmap? = memCached?.bitmap
         if (cachedBitmap != null && !cachedBitmap.isRecycled) {
             imageView.setImageDrawable(BitmapDrawable(imageView.resources, cachedBitmap))
             return
         }
 
-        if (isRecentlyFailed(url)) {
+        if (isRecentlyFailed(validUrl)) {
             imageView.setImageResource(R.drawable.ic_tv_placeholder)
             return
         }
 
         imageView.setImageResource(R.drawable.ic_tv_placeholder)
 
-        imageView.load(url, imageLoader) {
-            memoryCacheKey(url)
-            diskCacheKey(url)
-            placeholder(R.drawable.ic_tv_placeholder)
-            error(R.drawable.ic_tv_placeholder)
-            size(LOGO_DECODE_PX, LOGO_DECODE_PX)
-            precision(Precision.INEXACT)
-            allowHardware(false)
-            allowRgb565(false)
-            crossfade(false)
-            listener(
-                onError = { _, _ ->
-                    failedUrlTimestamps.put(url, System.currentTimeMillis())
-                },
-                onSuccess = { _, _ ->
-                    failedUrlTimestamps.remove(url)
-                }
-            )
+        try {
+            imageView.load(validUrl, imageLoader) {
+                memoryCacheKey(validUrl)
+                diskCacheKey(validUrl)
+                placeholder(R.drawable.ic_tv_placeholder)
+                error(R.drawable.ic_tv_placeholder)
+                size(LOGO_DECODE_PX, LOGO_DECODE_PX)
+                precision(Precision.INEXACT)
+                allowHardware(false)
+                allowRgb565(false)
+                crossfade(false)
+                listener(
+                    onError = { _, _ ->
+                        failedUrlTimestamps.put(validUrl, System.currentTimeMillis())
+                    },
+                    onSuccess = { _, _ ->
+                        failedUrlTimestamps.remove(validUrl)
+                    }
+                )
+            }
+        } catch (_: Throwable) {
+            failedUrlTimestamps.put(validUrl, System.currentTimeMillis())
+            imageView.setImageResource(R.drawable.ic_tv_placeholder)
         }
     }
 
@@ -195,62 +230,77 @@ class TvImageLoader private constructor(context: Context) {
         url: String?,
         headers: Map<String, String> = emptyMap()
     ) {
-        if (url.isNullOrBlank()) {
+        val cleanUrl = url?.trim()
+        if (!isSupportedImageUrl(cleanUrl)) {
             imageView.setTag(R.id.iv_channel_logo, null)
             imageView.dispose()
             imageView.setImageResource(R.drawable.ic_tv_placeholder)
             return
         }
+        val validUrl = requireNotNull(cleanUrl)
 
         val currentTag = imageView.getTag(R.id.iv_channel_logo) as? String
-        if (currentTag == url && imageView.drawable != null) {
+        if (currentTag == validUrl && imageView.drawable != null) {
             return
         }
 
         imageView.dispose()
-        imageView.setTag(R.id.iv_channel_logo, url)
+        imageView.setTag(R.id.iv_channel_logo, validUrl)
 
-        val memCached = imageLoader.memoryCache?.get(MemoryCache.Key(url))
+        val memCached = imageLoader.memoryCache?.get(MemoryCache.Key(validUrl))
         val cachedBitmap: Bitmap? = memCached?.bitmap
         if (cachedBitmap != null && !cachedBitmap.isRecycled) {
             imageView.setImageDrawable(BitmapDrawable(imageView.resources, cachedBitmap))
             return
         }
 
-        if (isRecentlyFailed(url)) {
+        if (isRecentlyFailed(validUrl)) {
             imageView.setImageResource(R.drawable.ic_tv_placeholder)
             return
         }
 
         imageView.setImageResource(R.drawable.ic_tv_placeholder)
 
-        imageView.load(url, imageLoader) {
-            memoryCacheKey(url)
-            diskCacheKey(url)
-            placeholder(R.drawable.ic_tv_placeholder)
-            error(R.drawable.ic_tv_placeholder)
-            size(320, 220)
-            precision(Precision.INEXACT)
-            allowHardware(false)
-            allowRgb565(isLowRamDevice)
-            crossfade(false)
-            if (headers.isNotEmpty()) {
+        try {
+            val builtHeaders = if (headers.isNotEmpty() && !validUrl.startsWith("data:", ignoreCase = true)) {
                 val hb = okhttp3.Headers.Builder()
                 for ((k, v) in headers) {
-                    if (k.isNotBlank() && v.isNotBlank()) {
-                        hb.addUnsafeNonAscii(k, v)
+                    val cleanK = sanitizeHeaderKey(k)
+                    val cleanV = sanitizeHeaderValue(v)
+                    if (cleanK.isNotEmpty() && cleanV.isNotEmpty()) {
+                        hb.addUnsafeNonAscii(cleanK, cleanV)
                     }
                 }
-                headers(hb.build())
+                hb.build()
+            } else {
+                null
             }
-            listener(
-                onError = { _, _ ->
-                    failedUrlTimestamps.put(url, System.currentTimeMillis())
-                },
-                onSuccess = { _, _ ->
-                    failedUrlTimestamps.remove(url)
+
+            imageView.load(validUrl, imageLoader) {
+                memoryCacheKey(validUrl)
+                diskCacheKey(validUrl)
+                placeholder(R.drawable.ic_tv_placeholder)
+                error(R.drawable.ic_tv_placeholder)
+                size(320, 220)
+                precision(Precision.INEXACT)
+                allowHardware(false)
+                allowRgb565(false)
+                crossfade(false)
+                if (builtHeaders != null && builtHeaders.size > 0) {
+                    headers(builtHeaders)
                 }
-            )
+                listener(
+                    onError = { _, _ ->
+                        failedUrlTimestamps.put(validUrl, System.currentTimeMillis())
+                    },
+                    onSuccess = { _, _ ->
+                        failedUrlTimestamps.remove(validUrl)
+                    }
+                )
+            }
+        } catch (_: Throwable) {
+            failedUrlTimestamps.put(validUrl, System.currentTimeMillis())
+            imageView.setImageResource(R.drawable.ic_tv_placeholder)
         }
     }
 
@@ -264,27 +314,33 @@ class TvImageLoader private constructor(context: Context) {
      * Loads and caches a logo into app cache ONLY for favorited channels.
      */
     fun cacheFavoriteLogo(context: Context, url: String?) {
-        if (url.isNullOrBlank()) return
-        if (isRecentlyFailed(url)) return
-        if (imageLoader.memoryCache?.get(MemoryCache.Key(url)) != null) return
-        if (recentPreloadUrls.get(url) != null) return
-        recentPreloadUrls.put(url, true)
+        val cleanUrl = url?.trim()
+        if (!isSupportedImageUrl(cleanUrl)) return
+        val validUrl = requireNotNull(cleanUrl)
+        if (isRecentlyFailed(validUrl)) return
+        if (imageLoader.memoryCache?.get(MemoryCache.Key(validUrl)) != null) return
+        if (recentPreloadUrls.get(validUrl) != null) return
+        recentPreloadUrls.put(validUrl, true)
 
-        val request = coil.request.ImageRequest.Builder(context.applicationContext)
-            .data(url)
-            .memoryCacheKey(url)
-            .diskCacheKey(url)
-            .size(LOGO_DECODE_PX, LOGO_DECODE_PX)
-            .precision(Precision.INEXACT)
-            .allowHardware(false)
-            .allowRgb565(false)
-            .listener(
-                onError = { _, _ ->
-                    failedUrlTimestamps.put(url, System.currentTimeMillis())
-                }
-            )
-            .build()
-        imageLoader.enqueue(request)
+        try {
+            val request = coil.request.ImageRequest.Builder(context.applicationContext)
+                .data(validUrl)
+                .memoryCacheKey(validUrl)
+                .diskCacheKey(validUrl)
+                .size(LOGO_DECODE_PX, LOGO_DECODE_PX)
+                .precision(Precision.INEXACT)
+                .allowHardware(false)
+                .allowRgb565(false)
+                .listener(
+                    onError = { _, _ ->
+                        failedUrlTimestamps.put(validUrl, System.currentTimeMillis())
+                    }
+                )
+                .build()
+            imageLoader.enqueue(request)
+        } catch (_: Throwable) {
+            failedUrlTimestamps.put(validUrl, System.currentTimeMillis())
+        }
     }
 
     /**
@@ -334,25 +390,30 @@ class TvImageLoader private constructor(context: Context) {
     ) : Fetcher {
 
         override suspend fun fetch(): FetchResult? {
-            val commaIdx = dataUri.indexOf(',')
-            if (commaIdx == -1 || commaIdx + 1 >= dataUri.length) return null
+            return try {
+                val commaIdx = dataUri.indexOf(',')
+                if (commaIdx <= 5 || commaIdx + 1 >= dataUri.length) return null
 
-            val header = dataUri.substring(5, commaIdx)
-            val mimeType = header.substringBefore(';').ifBlank { "image/png" }
-            val isBase64 = header.contains(";base64", ignoreCase = true)
-            val payload = dataUri.substring(commaIdx + 1)
+                val header = dataUri.substring(5, commaIdx)
+                val mimeType = header.substringBefore(';').ifBlank { "image/png" }
+                val isBase64 = header.contains(";base64", ignoreCase = true)
+                val payload = dataUri.substring(commaIdx + 1)
 
-            val bytes = if (isBase64) {
-                Base64.decode(payload, Base64.DEFAULT)
-            } else {
-                payload.toByteArray(Charsets.UTF_8)
+                val bytes = if (isBase64) {
+                    Base64.decode(payload, Base64.DEFAULT)
+                } else {
+                    payload.toByteArray(Charsets.UTF_8)
+                }
+                if (bytes.isEmpty()) return null
+                val buffer = Buffer().write(bytes)
+                SourceResult(
+                    source = ImageSource(buffer, options.context),
+                    mimeType = mimeType,
+                    dataSource = DataSource.MEMORY
+                )
+            } catch (_: Throwable) {
+                null
             }
-            val buffer = Buffer().write(bytes)
-            return SourceResult(
-                source = ImageSource(buffer, options.context),
-                mimeType = mimeType,
-                dataSource = DataSource.MEMORY
-            )
         }
 
         class Factory : Fetcher.Factory<String> {

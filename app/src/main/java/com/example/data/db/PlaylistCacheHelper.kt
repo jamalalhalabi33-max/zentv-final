@@ -173,6 +173,7 @@ class PlaylistCacheHelper(context: Context) : SQLiteOpenHelper(
     }
 
     fun putStalkerCache(cacheKey: String, portalId: String, payload: String) {
+        if (payload.length > 512 * 1024) return
         try {
             val db = writableDatabase
             val cv = android.content.ContentValues().apply {

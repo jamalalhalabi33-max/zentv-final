@@ -29,6 +29,7 @@ import com.example.ui.adapter.StalkerListItem
 import com.example.ui.dialog.AddStalkerPortalDialog
 import com.example.ui.util.MobileScreenHelper
 import com.example.ui.util.TvGridLayoutManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -84,6 +85,7 @@ class StalkerController(
     private var activeSearchQuery = ""
     private var fetchJob: Job? = null
     private var pageJob: Job? = null
+    private var loadGeneration: Int = 0
     private var latestConfig: Configuration? = null
 
     val adapter: StalkerBrowseAdapter = StalkerBrowseAdapter(
@@ -231,7 +233,8 @@ class StalkerController(
                 Toast.makeText(activity, "Added '${verified.name}'", Toast.LENGTH_SHORT).show()
                 returnToFavoritesOnBack = false
                 loadPortals(focusGrid = true)
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
+                if (e is CancellationException) throw e
                 progressLoading.visibility = View.GONE
                 val errDialog = AlertDialog.Builder(activity, R.style.Theme_ZenTV_Dialog)
                     .setTitle("Portal Connection Issue")
@@ -253,13 +256,16 @@ class StalkerController(
                         showAddPortalDialog(portalUrl, macAddress, name)
                     }
                     .create()
-                errDialog.show()
-                MobileScreenHelper.applyImmersiveFullscreen(errDialog.window, activity)
+                if (!activity.isFinishing && !activity.isDestroyed) {
+                    errDialog.show()
+                    MobileScreenHelper.applyImmersiveFullscreen(errDialog.window, activity)
+                }
             }
         }
     }
 
     fun loadPortals(focusGrid: Boolean = true) {
+        loadGeneration++
         fetchJob?.cancel()
         pageJob?.cancel()
         level = 0
@@ -273,10 +279,12 @@ class StalkerController(
         onBadgeUpdate(null)
         onTopBarUpdate()
 
+        val expectedGen = loadGeneration
         activity.lifecycleScope.launch {
             val portals = cachedPortals ?: withContext(Dispatchers.IO) {
                 db.getStalkerPortals()
             }.also { cachedPortals = it }
+            if (expectedGen != loadGeneration) return@launch
 
             if (portals.isEmpty()) {
                 layoutEmpty.visibility = View.VISIBLE
@@ -287,13 +295,16 @@ class StalkerController(
                 layoutEmpty.visibility = View.GONE
                 rvStalker.visibility = View.VISIBLE
                 adapter.submitList(portals.map { StalkerListItem.PortalRow(it) }) {
-                    if (focusGrid) rvStalker.requestFocus()
+                    if (focusGrid && !activity.isFinishing && !activity.isDestroyed && rvStalker.isAttachedToWindow) {
+                        rvStalker.requestFocus()
+                    }
                 }
             }
         }
     }
 
     fun openPortal(portal: StalkerPortal) {
+        loadGeneration++
         fetchJob?.cancel()
         pageJob?.cancel()
         returnToFavoritesOnBack = false
@@ -315,14 +326,17 @@ class StalkerController(
         layoutEmpty.visibility = View.GONE
         rvStalker.visibility = View.VISIBLE
         adapter.submitList(sections) {
-            rvStalker.scrollToPosition(0)
-            rvStalker.requestFocus()
+            if (!activity.isFinishing && !activity.isDestroyed && rvStalker.isAttachedToWindow) {
+                rvStalker.scrollToPosition(0)
+                rvStalker.requestFocus()
+            }
         }
         onTopBarUpdate()
     }
 
     fun openSection(mediaType: StalkerMediaType) {
         val portal = activePortal ?: return
+        loadGeneration++
         fetchJob?.cancel()
         pageJob?.cancel()
         activeMediaType = mediaType
@@ -335,6 +349,7 @@ class StalkerController(
         onBadgeUpdate(null)
         onTopBarUpdate()
 
+        val expectedGen = loadGeneration
         progressLoading.visibility = View.VISIBLE
         fetchJob = activity.lifecycleScope.launch {
             try {
@@ -382,22 +397,32 @@ class StalkerController(
                     combined
                 }
 
+                if (expectedGen != loadGeneration) return@launch
                 progressLoading.visibility = View.GONE
                 onBadgeUpdate("${parsed.size} CAT")
                 layoutEmpty.visibility = View.GONE
                 rvStalker.visibility = View.VISIBLE
                 adapter.setImageHeaders(StalkerPortalClient.buildStreamPlaybackHeaders(latestPortal))
                 adapter.submitList(parsed.map { StalkerListItem.CategoryRow(it) }) {
-                    rvStalker.scrollToPosition(0)
-                    rvStalker.requestFocus()
+                    if (expectedGen == loadGeneration &&
+                        !activity.isFinishing &&
+                        !activity.isDestroyed &&
+                        rvStalker.isAttachedToWindow
+                    ) {
+                        rvStalker.scrollToPosition(0)
+                        rvStalker.requestFocus()
+                    }
                 }
-            } catch (e: Exception) {
-                progressLoading.visibility = View.GONE
-                Toast.makeText(
-                    activity,
-                    "Failed to load ${mediaType.label}: ${e.message ?: "Error"}",
-                    Toast.LENGTH_LONG
-                ).show()
+            } catch (e: Throwable) {
+                if (e is CancellationException) throw e
+                if (expectedGen == loadGeneration) {
+                    progressLoading.visibility = View.GONE
+                    Toast.makeText(
+                        activity,
+                        "Failed to load ${mediaType.label}: ${e.message ?: "Error"}",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
             }
         }
     }
@@ -482,22 +507,23 @@ class StalkerController(
             loadingMore = true
             pageJob?.cancel()
         } else {
+            loadGeneration++
             fetchJob?.cancel()
             pageJob?.cancel()
-            loadedItems.clear()
-            loadedItemKeys.clear()
             nextPage = 1
             hasMore = false
             loadingMore = false
             progressLoading.visibility = View.VISIBLE
         }
 
+        val expectedGen = loadGeneration
         val job = activity.lifecycleScope.launch {
             try {
                 val origin = StalkerPortalClient.extractPortalOrigin(portal.endpointUrl ?: portal.portalUrl)
                 val cacheKey =
                     "list:${portal.id}:${activeMediaType.apiType}:$catId:$effectiveMovieId:$effectiveSeasonId:$query:p$page"
 
+                var latestPortal = portal
                 var rawJson = withContext(Dispatchers.IO) {
                     db.playlistCache.getStalkerCache(cacheKey)
                 }
@@ -515,6 +541,7 @@ class StalkerController(
                             db.updateStalkerPortalSession(portal.id, hs.endpointUrl, hs.token)
                         }
                     }
+                    latestPortal = updatedPortal
                     activePortal = updatedPortal
                     cachedPortals = null
                     rawJson = fetched
@@ -535,6 +562,15 @@ class StalkerController(
                         seasonIdContext = effectiveSeasonId
                     )
                     var items = pageResult.items
+                    if (items.isEmpty() && level >= 4 && !append) {
+                        val fallbackContainer = activeSeason ?: activeShow
+                        if (fallbackContainer != null && fallbackContainer.seriesNumbers.isNotEmpty()) {
+                            items = StalkerPortalClient.expandSeriesEpisodesFromNumbers(
+                                fallbackContainer,
+                                fallbackContainer.seriesNumbers
+                            )
+                        }
+                    }
                     // Handle portals where get_all_channels returns every channel regardless of categoryId
                     if (activeMediaType == StalkerMediaType.ITV &&
                         catId != "*" &&
@@ -556,9 +592,16 @@ class StalkerController(
                     pageResult.copy(items = marked)
                 }
 
+                if (expectedGen != loadGeneration) return@launch
+
                 progressLoading.visibility = View.GONE
                 loadingMore = false
+                adapter.setImageHeaders(StalkerPortalClient.buildStreamPlaybackHeaders(latestPortal))
 
+                if (!append) {
+                    loadedItems.clear()
+                    loadedItemKeys.clear()
+                }
                 for (item in parsedAndMarked.items) {
                     val dedupKey = "${item.kind.name}:${item.id}:${item.seriesNumber}"
                     if (loadedItemKeys.add(dedupKey)) {
@@ -585,15 +628,25 @@ class StalkerController(
                     rvStalker.visibility = View.VISIBLE
                     val rows = loadedItems.map { StalkerListItem.MediaRow(it) }
                     adapter.submitList(rows) {
+                        if (expectedGen != loadGeneration || activity.isFinishing || activity.isDestroyed) {
+                            return@submitList
+                        }
                         if (!append) {
                             val targetPos = if (restoreId != null) {
                                 adapter.findPositionByItemId(restoreId).takeIf { it >= 0 } ?: 0
                             } else {
                                 0
                             }
-                            if (focusGrid || restoreId != null) {
+                            if ((focusGrid || restoreId != null) && rvStalker.isAttachedToWindow) {
                                 rvStalker.scrollToPosition(targetPos)
                                 rvStalker.post {
+                                    if (expectedGen != loadGeneration ||
+                                        activity.isFinishing ||
+                                        activity.isDestroyed ||
+                                        !rvStalker.isAttachedToWindow
+                                    ) {
+                                        return@post
+                                    }
                                     rvStalker.findViewHolderForAdapterPosition(targetPos)?.itemView?.requestFocus()
                                         ?: rvStalker.requestFocus()
                                 }
@@ -601,10 +654,13 @@ class StalkerController(
                         }
                     }
                 }
-            } catch (e: Exception) {
-                progressLoading.visibility = View.GONE
-                loadingMore = false
-                Toast.makeText(activity, "Error loading Stalker list: ${e.message}", Toast.LENGTH_LONG).show()
+            } catch (e: Throwable) {
+                if (e is CancellationException) throw e
+                if (expectedGen == loadGeneration) {
+                    progressLoading.visibility = View.GONE
+                    loadingMore = false
+                    Toast.makeText(activity, "Error loading Stalker list: ${e.message}", Toast.LENGTH_LONG).show()
+                }
             }
         }
 
@@ -633,7 +689,11 @@ class StalkerController(
         adapter.setImageHeaders(StalkerPortalClient.buildStreamPlaybackHeaders(portal))
 
         // Fast local expansion when portal embedded "series": [1,2,3...] directly on the item
-        if (item.seriesNumbers.isNotEmpty() && item.cmd.isNotBlank()) {
+        if (item.seriesNumbers.isNotEmpty() &&
+            item.cmd.isNotBlank() &&
+            !item.cmd.equals("null", ignoreCase = true)
+        ) {
+            loadGeneration++
             fetchJob?.cancel()
             pageJob?.cancel()
             if (level <= 3 || fromFavorites) {
@@ -655,8 +715,10 @@ class StalkerController(
             layoutEmpty.visibility = View.GONE
             rvStalker.visibility = View.VISIBLE
             adapter.submitList(episodes.map { StalkerListItem.MediaRow(it) }) {
-                rvStalker.scrollToPosition(0)
-                rvStalker.requestFocus()
+                if (!activity.isFinishing && !activity.isDestroyed && rvStalker.isAttachedToWindow) {
+                    rvStalker.scrollToPosition(0)
+                    rvStalker.requestFocus()
+                }
             }
             return
         }
@@ -702,17 +764,19 @@ class StalkerController(
                         db.updateStalkerPortalSession(portal.id, hs.endpointUrl, hs.token)
                     }
                 }
+                val headers = StalkerPortalClient.buildStreamPlaybackHeaders(updatedPortal)
                 if (activePortal?.id == updatedPortal.id) {
                     activePortal = updatedPortal
+                    adapter.setImageHeaders(headers)
                 }
                 progressLoading.visibility = View.GONE
-                if (streamUrl.isNullOrBlank()) {
+                if (streamUrl.isNullOrBlank() || !StalkerPortalClient.isValidPlayableUrl(streamUrl)) {
                     Toast.makeText(activity, "Could not resolve stream link for '${item.name}'", Toast.LENGTH_LONG).show()
                     return@launch
                 }
-                val headers = StalkerPortalClient.buildStreamPlaybackHeaders(updatedPortal)
                 onLaunchPlayback(streamUrl, headers, item.name, item.id, position, fromFavorites)
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
+                if (e is CancellationException) throw e
                 progressLoading.visibility = View.GONE
                 Toast.makeText(activity, "Playback error: ${e.message ?: "Failed"}", Toast.LENGTH_LONG).show()
             }
@@ -916,6 +980,7 @@ class StalkerController(
 
     fun handleBack(): Boolean {
         if (level == 0) return false
+        loadGeneration++
         fetchJob?.cancel()
         pageJob?.cancel()
         progressLoading.visibility = View.GONE
@@ -980,6 +1045,9 @@ class StalkerController(
         if (pos in 0 until count) {
             rvStalker.scrollToPosition(pos)
             rvStalker.post {
+                if (activity.isFinishing || activity.isDestroyed || !rvStalker.isAttachedToWindow) {
+                    return@post
+                }
                 rvStalker.findViewHolderForAdapterPosition(pos)?.itemView?.requestFocus()
                     ?: rvStalker.requestFocus()
             }

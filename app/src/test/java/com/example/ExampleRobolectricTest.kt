@@ -521,4 +521,230 @@ class ExampleRobolectricTest {
         assertEquals(expected210dp, navRail.layoutParams.width)
         assertSame(navRail, addBtn.parent)
     }
+
+    @Test
+    fun `stalker ordered list handles json null cmd and distinguishes seasons vs episodes cleanly`() {
+        val vodNullJson = """
+            {"js":{"total_items":2,"max_page_items":14,"cur_page":1,"data":[
+                {"id":"v10","name":"Sample Movie","cmd":null,"video_id":null,"screenshot_uri":null,"rating_imdb":null,"cmds":[{"id":"991","url":null}]},
+                {"id":"v11","name":"Broken Poster","cmd":"ffmpeg \"http://cdn.tv/movie 1.mkv\" -probesize 500000"}
+            ]}}
+        """.trimIndent()
+        val parsedVod = com.example.data.stalker.StalkerPortalClient.parseOrderedListJson(
+            jsonText = vodNullJson,
+            portalId = "p1",
+            portalOrigin = "http://portal.tv",
+            mediaType = com.example.data.stalker.StalkerMediaType.VOD,
+            categoryId = "*"
+        )
+        assertEquals(2, parsedVod.items.size)
+        val m1 = parsedVod.items[0]
+        assertEquals(com.example.data.stalker.StalkerItemKind.MOVIE, m1.kind)
+        assertEquals("/media/file_991.mpg", m1.cmd)
+        assertEquals("v10", m1.movieId)
+        assertNull(m1.logoUrl)
+        assertEquals("", m1.rating)
+
+        val m2 = parsedVod.items[1]
+        assertEquals("http://cdn.tv/movie%201.mkv", com.example.data.stalker.StalkerPortalClient.cleanCommandPrefix(m2.cmd))
+
+        // Inside Series with seasonIdContext="0", Season 1 row with series array or season_number must be FOLDER (not EPISODE)
+        val seriesJson = """
+            {"js":{"total_items":1,"max_page_items":14,"cur_page":1,"data":[
+                {"id":"s_row_1","name":"Season 1","season_number":1,"series":[1,2,3,4],"cmd":null}
+            ]}}
+        """.trimIndent()
+        val parsedSeason = com.example.data.stalker.StalkerPortalClient.parseOrderedListJson(
+            jsonText = seriesJson,
+            portalId = "p1",
+            portalOrigin = "http://portal.tv",
+            mediaType = com.example.data.stalker.StalkerMediaType.SERIES,
+            categoryId = "5",
+            movieIdContext = "show_1",
+            seasonIdContext = "0"
+        )
+        assertEquals(1, parsedSeason.items.size)
+        assertEquals(com.example.data.stalker.StalkerItemKind.FOLDER, parsedSeason.items[0].kind)
+        assertEquals("", parsedSeason.items[0].cmd)
+    }
+
+    @Test
+    fun `stalker create_link rejects error tokens decodes base64 and rewrites loopback`() {
+        val nothingToPlay = """{"js":{"cmd":"nothing to play"}}"""
+        assertNull(
+            com.example.data.stalker.StalkerPortalClient.parseCreateLinkUrl(nothingToPlay, "http://portal.tv:8080")
+        )
+        val falseJs = """{"js":false}"""
+        assertNull(
+            com.example.data.stalker.StalkerPortalClient.parseCreateLinkUrl(falseJs, "http://portal.tv:8080")
+        )
+
+        val b64Cmd = android.util.Base64.encodeToString(
+            "http://stream.cdn.tv/live/token_abc.ts".toByteArray(),
+            android.util.Base64.NO_WRAP
+        )
+        val b64Json = """{"js":{"cmd":"$b64Cmd"}}"""
+        assertEquals(
+            "http://stream.cdn.tv/live/token_abc.ts",
+            com.example.data.stalker.StalkerPortalClient.parseCreateLinkUrl(b64Json, "http://portal.tv:8080")
+        )
+
+        val loopbackJson = """{"js":{"cmd":"ffmpeg http://localhost:8888/play/live.ts -probesize 100000"}}"""
+        assertEquals(
+            "http://portal.tv:8888/play/live.ts",
+            com.example.data.stalker.StalkerPortalClient.parseCreateLinkUrl(loopbackJson, "http://portal.tv:8080")
+        )
+    }
+
+    @Test
+    fun `stalker client resolves ITV auth refresh + cookies and 2-step VOD playback via local portal stub`() {
+        val server = java.net.ServerSocket(0)
+        val port = server.localPort
+        val serverThread = Thread {
+            try {
+                while (!server.isClosed) {
+                    val socket = server.accept()
+                    Thread {
+                        socket.use { s ->
+                            val reader = s.getInputStream().bufferedReader()
+                            val requestLine = reader.readLine() ?: return@use
+                            val headers = HashMap<String, String>()
+                            while (true) {
+                                val line = reader.readLine() ?: break
+                                if (line.isEmpty()) break
+                                val colon = line.indexOf(':')
+                                if (colon > 0) {
+                                    headers[line.substring(0, colon).trim().lowercase()] =
+                                        line.substring(colon + 1).trim()
+                                }
+                            }
+
+                            var cookieHeader = ""
+                            val body = when {
+                                requestLine.contains("action=handshake") -> {
+                                    cookieHeader = "Set-Cookie: PHPSESSID=sess999; Path=/\r\n"
+                                    """{"js":{"token":"FRESH_TOK","random":"rnd1"}}"""
+                                }
+                                requestLine.contains("action=get_profile") -> {
+                                    """{"js":{"id":"1","token":"FRESH_TOK"}}"""
+                                }
+                                requestLine.contains("type=itv") && requestLine.contains("action=create_link") -> {
+                                    val auth = headers["authorization"].orEmpty()
+                                    val cookie = headers["cookie"].orEmpty()
+                                    if (!auth.contains("FRESH_TOK") || !cookie.contains("PHPSESSID=sess999")) {
+                                        """{"js":false}"""
+                                    } else {
+                                        """{"js":{"cmd":"ffmpeg http://cdn.example.tv/live/ch42.ts?tok=ok"}}"""
+                                    }
+                                }
+                                requestLine.contains("type=vod") && requestLine.contains("action=get_ordered_list") && requestLine.contains("movie_id=mov55") -> {
+                                    """{"js":{"data":[{"id":"file_77","name":"Movie File","cmd":"/media/file_file_77.mpg"}]}}"""
+                                }
+                                requestLine.contains("type=vod") && requestLine.contains("action=create_link") -> {
+                                    if (requestLine.contains("file_77")) {
+                                        """{"js":{"cmd":"http://cdn.example.tv/vod/Movie 2025.mp4"}}"""
+                                    } else {
+                                        """{"js":false}"""
+                                    }
+                                }
+                                else -> """{"js":false}"""
+                            }
+
+                            val respBytes = body.toByteArray(Charsets.UTF_8)
+                            val out = s.getOutputStream()
+                            val headerText = "HTTP/1.1 200 OK\r\n" +
+                                "Content-Type: application/json\r\n" +
+                                cookieHeader +
+                                "Content-Length: ${respBytes.size}\r\n" +
+                                "Connection: close\r\n\r\n"
+                            out.write(headerText.toByteArray(Charsets.US_ASCII))
+                            out.write(respBytes)
+                            out.flush()
+                        }
+                    }.start()
+                }
+            } catch (_: Exception) {}
+        }
+        serverThread.isDaemon = true
+        serverThread.start()
+
+        try {
+            val client = com.example.data.stalker.StalkerPortalClient()
+            val portal = com.example.data.stalker.StalkerPortal(
+                id = "stub_p1",
+                name = "Stub Portal",
+                portalUrl = "http://127.0.0.1:$port/c/",
+                endpointUrl = "http://127.0.0.1:$port/portal.php",
+                macAddress = "00:1A:79:11:22:33",
+                serialNumber = "SN1",
+                deviceId = "DEV1",
+                lastToken = "STALE_TOK"
+            )
+
+            // 1. Live TV channel with stale token recovers via handshake + Set-Cookie + Bearer token
+            val itvItem = com.example.data.stalker.StalkerMediaItem(
+                id = "42",
+                portalId = portal.id,
+                mediaType = com.example.data.stalker.StalkerMediaType.ITV,
+                kind = com.example.data.stalker.StalkerItemKind.CHANNEL,
+                name = "Live News HD",
+                cmd = "ffrt http://localhost/ch/42"
+            )
+            val (updatedPortal, itvUrl) = client.resolvePlaybackUrl(portal, itvItem)
+            assertEquals("http://cdn.example.tv/live/ch42.ts?tok=ok", itvUrl)
+            assertEquals("FRESH_TOK", updatedPortal.lastToken)
+
+            val headers = com.example.data.stalker.StalkerPortalClient.buildStreamPlaybackHeaders(updatedPortal)
+            assertEquals("Bearer FRESH_TOK", headers["Authorization"])
+            assertTrue(headers["Cookie"]?.contains("PHPSESSID=sess999") == true)
+
+            // 2. VOD movie without direct cmd resolves via 2-step get_ordered_list(movie_id) -> file_77 -> encoded URL
+            val vodItem = com.example.data.stalker.StalkerMediaItem(
+                id = "mov55",
+                portalId = portal.id,
+                mediaType = com.example.data.stalker.StalkerMediaType.VOD,
+                kind = com.example.data.stalker.StalkerItemKind.MOVIE,
+                name = "Action Film",
+                cmd = "",
+                movieId = "mov55"
+            )
+            val (_, vodUrl) = client.resolvePlaybackUrl(updatedPortal, vodItem)
+            assertEquals("http://cdn.example.tv/vod/Movie%202025.mp4", vodUrl)
+        } finally {
+            server.close()
+        }
+    }
+
+    @Test
+    fun `SettingsManager and TvImageLoader handle invalid urls spaces and dirty headers without crashing`() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val sm = com.example.data.settings.SettingsManager(context)
+        sm.setPreferredPlayer(sm.getInstalledVideoPlayers().first { it.isBuiltIn })
+
+        assertNull(sm.buildStreamIntent(""))
+        assertNull(sm.buildStreamIntent("nothing to play"))
+
+        val spaceIntent = sm.buildStreamIntent(
+            streamUrl = "http://cdn.tv/My Movie.mp4",
+            headers = mapOf(
+                "Cookie" to "mac=00%3A1A;\r\nevil=1",
+                "Bad\nKey" to "val"
+            )
+        )
+        assertNotNull(spaceIntent)
+        assertEquals("http://cdn.tv/My%20Movie.mp4", spaceIntent?.dataString)
+        assertEquals("mac=00%3A1A;evil=1", spaceIntent?.getStringExtra("header_Cookie"))
+        assertNull(spaceIntent?.getStringExtra("header_Bad\nKey"))
+
+        val imageView = android.widget.ImageView(context)
+        val loader = com.example.data.image.TvImageLoader.get(context)
+        // Must never throw synchronous IllegalArgumentException on bad URL or dirty headers
+        loader.loadPoster(imageView, "not_a_url", mapOf("Cookie" to "bad\r\nheader"))
+        loader.loadPoster(
+            imageView,
+            "http://example.com/poster.jpg",
+            mapOf("Authorization" to "Bearer tok\n123", "Bad Key:" to "abc")
+        )
+        loader.clear(imageView)
+    }
 }
