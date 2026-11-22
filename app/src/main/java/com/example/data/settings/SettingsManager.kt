@@ -137,7 +137,11 @@ class SettingsManager(private val context: Context) {
         return result
     }
 
-    fun buildStreamIntent(streamUrl: String, forceNewTask: Boolean = true): Intent? {
+    fun buildStreamIntent(
+        streamUrl: String,
+        forceNewTask: Boolean = true,
+        headers: Map<String, String> = emptyMap()
+    ): Intent? {
         val uri = Uri.parse(streamUrl)
         if (isBuiltInPlayerSelected()) {
             return Intent(context, com.example.player.PlayerActivity::class.java).apply {
@@ -145,11 +149,22 @@ class SettingsManager(private val context: Context) {
                 if (forceNewTask || context !is android.app.Activity) {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
+                for ((key, value) in headers) {
+                    putExtra("header_$key", value)
+                }
             }
         }
         val prefPkg = getPreferredPlayerPackage()
         val prefAct = getPreferredPlayerActivity()
         val pm = context.packageManager
+
+        val applyExternalHeaders: (Intent) -> Unit = { intent ->
+            if (headers.isNotEmpty()) {
+                val headerPairs = headers.entries.flatMap { listOf(it.key, it.value) }.toTypedArray()
+                intent.putExtra("headers", headerPairs)
+                headers["User-Agent"]?.let { intent.putExtra("user_agent", it) }
+            }
+        }
 
         if (!prefPkg.isNullOrEmpty()) {
             val targetedIntent = Intent(Intent.ACTION_VIEW).apply {
@@ -161,6 +176,7 @@ class SettingsManager(private val context: Context) {
                 if (forceNewTask) {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
+                applyExternalHeaders(this)
             }
             if (targetedIntent.resolveActivity(pm) != null) {
                 return targetedIntent
@@ -172,6 +188,7 @@ class SettingsManager(private val context: Context) {
             if (forceNewTask) {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
+            applyExternalHeaders(this)
         }
         return if (genericIntent.resolveActivity(pm) != null) {
             Intent.createChooser(genericIntent, "Play channel with").apply {

@@ -24,11 +24,12 @@ class PlaylistCacheHelper(context: Context) : SQLiteOpenHelper(
 
     companion object {
         private const val CACHE_DB_FILENAME = "zentv_playlist_cache.db"
-        private const val CACHE_DB_VERSION = 1
+        private const val CACHE_DB_VERSION = 2
 
         private const val TABLE_CHANNELS = "channels"
         private const val TABLE_CHANNELS_FTS = "channels_fts"
         private const val TABLE_PLAYLIST_CATEGORIES = "playlist_categories"
+        private const val TABLE_STALKER_CACHE = "stalker_cache"
 
         private const val COL_C_ID = "id"
         private const val COL_C_PLAYLIST_ID = "playlist_id"
@@ -120,10 +121,75 @@ class PlaylistCacheHelper(context: Context) : SQLiteOpenHelper(
         db.execSQL(
             "CREATE VIRTUAL TABLE IF NOT EXISTS $TABLE_CHANNELS_FTS USING fts4(tokenize=unicode61, $COL_C_NAME)"
         )
+        createStalkerCacheTable(db)
+    }
+
+    private fun createStalkerCacheTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS $TABLE_STALKER_CACHE (
+                cache_key TEXT PRIMARY KEY,
+                portal_id TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_sc_portal ON $TABLE_STALKER_CACHE (portal_id)")
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        // Reserved for future cache schema updates
+        if (oldVersion < 2) {
+            createStalkerCacheTable(db)
+        }
+    }
+
+    fun getStalkerCache(cacheKey: String, maxAgeMs: Long = 30L * 60L * 1000L): String? {
+        return try {
+            val db = readableDatabase
+            val cursor = db.query(
+                TABLE_STALKER_CACHE,
+                arrayOf("payload", "updated_at"),
+                "cache_key = ?",
+                arrayOf(cacheKey),
+                null,
+                null,
+                null,
+                "1"
+            )
+            cursor.use {
+                if (!it.moveToFirst()) return null
+                val payload = it.getString(0)
+                val updatedAt = it.getLong(1)
+                if (maxAgeMs > 0L && System.currentTimeMillis() - updatedAt > maxAgeMs) {
+                    null
+                } else {
+                    payload
+                }
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun putStalkerCache(cacheKey: String, portalId: String, payload: String) {
+        try {
+            val db = writableDatabase
+            val cv = android.content.ContentValues().apply {
+                put("cache_key", cacheKey)
+                put("portal_id", portalId)
+                put("payload", payload)
+                put("updated_at", System.currentTimeMillis())
+            }
+            db.insertWithOnConflict(TABLE_STALKER_CACHE, null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        } catch (_: Exception) {}
+    }
+
+    fun clearStalkerPortalCache(portalId: String) {
+        try {
+            val db = writableDatabase
+            db.delete(TABLE_STALKER_CACHE, "portal_id = ?", arrayOf(portalId))
+        } catch (_: Exception) {}
     }
 
     fun cachePlaylistStreaming(

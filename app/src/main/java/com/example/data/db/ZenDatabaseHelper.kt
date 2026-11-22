@@ -9,6 +9,10 @@ import com.example.data.model.CategorySummary
 import com.example.data.model.Channel
 import com.example.data.model.FavoriteCategory
 import com.example.data.model.Playlist
+import com.example.data.stalker.StalkerFavorite
+import com.example.data.stalker.StalkerItemKind
+import com.example.data.stalker.StalkerMediaType
+import com.example.data.stalker.StalkerPortal
 import java.io.InputStream
 
 data class FavoriteToggleResult(
@@ -38,11 +42,13 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
 
     companion object {
         private const val DATABASE_NAME = "zentv.db"
-        private const val DATABASE_VERSION = 7
+        private const val DATABASE_VERSION = 8
 
         private const val TABLE_PLAYLISTS = "playlists"
         private const val TABLE_FAVORITE_CHANNELS = "favorite_channels"
         private const val TABLE_FAVORITE_CATEGORIES = "favorite_categories"
+        private const val TABLE_STALKER_PORTALS = "stalker_portals"
+        private const val TABLE_STALKER_FAVORITES = "stalker_favorites"
         private const val LEGACY_TABLE_CHANNELS = "channels"
 
         private const val COL_P_ID = "id"
@@ -131,6 +137,8 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
         )
         createFavoriteChannelsTable(db)
         createFavoriteCategoriesTable(db)
+        createStalkerPortalsTable(db)
+        createStalkerFavoritesTable(db)
         legacyChannelsChecked = true
     }
 
@@ -194,6 +202,52 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
                 )
             }
         }
+        if (oldVersion < 8) {
+            createStalkerPortalsTable(db)
+            createStalkerFavoritesTable(db)
+        }
+    }
+
+    private fun createStalkerPortalsTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS $TABLE_STALKER_PORTALS (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                portal_url TEXT NOT NULL,
+                endpoint_url TEXT,
+                mac_address TEXT NOT NULL,
+                serial_number TEXT NOT NULL,
+                device_id TEXT NOT NULL,
+                last_token TEXT,
+                created_at INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+    }
+
+    private fun createStalkerFavoritesTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS $TABLE_STALKER_FAVORITES (
+                id TEXT PRIMARY KEY,
+                portal_id TEXT NOT NULL,
+                portal_name TEXT NOT NULL,
+                media_type TEXT NOT NULL,
+                item_kind TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                category_id TEXT NOT NULL DEFAULT '',
+                parent_id TEXT NOT NULL DEFAULT '',
+                name TEXT NOT NULL,
+                cmd TEXT NOT NULL DEFAULT '',
+                parent_cmd TEXT NOT NULL DEFAULT '',
+                series_number INTEGER NOT NULL DEFAULT 0,
+                logo_url TEXT,
+                created_at INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_sf_portal ON $TABLE_STALKER_FAVORITES (portal_id)")
     }
 
     private fun ensureLegacyChannelsMigrated() {
@@ -752,5 +806,303 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
                 )
             )
         }
+    }
+
+    // ==========================================
+    // STALKER PORTALS & STALKER FAVORITES
+    // ==========================================
+
+    fun insertStalkerPortal(portal: StalkerPortal) {
+        val db = writableDatabase
+        val cv = ContentValues().apply {
+            put("id", portal.id)
+            put("name", portal.name)
+            put("portal_url", portal.portalUrl)
+            if (portal.endpointUrl != null) put("endpoint_url", portal.endpointUrl) else putNull("endpoint_url")
+            put("mac_address", portal.macAddress)
+            put("serial_number", portal.serialNumber)
+            put("device_id", portal.deviceId)
+            if (portal.lastToken != null) put("last_token", portal.lastToken) else putNull("last_token")
+            put("created_at", portal.createdAt)
+        }
+        db.insertWithOnConflict(TABLE_STALKER_PORTALS, null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    fun updateStalkerPortalSession(portalId: String, endpointUrl: String?, token: String?) {
+        val db = writableDatabase
+        val cv = ContentValues().apply {
+            if (!endpointUrl.isNullOrBlank()) put("endpoint_url", endpointUrl)
+            if (token != null) put("last_token", token)
+        }
+        if (cv.size() > 0) {
+            db.update(TABLE_STALKER_PORTALS, cv, "id = ?", arrayOf(portalId))
+        }
+    }
+
+    fun renameStalkerPortal(portalId: String, newName: String) {
+        val trimmed = newName.trim()
+        if (trimmed.isEmpty()) return
+        val db = writableDatabase
+        db.beginTransactionNonExclusive()
+        try {
+            val cv = ContentValues().apply { put("name", trimmed) }
+            db.update(TABLE_STALKER_PORTALS, cv, "id = ?", arrayOf(portalId))
+            val cvFav = ContentValues().apply { put("portal_name", trimmed) }
+            db.update(TABLE_STALKER_FAVORITES, cvFav, "portal_id = ?", arrayOf(portalId))
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun deleteStalkerPortal(portalId: String): List<String> {
+        val removedLogos = mutableListOf<String>()
+        val db = writableDatabase
+        db.beginTransactionNonExclusive()
+        try {
+            val cursor = db.query(
+                TABLE_STALKER_FAVORITES,
+                arrayOf("logo_url"),
+                "portal_id = ? AND logo_url IS NOT NULL",
+                arrayOf(portalId),
+                null,
+                null,
+                null
+            )
+            cursor.use {
+                while (it.moveToNext()) {
+                    it.getString(0)?.takeIf { u -> u.isNotBlank() }?.let { u -> removedLogos.add(u) }
+                }
+            }
+            db.delete(TABLE_STALKER_FAVORITES, "portal_id = ?", arrayOf(portalId))
+            db.delete(TABLE_STALKER_PORTALS, "id = ?", arrayOf(portalId))
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        playlistCache.clearStalkerPortalCache(portalId)
+        return removedLogos
+    }
+
+    fun getStalkerPortals(): List<StalkerPortal> {
+        val list = mutableListOf<StalkerPortal>()
+        val db = readableDatabase
+        val cursor = db.query(
+            TABLE_STALKER_PORTALS,
+            null,
+            null,
+            null,
+            null,
+            null,
+            "created_at DESC"
+        )
+        cursor.use {
+            while (it.moveToNext()) {
+                list.add(readStalkerPortal(it))
+            }
+        }
+        return list
+    }
+
+    fun getStalkerPortalById(portalId: String): StalkerPortal? {
+        val db = readableDatabase
+        val cursor = db.query(
+            TABLE_STALKER_PORTALS,
+            null,
+            "id = ?",
+            arrayOf(portalId),
+            null,
+            null,
+            null,
+            "1"
+        )
+        return cursor.use {
+            if (it.moveToFirst()) readStalkerPortal(it) else null
+        }
+    }
+
+    private fun readStalkerPortal(c: Cursor): StalkerPortal {
+        return StalkerPortal(
+            id = c.getString(c.getColumnIndexOrThrow("id")),
+            name = c.getString(c.getColumnIndexOrThrow("name")),
+            portalUrl = c.getString(c.getColumnIndexOrThrow("portal_url")),
+            endpointUrl = c.getString(c.getColumnIndexOrThrow("endpoint_url")),
+            macAddress = c.getString(c.getColumnIndexOrThrow("mac_address")),
+            serialNumber = c.getString(c.getColumnIndexOrThrow("serial_number")),
+            deviceId = c.getString(c.getColumnIndexOrThrow("device_id")),
+            lastToken = c.getString(c.getColumnIndexOrThrow("last_token")),
+            createdAt = c.getLong(c.getColumnIndexOrThrow("created_at"))
+        )
+    }
+
+    fun buildStalkerFavoriteId(
+        portalId: String,
+        mediaType: StalkerMediaType,
+        itemKind: StalkerItemKind,
+        itemId: String
+    ): String = "stk::${portalId}::${mediaType.name}::${itemKind.name}::$itemId"
+
+    fun toggleStalkerFavorite(
+        portal: StalkerPortal,
+        mediaType: StalkerMediaType,
+        itemKind: StalkerItemKind,
+        itemId: String,
+        categoryId: String,
+        parentId: String,
+        name: String,
+        cmd: String,
+        parentCmd: String,
+        seriesNumber: Int,
+        logoUrl: String?
+    ): FavoriteToggleResult {
+        val favId = buildStalkerFavoriteId(portal.id, mediaType, itemKind, itemId)
+        val db = writableDatabase
+        var wasFav = false
+        var existingLogo: String? = logoUrl
+
+        val cursor = db.query(
+            TABLE_STALKER_FAVORITES,
+            arrayOf("logo_url"),
+            "id = ?",
+            arrayOf(favId),
+            null,
+            null,
+            null,
+            "1"
+        )
+        cursor.use {
+            if (it.moveToFirst()) {
+                wasFav = true
+                existingLogo = it.getString(0) ?: logoUrl
+            }
+        }
+
+        val nowFav = !wasFav
+        if (nowFav) {
+            val cv = ContentValues().apply {
+                put("id", favId)
+                put("portal_id", portal.id)
+                put("portal_name", portal.name)
+                put("media_type", mediaType.name)
+                put("item_kind", itemKind.name)
+                put("item_id", itemId)
+                put("category_id", categoryId)
+                put("parent_id", parentId)
+                put("name", name)
+                put("cmd", cmd)
+                put("parent_cmd", parentCmd)
+                put("series_number", seriesNumber)
+                if (!logoUrl.isNullOrBlank()) put("logo_url", logoUrl) else putNull("logo_url")
+                put("created_at", System.currentTimeMillis())
+            }
+            db.insertWithOnConflict(TABLE_STALKER_FAVORITES, null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        } else {
+            db.delete(TABLE_STALKER_FAVORITES, "id = ?", arrayOf(favId))
+        }
+        return FavoriteToggleResult(nowFav, existingLogo)
+    }
+
+    fun removeStalkerFavorite(favoriteId: String): String? {
+        val db = writableDatabase
+        var logo: String? = null
+        val cursor = db.query(
+            TABLE_STALKER_FAVORITES,
+            arrayOf("logo_url"),
+            "id = ?",
+            arrayOf(favoriteId),
+            null,
+            null,
+            null,
+            "1"
+        )
+        cursor.use {
+            if (it.moveToFirst()) {
+                logo = it.getString(0)
+            }
+        }
+        db.delete(TABLE_STALKER_FAVORITES, "id = ?", arrayOf(favoriteId))
+        return logo
+    }
+
+    fun getStalkerFavoriteIds(portalId: String): Set<String> {
+        val ids = HashSet<String>()
+        val db = readableDatabase
+        val cursor = db.query(
+            TABLE_STALKER_FAVORITES,
+            arrayOf("id"),
+            "portal_id = ?",
+            arrayOf(portalId),
+            null,
+            null,
+            null
+        )
+        cursor.use {
+            while (it.moveToNext()) {
+                ids.add(it.getString(0))
+            }
+        }
+        return ids
+    }
+
+    fun getStalkerFavorites(): List<StalkerFavorite> {
+        val list = mutableListOf<StalkerFavorite>()
+        val db = readableDatabase
+        val cursor = db.query(
+            TABLE_STALKER_FAVORITES,
+            null,
+            null,
+            null,
+            null,
+            null,
+            "created_at DESC"
+        )
+        cursor.use {
+            val idIdx = it.getColumnIndexOrThrow("id")
+            val pIdIdx = it.getColumnIndexOrThrow("portal_id")
+            val pNameIdx = it.getColumnIndexOrThrow("portal_name")
+            val mtIdx = it.getColumnIndexOrThrow("media_type")
+            val kindIdx = it.getColumnIndexOrThrow("item_kind")
+            val itemIdIdx = it.getColumnIndexOrThrow("item_id")
+            val catIdx = it.getColumnIndexOrThrow("category_id")
+            val parentIdx = it.getColumnIndexOrThrow("parent_id")
+            val nameIdx = it.getColumnIndexOrThrow("name")
+            val cmdIdx = it.getColumnIndexOrThrow("cmd")
+            val pCmdIdx = it.getColumnIndexOrThrow("parent_cmd")
+            val serIdx = it.getColumnIndexOrThrow("series_number")
+            val logoIdx = it.getColumnIndexOrThrow("logo_url")
+            val timeIdx = it.getColumnIndexOrThrow("created_at")
+
+            while (it.moveToNext()) {
+                val mt = try {
+                    StalkerMediaType.valueOf(it.getString(mtIdx))
+                } catch (_: Exception) {
+                    StalkerMediaType.ITV
+                }
+                val kind = try {
+                    StalkerItemKind.valueOf(it.getString(kindIdx))
+                } catch (_: Exception) {
+                    StalkerItemKind.CHANNEL
+                }
+                list.add(
+                    StalkerFavorite(
+                        id = it.getString(idIdx),
+                        portalId = it.getString(pIdIdx),
+                        portalName = it.getString(pNameIdx),
+                        mediaType = mt,
+                        itemKind = kind,
+                        itemId = it.getString(itemIdIdx),
+                        categoryId = it.getString(catIdx),
+                        parentId = it.getString(parentIdx),
+                        name = it.getString(nameIdx),
+                        cmd = it.getString(cmdIdx),
+                        parentCmd = it.getString(pCmdIdx),
+                        seriesNumber = it.getInt(serIdx),
+                        logoUrl = it.getString(logoIdx),
+                        createdAt = it.getLong(timeIdx)
+                    )
+                )
+            }
+        }
+        return list
     }
 }

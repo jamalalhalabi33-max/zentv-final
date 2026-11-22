@@ -3,8 +3,13 @@
     <string name="app_name">ZenTV</string>
     <string name="nav_playlists">Channels</string>
     <string name="nav_favorites">Favorites</string>
+    <string name="nav_stalker">Stalker</string>
     <string name="nav_settings">Players</string>
     <string name="action_add_playlist">Add</string>
+    <string name="action_add_portal">Add Portal</string>
+    <string name="stalker_section_live">Live TV</string>
+    <string name="stalker_section_movies">Movies</string>
+    <string name="stalker_section_shows">Shows</string>
     <string name="category_all">All Channels</string>
     <string name="search_hint">Search…</string>
     <string name="empty_playlists">No playlists yet</string>

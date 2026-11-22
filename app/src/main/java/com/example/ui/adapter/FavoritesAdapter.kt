@@ -14,6 +14,9 @@ import com.example.R
 import com.example.data.image.TvImageLoader
 import com.example.data.model.Channel
 import com.example.data.model.FavoriteCategory
+import com.example.data.stalker.StalkerFavorite
+import com.example.data.stalker.StalkerItemKind
+import com.example.data.stalker.StalkerMediaType
 import com.example.ui.util.FocusUtils
 
 sealed class FavoriteListItem {
@@ -33,19 +36,40 @@ sealed class FavoriteListItem {
     data class ChannelItem(val channel: Channel) : FavoriteListItem() {
         override val stableId: String = "ch_${channel.id}"
     }
+
+    data class StalkerCategoryOrFolder(val favorite: StalkerFavorite) : FavoriteListItem() {
+        override val stableId: String = "stk_cat_${favorite.id}"
+    }
+
+    data class StalkerChannelItem(
+        val favorite: StalkerFavorite,
+        val headers: Map<String, String>
+    ) : FavoriteListItem() {
+        override val stableId: String = "stk_ch_${favorite.id}"
+    }
+
+    data class StalkerMediaPosterItem(
+        val favorite: StalkerFavorite,
+        val headers: Map<String, String>
+    ) : FavoriteListItem() {
+        override val stableId: String = "stk_media_${favorite.id}"
+    }
 }
 
 class FavoritesAdapter(
     private val onCategoryClick: (FavoriteCategory) -> Unit,
     private val onCategoryLongClick: (FavoriteCategory) -> Unit,
     private val onChannelClick: (Channel, Int) -> Unit,
-    private val onChannelToggleFavorite: (Channel, Int) -> Unit
+    private val onChannelToggleFavorite: (Channel, Int) -> Unit,
+    private val onStalkerFavoriteClick: (StalkerFavorite, Int) -> Unit = { _, _ -> },
+    private val onStalkerFavoriteRemove: (StalkerFavorite, Int) -> Unit = { _, _ -> }
 ) : ListAdapter<FavoriteListItem, RecyclerView.ViewHolder>(DIFF) {
 
     companion object {
         const val VIEW_TYPE_HEADER = 0
         const val VIEW_TYPE_CATEGORY = 1
         const val VIEW_TYPE_CHANNEL = 2
+        const val VIEW_TYPE_STALKER_POSTER = 3
 
         private val DIFF = object : DiffUtil.ItemCallback<FavoriteListItem>() {
             override fun areItemsTheSame(oldItem: FavoriteListItem, newItem: FavoriteListItem): Boolean =
@@ -66,11 +90,26 @@ class FavoritesAdapter(
         return RecyclerView.NO_POSITION
     }
 
+    fun findPositionByStalkerFavoriteId(favId: String): Int {
+        for (i in 0 until itemCount) {
+            when (val item = getItem(i)) {
+                is FavoriteListItem.StalkerChannelItem -> if (item.favorite.id == favId) return i
+                is FavoriteListItem.StalkerMediaPosterItem -> if (item.favorite.id == favId) return i
+                is FavoriteListItem.StalkerCategoryOrFolder -> if (item.favorite.id == favId) return i
+                else -> {}
+            }
+        }
+        return RecyclerView.NO_POSITION
+    }
+
     override fun getItemViewType(position: Int): Int {
         return when (getItem(position)) {
             is FavoriteListItem.Header -> VIEW_TYPE_HEADER
             is FavoriteListItem.CategoryItem -> VIEW_TYPE_CATEGORY
+            is FavoriteListItem.StalkerCategoryOrFolder -> VIEW_TYPE_CATEGORY
             is FavoriteListItem.ChannelItem -> VIEW_TYPE_CHANNEL
+            is FavoriteListItem.StalkerChannelItem -> VIEW_TYPE_CHANNEL
+            is FavoriteListItem.StalkerMediaPosterItem -> VIEW_TYPE_STALKER_POSTER
         }
     }
 
@@ -83,6 +122,9 @@ class FavoritesAdapter(
             VIEW_TYPE_CATEGORY -> FavCategoryViewHolder(
                 inflater.inflate(R.layout.item_category_card, parent, false)
             )
+            VIEW_TYPE_STALKER_POSTER -> FavStalkerPosterViewHolder(
+                inflater.inflate(R.layout.item_stalker_media_card, parent, false)
+            )
             else -> FavChannelViewHolder(
                 inflater.inflate(R.layout.item_favorite_channel_card, parent, false)
             )
@@ -93,6 +135,7 @@ class FavoritesAdapter(
         when (val item = getItem(position)) {
             is FavoriteListItem.Header -> (holder as HeaderViewHolder).bind(item)
             is FavoriteListItem.CategoryItem -> (holder as FavCategoryViewHolder).bind(item)
+            is FavoriteListItem.StalkerCategoryOrFolder -> (holder as FavCategoryViewHolder).bindStalker(item.favorite)
             is FavoriteListItem.ChannelItem -> {
                 (holder as FavChannelViewHolder).bind(item.channel)
                 val maxLookahead = minOf(itemCount - 1, position + 6)
@@ -106,13 +149,16 @@ class FavoritesAdapter(
                     }
                 }
             }
+            is FavoriteListItem.StalkerChannelItem -> (holder as FavChannelViewHolder).bindStalker(item)
+            is FavoriteListItem.StalkerMediaPosterItem -> (holder as FavStalkerPosterViewHolder).bind(item)
         }
     }
 
     override fun onViewRecycled(holder: RecyclerView.ViewHolder) {
         super.onViewRecycled(holder)
-        if (holder is FavChannelViewHolder) {
-            holder.recycle()
+        when (holder) {
+            is FavChannelViewHolder -> holder.recycle()
+            is FavStalkerPosterViewHolder -> holder.recycle()
         }
     }
 
@@ -133,6 +179,7 @@ class FavoritesAdapter(
         private val ivFavStar: ImageView = itemView.findViewById(R.id.iv_category_fav_star)
         private val tvCount: TextView = itemView.findViewById(R.id.tv_category_count)
         private var boundCategory: FavoriteCategory? = null
+        private var boundStalkerFav: StalkerFavorite? = null
 
         init {
             FocusUtils.applyFocusHighlight(itemView, scale = 1.0f, elevationDp = 0f)
@@ -140,11 +187,15 @@ class FavoritesAdapter(
             itemView.isLongClickable = true
 
             itemView.setOnClickListener {
+                val pos = bindingAdapterPosition
                 boundCategory?.let(onCategoryClick)
+                boundStalkerFav?.let { fav ->
+                    if (pos != RecyclerView.NO_POSITION) onStalkerFavoriteClick(fav, pos)
+                }
             }
 
             itemView.setOnLongClickListener {
-                boundCategory?.let(onCategoryLongClick)
+                triggerRemove()
                 true
             }
 
@@ -153,7 +204,7 @@ class FavoritesAdapter(
                     if (event.action == KeyEvent.ACTION_DOWN) {
                         if (event.repeatCount == 0) event.startTracking()
                     } else if (event.action == KeyEvent.ACTION_UP && event.isLongPress) {
-                        boundCategory?.let(onCategoryLongClick)
+                        triggerRemove()
                         return@setOnKeyListener true
                     }
                 }
@@ -161,7 +212,16 @@ class FavoritesAdapter(
             }
         }
 
+        private fun triggerRemove() {
+            boundCategory?.let(onCategoryLongClick)
+            val pos = bindingAdapterPosition
+            boundStalkerFav?.let { fav ->
+                if (pos != RecyclerView.NO_POSITION) onStalkerFavoriteRemove(fav, pos)
+            }
+        }
+
         fun bind(item: FavoriteListItem.CategoryItem) {
+            boundStalkerFav = null
             val cat = item.category
             boundCategory = cat
             tvName.text = item.displayTitle
@@ -182,6 +242,29 @@ class FavoritesAdapter(
                 tvCount.setTextColor(ContextCompat.getColor(itemView.context, R.color.zen_gold))
             }
         }
+
+        fun bindStalker(fav: StalkerFavorite) {
+            boundCategory = null
+            boundStalkerFav = fav
+            tvName.text = fav.name
+            tvPlaylist.text = "${fav.portalName} • Stalker"
+            tvPlaylist.visibility = View.VISIBLE
+            tvCount.text = when (fav.itemKind) {
+                StalkerItemKind.FOLDER -> "FOLDER"
+                else -> fav.mediaType.label.uppercase()
+            }
+            ivFavStar.visibility = View.VISIBLE
+            itemView.setBackgroundResource(R.drawable.bg_card_channel_fav)
+            ivIcon.setImageResource(
+                when (fav.mediaType) {
+                    StalkerMediaType.ITV -> R.drawable.ic_stalker_live
+                    StalkerMediaType.VOD -> R.drawable.ic_stalker_movies
+                    StalkerMediaType.SERIES -> R.drawable.ic_stalker_shows
+                }
+            )
+            tvCount.setBackgroundResource(R.drawable.bg_badge)
+            tvCount.setTextColor(ContextCompat.getColor(itemView.context, R.color.zen_gold))
+        }
     }
 
     inner class FavChannelViewHolder(itemView: View) : RecyclerView.ViewHolder(itemView) {
@@ -191,6 +274,7 @@ class FavoritesAdapter(
         private val ivFavStar: ImageView = itemView.findViewById(R.id.iv_fav_star)
 
         private var boundChannel: Channel? = null
+        private var boundStalkerFav: StalkerFavorite? = null
         private var lastBoundFavorite: Boolean? = null
 
         init {
@@ -201,26 +285,16 @@ class FavoritesAdapter(
             cardRoot.isLongClickable = true
 
             cardRoot.setOnClickListener {
-                val ch = boundChannel ?: return@setOnClickListener
-                onChannelClick(ch, bindingAdapterPosition)
+                val pos = bindingAdapterPosition
+                if (pos == RecyclerView.NO_POSITION) return@setOnClickListener
+                boundChannel?.let { onChannelClick(it, pos) }
+                boundStalkerFav?.let { onStalkerFavoriteClick(it, pos) }
             }
 
-            ivFavStar.setOnClickListener {
-                val ch = boundChannel ?: return@setOnClickListener
-                val pos = bindingAdapterPosition
-                if (pos != RecyclerView.NO_POSITION) {
-                    FocusUtils.animateFavoriteStar(ivFavStar)
-                    onChannelToggleFavorite(ch, pos)
-                }
-            }
+            ivFavStar.setOnClickListener { triggerRemove() }
 
             cardRoot.setOnLongClickListener {
-                val ch = boundChannel ?: return@setOnLongClickListener true
-                val pos = bindingAdapterPosition
-                if (pos != RecyclerView.NO_POSITION) {
-                    FocusUtils.animateFavoriteStar(ivFavStar)
-                    onChannelToggleFavorite(ch, pos)
-                }
+                triggerRemove()
                 true
             }
 
@@ -229,12 +303,7 @@ class FavoritesAdapter(
                     if (event.action == KeyEvent.ACTION_DOWN) {
                         if (event.repeatCount == 0) event.startTracking()
                     } else if (event.action == KeyEvent.ACTION_UP && event.isLongPress) {
-                        val ch = boundChannel ?: return@setOnKeyListener true
-                        val pos = bindingAdapterPosition
-                        if (pos != RecyclerView.NO_POSITION) {
-                            FocusUtils.animateFavoriteStar(ivFavStar)
-                            onChannelToggleFavorite(ch, pos)
-                        }
+                        triggerRemove()
                         return@setOnKeyListener true
                     }
                 }
@@ -242,7 +311,21 @@ class FavoritesAdapter(
             }
         }
 
+        private fun triggerRemove() {
+            val pos = bindingAdapterPosition
+            if (pos == RecyclerView.NO_POSITION) return
+            boundChannel?.let { ch ->
+                FocusUtils.animateFavoriteStar(ivFavStar)
+                onChannelToggleFavorite(ch, pos)
+            }
+            boundStalkerFav?.let { fav ->
+                FocusUtils.animateFavoriteStar(ivFavStar)
+                onStalkerFavoriteRemove(fav, pos)
+            }
+        }
+
         fun bind(channel: Channel) {
+            boundStalkerFav = null
             boundChannel = channel
             tvName.text = channel.name
 
@@ -262,9 +345,91 @@ class FavoritesAdapter(
             TvImageLoader.get(itemView.context).load(ivLogo, channel.logoUrl)
         }
 
+        fun bindStalker(item: FavoriteListItem.StalkerChannelItem) {
+            boundChannel = null
+            boundStalkerFav = item.favorite
+            tvName.text = item.favorite.name
+            lastBoundFavorite = true
+            cardRoot.setBackgroundResource(R.drawable.bg_card_channel_fav)
+            ivFavStar.setImageResource(R.drawable.ic_star_filled)
+            ivFavStar.visibility = View.VISIBLE
+            TvImageLoader.get(itemView.context).loadPoster(ivLogo, item.favorite.logoUrl, item.headers)
+        }
+
         fun recycle() {
             boundChannel = null
+            boundStalkerFav = null
             TvImageLoader.get(itemView.context).clear(ivLogo)
+        }
+    }
+
+    inner class FavStalkerPosterViewHolder(itemView: View) : RecyclerView.ViewHolder(itemView) {
+        private val cardRoot: View = itemView.findViewById(R.id.stalker_media_card_root)
+        private val ivPoster: ImageView = itemView.findViewById(R.id.iv_media_poster)
+        private val tvBadge: TextView = itemView.findViewById(R.id.tv_media_badge)
+        private val tvTitle: TextView = itemView.findViewById(R.id.tv_media_title)
+        private val ivFavStar: ImageView = itemView.findViewById(R.id.iv_media_fav_star)
+        private var boundStalkerFav: StalkerFavorite? = null
+
+        init {
+            FocusUtils.applyFocusHighlight(cardRoot, scale = 1.0f, elevationDp = 0f)
+            FocusUtils.applyPressFeedback(cardRoot)
+            cardRoot.isFocusable = true
+            cardRoot.isClickable = true
+            cardRoot.isLongClickable = true
+
+            cardRoot.setOnClickListener {
+                val fav = boundStalkerFav ?: return@setOnClickListener
+                val pos = bindingAdapterPosition
+                if (pos != RecyclerView.NO_POSITION) onStalkerFavoriteClick(fav, pos)
+            }
+            ivFavStar.setOnClickListener { triggerRemove() }
+            cardRoot.setOnLongClickListener {
+                triggerRemove()
+                true
+            }
+            cardRoot.setOnKeyListener { _, keyCode, event ->
+                if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER) {
+                    if (event.action == KeyEvent.ACTION_DOWN) {
+                        if (event.repeatCount == 0) event.startTracking()
+                    } else if (event.action == KeyEvent.ACTION_UP && event.isLongPress) {
+                        triggerRemove()
+                        return@setOnKeyListener true
+                    }
+                }
+                false
+            }
+        }
+
+        private fun triggerRemove() {
+            val fav = boundStalkerFav ?: return
+            val pos = bindingAdapterPosition
+            if (pos != RecyclerView.NO_POSITION) {
+                FocusUtils.animateFavoriteStar(ivFavStar)
+                onStalkerFavoriteRemove(fav, pos)
+            }
+        }
+
+        fun bind(item: FavoriteListItem.StalkerMediaPosterItem) {
+            val fav = item.favorite
+            boundStalkerFav = fav
+            tvTitle.text = fav.name
+            tvBadge.text = when (fav.itemKind) {
+                StalkerItemKind.SHOW -> "SHOW"
+                StalkerItemKind.MOVIE -> "MOVIE"
+                StalkerItemKind.EPISODE -> "EP ${fav.seriesNumber.coerceAtLeast(1)}"
+                else -> fav.mediaType.label.uppercase()
+            }
+            tvBadge.visibility = View.VISIBLE
+            cardRoot.setBackgroundResource(R.drawable.bg_card_channel_fav)
+            ivFavStar.setImageResource(R.drawable.ic_star_filled)
+            ivFavStar.visibility = View.VISIBLE
+            TvImageLoader.get(itemView.context).loadPoster(ivPoster, fav.logoUrl, item.headers)
+        }
+
+        fun recycle() {
+            boundStalkerFav = null
+            TvImageLoader.get(itemView.context).clear(ivPoster)
         }
     }
 }

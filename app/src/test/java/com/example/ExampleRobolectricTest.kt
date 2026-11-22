@@ -308,4 +308,145 @@ class ExampleRobolectricTest {
         settingsManager.setPreferredPlayer(defaultOption)
         assertFalse(settingsManager.isBuiltInPlayerSelected())
     }
+
+    @Test
+    fun `stalker protocol mac normalization endpoints json parsing and stream headers work`() {
+        assertEquals("00:1A:79:AB:CD:EF", com.example.data.stalker.StalkerPortalClient.normalizeMac("001a79abcdef"))
+        assertEquals("00:1A:79:AB:CD:EF", com.example.data.stalker.StalkerPortalClient.normalizeMac("00-1a-79-ab-cd-ef"))
+        assertNull(com.example.data.stalker.StalkerPortalClient.normalizeMac("00:1A:79:ZZ"))
+
+        val candidates = com.example.data.stalker.StalkerPortalClient.buildEndpointCandidates("my.portal.tv:8080/stalker_portal/c/")
+        assertTrue(candidates.contains("http://my.portal.tv:8080/stalker_portal/server/load.php"))
+        assertTrue(candidates.contains("http://my.portal.tv:8080/portal.php"))
+
+        val genresJson = """{"js":[{"id":"10","title":"Sports HD"},{"id":"20","title":"News"}]}"""
+        val cats = com.example.data.stalker.StalkerPortalClient.parseCategoriesJson(genresJson, com.example.data.stalker.StalkerMediaType.ITV)
+        assertEquals(2, cats.size)
+        assertEquals("Sports HD", cats[0].title)
+
+        val vodJson = """
+            {"js":{"total_items":2,"max_page_items":14,"cur_page":1,"data":[
+                {"id":"m1","name":"Dune Part Two","cmd":"http://cdn.tv/vod/dune.mp4","screenshot_uri":"/posters/dune.jpg","year":"2024","rating_imdb":"8.6"},
+                {"id":"s1","name":"Severance","cmd":"http://cdn.tv/ser/sev","screenshot_uri":"posters/sev.jpg","is_series":"1","series":[1,2,3]}
+            ]}}
+        """.trimIndent()
+        val parsed = com.example.data.stalker.StalkerPortalClient.parseOrderedListJson(
+            jsonText = vodJson,
+            portalId = "p1",
+            portalOrigin = "http://my.portal.tv:8080",
+            mediaType = com.example.data.stalker.StalkerMediaType.VOD,
+            categoryId = "5"
+        )
+        assertEquals(2, parsed.items.size)
+        val movie = parsed.items[0]
+        assertEquals(com.example.data.stalker.StalkerItemKind.MOVIE, movie.kind)
+        assertEquals("http://my.portal.tv:8080/posters/dune.jpg", movie.logoUrl)
+        assertEquals("2024", movie.year)
+
+        val show = parsed.items[1]
+        assertEquals(com.example.data.stalker.StalkerItemKind.SHOW, show.kind)
+        assertEquals(listOf(1, 2, 3), show.seriesNumbers)
+        val eps = com.example.data.stalker.StalkerPortalClient.expandSeriesEpisodesFromNumbers(show, show.seriesNumbers)
+        assertEquals(3, eps.size)
+        assertEquals("Episode 2", eps[1].name)
+        assertEquals(2, eps[1].seriesNumber)
+
+        val linkJson = """{"js":{"cmd":"ffmpeg http://live.portal.tv:8080/play/1234.ts"}}"""
+        val streamUrl = com.example.data.stalker.StalkerPortalClient.parseCreateLinkUrl(linkJson, "http://my.portal.tv:8080")
+        assertEquals("http://live.portal.tv:8080/play/1234.ts", streamUrl)
+
+        val portal = com.example.data.stalker.StalkerPortal(
+            id = "p1",
+            name = "Test Portal",
+            portalUrl = "http://my.portal.tv:8080/c/",
+            endpointUrl = "http://my.portal.tv:8080/stalker_portal/server/load.php",
+            macAddress = "00:1A:79:AB:CD:EF",
+            serialNumber = "SN123",
+            deviceId = "DEV123",
+            lastToken = "tok123"
+        )
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val sm = com.example.data.settings.SettingsManager(context)
+        sm.setPreferredPlayer(sm.getInstalledVideoPlayers().first { it.isBuiltIn })
+        val playIntent = sm.buildStreamIntent(
+            streamUrl = requireNotNull(streamUrl),
+            headers = com.example.data.stalker.StalkerPortalClient.buildStreamPlaybackHeaders(portal)
+        )
+        assertNotNull(playIntent)
+        assertTrue(playIntent!!.getStringExtra("header_Cookie")?.contains("00%3A1A%3A79%3AAB%3ACD%3AEF") == true)
+        assertTrue(playIntent.getStringExtra("header_User-Agent")?.contains("MAG200") == true)
+    }
+
+    @Test
+    fun `stalker portal and all favorite kinds persist and clean up on portal delete`() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val db = ZenDatabaseHelper.getInstance(context)
+        val portal = com.example.data.stalker.StalkerPortal(
+            id = "stk_portal_test",
+            name = "Cinema STB",
+            portalUrl = "http://stb.example.com/c/",
+            endpointUrl = "http://stb.example.com/portal.php",
+            macAddress = "00:1A:79:11:22:33",
+            serialNumber = "SN1",
+            deviceId = "DEV1",
+            lastToken = "tok"
+        )
+        db.insertStalkerPortal(portal)
+        assertEquals(1, db.getStalkerPortals().count { it.id == portal.id })
+
+        db.playlistCache.putStalkerCache("cat:${portal.id}:vod", portal.id, """{"js":[]}""")
+        assertNotNull(db.playlistCache.getStalkerCache("cat:${portal.id}:vod"))
+
+        val kinds = listOf(
+            com.example.data.stalker.StalkerItemKind.CATEGORY to com.example.data.stalker.StalkerMediaType.ITV,
+            com.example.data.stalker.StalkerItemKind.CHANNEL to com.example.data.stalker.StalkerMediaType.ITV,
+            com.example.data.stalker.StalkerItemKind.FOLDER to com.example.data.stalker.StalkerMediaType.SERIES,
+            com.example.data.stalker.StalkerItemKind.SHOW to com.example.data.stalker.StalkerMediaType.SERIES,
+            com.example.data.stalker.StalkerItemKind.MOVIE to com.example.data.stalker.StalkerMediaType.VOD
+        )
+        for ((index, pair) in kinds.withIndex()) {
+            val res = db.toggleStalkerFavorite(
+                portal = portal,
+                mediaType = pair.second,
+                itemKind = pair.first,
+                itemId = "item_$index",
+                categoryId = "cat_1",
+                parentId = "parent_1",
+                name = "Fav ${pair.first.name}",
+                cmd = "ffmpeg http://s/$index.ts",
+                parentCmd = "",
+                seriesNumber = 0,
+                logoUrl = "http://img.example.com/$index.png"
+            )
+            assertTrue(res.isFavorite)
+        }
+        assertEquals(5, db.getStalkerFavorites().count { it.portalId == portal.id })
+
+        val evicted = db.deleteStalkerPortal(portal.id)
+        assertEquals(5, evicted.size)
+        assertTrue(db.getStalkerPortals().none { it.id == portal.id })
+        assertTrue(db.getStalkerFavorites().none { it.portalId == portal.id })
+        assertNull(db.playlistCache.getStalkerCache("cat:${portal.id}:vod"))
+    }
+
+    @Test
+    fun `MainActivity displays Stalker tab with top-right Add Portal button and Players at index 3`() {
+        val activity = org.robolectric.Robolectric.buildActivity(MainActivity::class.java).setup().get()
+        val stalkerTab = activity.findViewById<android.view.View>(R.id.nav_tab_stalker)
+        val settingsTab = activity.findViewById<android.view.View>(R.id.nav_tab_settings)
+        val addPortalBtn = activity.findViewById<android.view.View>(R.id.btn_add_stalker_portal)
+        val flipper = activity.findViewById<android.widget.ViewFlipper>(R.id.content_flipper)
+
+        assertEquals(android.view.View.GONE, addPortalBtn.visibility)
+
+        stalkerTab.performClick()
+        assertTrue(stalkerTab.isSelected)
+        assertEquals(2, flipper.displayedChild)
+        assertEquals(android.view.View.VISIBLE, addPortalBtn.visibility)
+
+        settingsTab.performClick()
+        assertTrue(settingsTab.isSelected)
+        assertEquals(3, flipper.displayedChild)
+        assertEquals(android.view.View.GONE, addPortalBtn.visibility)
+    }
 }

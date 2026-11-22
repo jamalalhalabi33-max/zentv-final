@@ -190,6 +190,70 @@ class TvImageLoader private constructor(context: Context) {
         }
     }
 
+    fun loadPoster(
+        imageView: ImageView,
+        url: String?,
+        headers: Map<String, String> = emptyMap()
+    ) {
+        if (url.isNullOrBlank()) {
+            imageView.setTag(R.id.iv_channel_logo, null)
+            imageView.dispose()
+            imageView.setImageResource(R.drawable.ic_tv_placeholder)
+            return
+        }
+
+        val currentTag = imageView.getTag(R.id.iv_channel_logo) as? String
+        if (currentTag == url && imageView.drawable != null) {
+            return
+        }
+
+        imageView.dispose()
+        imageView.setTag(R.id.iv_channel_logo, url)
+
+        val memCached = imageLoader.memoryCache?.get(MemoryCache.Key(url))
+        val cachedBitmap: Bitmap? = memCached?.bitmap
+        if (cachedBitmap != null && !cachedBitmap.isRecycled) {
+            imageView.setImageDrawable(BitmapDrawable(imageView.resources, cachedBitmap))
+            return
+        }
+
+        if (isRecentlyFailed(url)) {
+            imageView.setImageResource(R.drawable.ic_tv_placeholder)
+            return
+        }
+
+        imageView.setImageResource(R.drawable.ic_tv_placeholder)
+
+        imageView.load(url, imageLoader) {
+            memoryCacheKey(url)
+            diskCacheKey(url)
+            placeholder(R.drawable.ic_tv_placeholder)
+            error(R.drawable.ic_tv_placeholder)
+            size(320, 220)
+            precision(Precision.INEXACT)
+            allowHardware(false)
+            allowRgb565(isLowRamDevice)
+            crossfade(false)
+            if (headers.isNotEmpty()) {
+                val hb = okhttp3.Headers.Builder()
+                for ((k, v) in headers) {
+                    if (k.isNotBlank() && v.isNotBlank()) {
+                        hb.addUnsafeNonAscii(k, v)
+                    }
+                }
+                headers(hb.build())
+            }
+            listener(
+                onError = { _, _ ->
+                    failedUrlTimestamps.put(url, System.currentTimeMillis())
+                },
+                onSuccess = { _, _ ->
+                    failedUrlTimestamps.remove(url)
+                }
+            )
+        }
+    }
+
     fun clear(imageView: ImageView) {
         imageView.setTag(R.id.iv_channel_logo, null)
         imageView.dispose()

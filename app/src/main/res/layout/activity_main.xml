@@ -158,6 +158,37 @@
         </LinearLayout>
 
         <LinearLayout
+            android:id="@+id/nav_tab_stalker"
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:layout_marginBottom="6dp"
+            android:background="@drawable/bg_nav_item"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingStart="12dp"
+            android:paddingEnd="12dp">
+
+            <ImageView
+                android:layout_width="25dp"
+                android:layout_height="25dp"
+                android:contentDescription="Stalker"
+                android:scaleType="fitCenter"
+                android:src="@drawable/ic_nav_stalker" />
+
+            <TextView
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="12dp"
+                android:layout_weight="1"
+                android:text="@string/nav_stalker"
+                android:textColor="@color/zen_text_primary"
+                android:textSize="13.5sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <LinearLayout
             android:id="@+id/nav_tab_settings"
             android:layout_width="match_parent"
             android:layout_height="48dp"
@@ -287,6 +318,25 @@
                 android:textColor="#121212"
                 android:textSize="11sp"
                 android:textStyle="bold"
+                android:visibility="gone" />
+
+            <Button
+                android:id="@+id/btn_add_stalker_portal"
+                android:layout_width="wrap_content"
+                android:layout_height="36dp"
+                android:layout_marginStart="10dp"
+                android:background="@drawable/bg_button"
+                android:drawableStart="@drawable/ic_add"
+                android:drawablePadding="6dp"
+                android:focusable="true"
+                android:fontFamily="@font/unbounded_extrabold"
+                android:letterSpacing="0.03"
+                android:paddingStart="14dp"
+                android:paddingEnd="14dp"
+                android:text="@string/action_add_portal"
+                android:textAllCaps="false"
+                android:textColor="#121212"
+                android:textSize="12sp"
                 android:visibility="gone" />
         </LinearLayout>
 
@@ -477,7 +527,88 @@
                     android:visibility="gone" />
             </FrameLayout>
 
-            <!-- 2: PLAYERS SETTINGS VIEW -->
+            <!-- 2: STALKER PORTALS VIEW -->
+            <FrameLayout
+                android:layout_width="match_parent"
+                android:layout_height="match_parent">
+
+                <LinearLayout
+                    android:id="@+id/layout_stalker_empty"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:gravity="center"
+                    android:orientation="vertical"
+                    android:padding="24dp">
+
+                    <FrameLayout
+                        android:layout_width="72dp"
+                        android:layout_height="72dp"
+                        android:background="@drawable/bg_card_channel">
+
+                        <ImageView
+                            android:layout_width="38dp"
+                            android:layout_height="38dp"
+                            android:layout_gravity="center"
+                            android:contentDescription="Stalker"
+                            android:scaleType="fitCenter"
+                            android:src="@drawable/ic_nav_stalker" />
+                    </FrameLayout>
+
+                    <TextView
+                        android:id="@+id/tv_stalker_empty"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="16dp"
+                        android:fontFamily="@font/unbounded"
+                        android:text="No Stalker Portals"
+                        android:textColor="@color/zen_text_primary"
+                        android:textSize="16sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/tv_stalker_empty_sub"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="6dp"
+                        android:gravity="center"
+                        android:maxWidth="380dp"
+                        android:text="Add a Stalker, Ministra, or STB portal URL and MAC address to stream Live TV, Movies, and Shows."
+                        android:textColor="@color/zen_text_secondary"
+                        android:textSize="13sp" />
+
+                    <Button
+                        android:id="@+id/btn_empty_add_stalker_portal"
+                        android:layout_width="wrap_content"
+                        android:layout_height="42dp"
+                        android:layout_marginTop="18dp"
+                        android:background="@drawable/bg_button"
+                        android:drawableStart="@drawable/ic_add"
+                        android:drawablePadding="8dp"
+                        android:focusable="true"
+                        android:fontFamily="@font/unbounded_extrabold"
+                        android:letterSpacing="0.04"
+                        android:paddingStart="18dp"
+                        android:paddingEnd="18dp"
+                        android:text="@string/action_add_portal"
+                        android:textAllCaps="false"
+                        android:textColor="#121212"
+                        android:textSize="13sp" />
+                </LinearLayout>
+
+                <androidx.recyclerview.widget.RecyclerView
+                    android:id="@+id/rv_stalker"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:clipChildren="true"
+                    android:clipToPadding="true"
+                    android:descendantFocusability="afterDescendants"
+                    android:fadingEdgeLength="14dp"
+                    android:overScrollMode="never"
+                    android:requiresFadingEdge="vertical"
+                    android:visibility="gone" />
+            </FrameLayout>
+
+            <!-- 3: PLAYERS SETTINGS VIEW -->
             <FrameLayout
                 android:layout_width="match_parent"
                 android:layout_height="match_parent"
