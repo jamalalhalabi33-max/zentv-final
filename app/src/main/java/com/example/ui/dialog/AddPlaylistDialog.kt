@@ -9,6 +9,7 @@ import android.widget.EditText
 import android.widget.Toast
 import com.example.R
 import com.example.ui.util.FocusUtils
+import com.example.ui.util.MobileScreenHelper
 import java.io.File
 
 class AddPlaylistDialog(
@@ -72,6 +73,7 @@ class AddPlaylistDialog(
     fun show() {
         dialog.show()
         dialog.window?.let { window ->
+            MobileScreenHelper.applyImmersiveFullscreen(window, context)
             val dm = context.resources.displayMetrics
             val targetWidth = minOf((540 * dm.density).toInt(), (dm.widthPixels * 0.92f).toInt())
             val maxHeight = (dm.heightPixels * 0.90f).toInt()

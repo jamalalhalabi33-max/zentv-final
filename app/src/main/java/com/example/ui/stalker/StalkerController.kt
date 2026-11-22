@@ -27,6 +27,7 @@ import com.example.data.stalker.StalkerPortalClient
 import com.example.ui.adapter.StalkerBrowseAdapter
 import com.example.ui.adapter.StalkerListItem
 import com.example.ui.dialog.AddStalkerPortalDialog
+import com.example.ui.util.MobileScreenHelper
 import com.example.ui.util.TvGridLayoutManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -83,6 +84,7 @@ class StalkerController(
     private var activeSearchQuery = ""
     private var fetchJob: Job? = null
     private var pageJob: Job? = null
+    private var latestConfig: Configuration? = null
 
     val adapter: StalkerBrowseAdapter = StalkerBrowseAdapter(
         onPortalClick = { portal -> openPortal(portal) },
@@ -100,15 +102,40 @@ class StalkerController(
             spanSizeLookup = object : GridLayoutManager.SpanSizeLookup() {
                 override fun getSpanSize(position: Int): Int {
                     if (position !in 0 until adapter.itemCount) return 12
-                    val isLandscape = activity.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-                    if (!isLandscape) return 12
-                    val wideTv = activity.resources.configuration.screenWidthDp >= 700
-                    return when (adapter.getItemViewType(position)) {
-                        StalkerBrowseAdapter.VIEW_TYPE_PORTAL -> 6
-                        StalkerBrowseAdapter.VIEW_TYPE_SECTION -> 4
-                        StalkerBrowseAdapter.VIEW_TYPE_CATEGORY -> 6
-                        StalkerBrowseAdapter.VIEW_TYPE_CHANNEL -> if (wideTv) 4 else 6
-                        StalkerBrowseAdapter.VIEW_TYPE_MEDIA_POSTER -> if (wideTv) 3 else 6
+                    val type = adapter.getItemViewType(position)
+                    if (MobileScreenHelper.isTelevisionDevice(activity)) {
+                        val isLandscape = activity.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+                        if (!isLandscape) return 12
+                        val wideTv = activity.resources.configuration.screenWidthDp >= 700
+                        return when (type) {
+                            StalkerBrowseAdapter.VIEW_TYPE_PORTAL -> 6
+                            StalkerBrowseAdapter.VIEW_TYPE_SECTION -> 4
+                            StalkerBrowseAdapter.VIEW_TYPE_CATEGORY -> 6
+                            StalkerBrowseAdapter.VIEW_TYPE_CHANNEL -> if (wideTv) 4 else 6
+                            StalkerBrowseAdapter.VIEW_TYPE_MEDIA_POSTER -> if (wideTv) 3 else 6
+                            else -> 6
+                        }
+                    }
+
+                    val activeCfg = latestConfig ?: activity.resources.configuration
+                    val contentW = MobileScreenHelper.getEffectiveContentWidthDp(activity, activeCfg)
+                    if (MobileScreenHelper.isPortrait(activity, activeCfg)) {
+                        return when (type) {
+                            StalkerBrowseAdapter.VIEW_TYPE_CHANNEL,
+                            StalkerBrowseAdapter.VIEW_TYPE_MEDIA_POSTER -> if (contentW >= 280) 6 else 12
+                            else -> 12
+                        }
+                    }
+                    return when (type) {
+                        StalkerBrowseAdapter.VIEW_TYPE_PORTAL,
+                        StalkerBrowseAdapter.VIEW_TYPE_CATEGORY -> if (contentW >= 500) 6 else 12
+                        StalkerBrowseAdapter.VIEW_TYPE_SECTION -> if (contentW >= 460) 4 else 6
+                        StalkerBrowseAdapter.VIEW_TYPE_CHANNEL -> if (contentW >= 520) 4 else 6
+                        StalkerBrowseAdapter.VIEW_TYPE_MEDIA_POSTER -> when {
+                            contentW >= 620 -> 3
+                            contentW >= 420 -> 4
+                            else -> 6
+                        }
                         else -> 6
                     }
                 }
@@ -206,7 +233,7 @@ class StalkerController(
                 loadPortals(focusGrid = true)
             } catch (e: Exception) {
                 progressLoading.visibility = View.GONE
-                AlertDialog.Builder(activity, R.style.Theme_ZenTV_Dialog)
+                val errDialog = AlertDialog.Builder(activity, R.style.Theme_ZenTV_Dialog)
                     .setTitle("Portal Connection Issue")
                     .setMessage(
                         "Could not complete initial handshake with $portalUrl.\n\nReason: ${e.message ?: "Unreachable"}\n\nYou can save it anyway or edit the URL/MAC."
@@ -225,7 +252,9 @@ class StalkerController(
                         d.dismiss()
                         showAddPortalDialog(portalUrl, macAddress, name)
                     }
-                    .show()
+                    .create()
+                errDialog.show()
+                MobileScreenHelper.applyImmersiveFullscreen(errDialog.window, activity)
             }
         }
     }
@@ -878,6 +907,7 @@ class StalkerController(
 
         dialog.show()
         dialog.window?.let { window ->
+            MobileScreenHelper.applyImmersiveFullscreen(window, activity)
             val dm = activity.resources.displayMetrics
             val targetWidth = minOf((460 * dm.density).toInt(), (dm.widthPixels * 0.90f).toInt())
             window.setLayout(targetWidth, ViewGroup.LayoutParams.WRAP_CONTENT)
@@ -953,6 +983,14 @@ class StalkerController(
                 rvStalker.findViewHolderForAdapterPosition(pos)?.itemView?.requestFocus()
                     ?: rvStalker.requestFocus()
             }
+        }
+    }
+
+    fun onConfigurationChanged(config: Configuration = activity.resources.configuration) {
+        latestConfig = Configuration(config)
+        (rvStalker.layoutManager as? GridLayoutManager)?.let { lm ->
+            lm.spanSizeLookup.invalidateSpanIndexCache()
+            lm.requestLayout()
         }
     }
 

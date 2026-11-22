@@ -449,4 +449,76 @@ class ExampleRobolectricTest {
         assertEquals(3, flipper.displayedChild)
         assertEquals(android.view.View.GONE, addPortalBtn.visibility)
     }
+
+    @Test
+    fun `mobile device enters immersive fullscreen and adapts portrait to 20_9 landscape while TV stays unchanged`() {
+        val appContext = ApplicationProvider.getApplicationContext<android.content.Context>()
+        assertFalse(
+            "Default Robolectric environment should be detected as mobile",
+            com.example.ui.util.MobileScreenHelper.isTelevisionDevice(appContext)
+        )
+
+        val portraitActivity = org.robolectric.Robolectric.buildActivity(MainActivity::class.java)
+            .setup()
+            .get()
+
+        val root = portraitActivity.findViewById<android.widget.LinearLayout>(R.id.root_main_container)
+        val navTabs = portraitActivity.findViewById<android.widget.LinearLayout>(R.id.ll_nav_tabs_container)
+        val navTopRow = portraitActivity.findViewById<android.widget.LinearLayout>(R.id.ll_nav_top_row)
+        val navRail = portraitActivity.findViewById<android.widget.LinearLayout>(R.id.nav_rail)
+        val addBtn = portraitActivity.findViewById<android.view.View>(R.id.btn_add_playlist)
+        val channelsRv = portraitActivity.findViewById<androidx.recyclerview.widget.RecyclerView>(R.id.rv_channels)
+        val favRv = portraitActivity.findViewById<androidx.recyclerview.widget.RecyclerView>(R.id.rv_favorites)
+
+        // Default Robolectric mobile screen is portrait (~320x470dp) -> compact top vertical shell + multi-col channels
+        assertEquals(android.widget.LinearLayout.VERTICAL, root.orientation)
+        assertEquals(android.widget.LinearLayout.HORIZONTAL, navTabs.orientation)
+        assertSame("Add playlist button should move into top header on mobile portrait", navTopRow, addBtn.parent)
+        assertEquals(2, (channelsRv.layoutManager as androidx.recyclerview.widget.GridLayoutManager).spanCount)
+        assertEquals(2, (favRv.layoutManager as androidx.recyclerview.widget.GridLayoutManager).spanCount)
+
+        // Edge-to-edge / cutout mode must be enabled on mobile
+        assertEquals(
+            android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS,
+            portraitActivity.window.attributes.layoutInDisplayCutoutMode
+        )
+
+        // Simulate rotating phone to 20:9 short landscape (800x360dp)
+        val landscapeConfig = android.content.res.Configuration(portraitActivity.resources.configuration).apply {
+            orientation = android.content.res.Configuration.ORIENTATION_LANDSCAPE
+            screenWidthDp = 800
+            screenHeightDp = 360
+        }
+        portraitActivity.onConfigurationChanged(landscapeConfig)
+
+        assertEquals(android.widget.LinearLayout.HORIZONTAL, root.orientation)
+        assertEquals(android.widget.LinearLayout.VERTICAL, navTabs.orientation)
+        assertSame("Add playlist button returns to nav rail bottom in landscape", navRail, addBtn.parent)
+        assertEquals(3, (channelsRv.layoutManager as androidx.recyclerview.widget.GridLayoutManager).spanCount)
+        assertEquals(6, (favRv.layoutManager as androidx.recyclerview.widget.GridLayoutManager).spanCount)
+
+        // Verify TV mode detection flips cleanly without triggering mobile-only layout changes
+        assertFalse(com.example.ui.util.MobileScreenHelper.isTelevisionDevice(portraitActivity))
+        org.robolectric.Shadows.shadowOf(portraitActivity.packageManager)
+            .setSystemFeature(android.content.pm.PackageManager.FEATURE_LEANBACK, true)
+        assertTrue(com.example.ui.util.MobileScreenHelper.isTelevisionDevice(portraitActivity))
+    }
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w960dp-h540dp-land-television-xhdpi")
+    fun `television device skips mobile layout adaptation completely`() {
+        val tvActivity = org.robolectric.Robolectric.buildActivity(MainActivity::class.java)
+            .setup()
+            .get()
+        assertTrue(com.example.ui.util.MobileScreenHelper.isTelevisionDevice(tvActivity))
+
+        val root = tvActivity.findViewById<android.widget.LinearLayout>(R.id.root_main_container)
+        val navRail = tvActivity.findViewById<android.widget.LinearLayout>(R.id.nav_rail)
+        val addBtn = tvActivity.findViewById<android.view.View>(R.id.btn_add_playlist)
+        val expected210dp = (210 * tvActivity.resources.displayMetrics.density).toInt()
+
+        assertEquals(android.widget.LinearLayout.HORIZONTAL, root.orientation)
+        assertEquals(expected210dp, navRail.layoutParams.width)
+        assertSame(navRail, addBtn.parent)
+    }
 }

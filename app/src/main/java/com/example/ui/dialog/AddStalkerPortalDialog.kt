@@ -10,6 +10,7 @@ import android.widget.Toast
 import com.example.R
 import com.example.data.stalker.StalkerPortalClient
 import com.example.ui.util.FocusUtils
+import com.example.ui.util.MobileScreenHelper
 
 class AddStalkerPortalDialog(
     private val context: Context,
@@ -73,6 +74,7 @@ class AddStalkerPortalDialog(
     fun show() {
         dialog.show()
         dialog.window?.let { window ->
+            MobileScreenHelper.applyImmersiveFullscreen(window, context)
             val dm = context.resources.displayMetrics
             val targetWidth = minOf((540 * dm.density).toInt(), (dm.widthPixels * 0.92f).toInt())
             val maxHeight = (dm.heightPixels * 0.90f).toInt()

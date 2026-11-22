@@ -14,7 +14,9 @@ import android.os.Environment
 import android.os.SystemClock
 import android.provider.Settings
 import android.text.Editable
+import android.text.TextUtils
 import android.text.TextWatcher
+import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
@@ -60,6 +62,7 @@ import com.example.ui.adapter.PlaylistAdapter
 import com.example.ui.dialog.AddPlaylistDialog
 import com.example.ui.stalker.StalkerController
 import com.example.ui.util.FocusUtils
+import com.example.ui.util.MobileScreenHelper
 import com.example.ui.util.TvGridLayoutManager
 import com.example.ui.util.TvLinearLayoutManager
 import kotlinx.coroutines.Dispatchers
@@ -82,12 +85,28 @@ class MainActivity : FragmentActivity() {
     private lateinit var db: ZenDatabaseHelper
     private lateinit var settingsManager: SettingsManager
 
-    // Side Navigation Rail UI
+    // Side Navigation Rail & Adaptive Containers UI
+    private lateinit var rootMainContainer: LinearLayout
     private lateinit var navRail: LinearLayout
+    private lateinit var llNavTopRow: LinearLayout
+    private lateinit var llNavHeader: LinearLayout
+    private lateinit var tvBrandTitle: TextView
+    private lateinit var llNavTabsContainer: LinearLayout
+    private lateinit var vNavSpacer: View
+    private lateinit var mainContentContainer: LinearLayout
+    private lateinit var llRailSearch: LinearLayout
     private lateinit var navTabPlaylists: LinearLayout
     private lateinit var navTabFavorites: LinearLayout
     private lateinit var navTabStalker: LinearLayout
     private lateinit var navTabSettings: LinearLayout
+    private lateinit var ivNavPlaylists: ImageView
+    private lateinit var ivNavFavorites: ImageView
+    private lateinit var ivNavStalker: ImageView
+    private lateinit var ivNavSettings: ImageView
+    private lateinit var tvNavPlaylists: TextView
+    private lateinit var tvNavFavorites: TextView
+    private lateinit var tvNavStalker: TextView
+    private lateinit var tvNavSettings: TextView
     private lateinit var btnAddPlaylist: Button
 
     // Docked Search in Side Rail
@@ -163,6 +182,7 @@ class MainActivity : FragmentActivity() {
     private var favoritesLoaded = false
     private var favoritesDirty = true
     private var cachedPlayersList: List<com.example.data.model.VideoPlayerApp>? = null
+    private var latestConfig: Configuration? = null
 
     private val navPrefs by lazy {
         getSharedPreferences("zentv_nav_state", Context.MODE_PRIVATE)
@@ -185,6 +205,7 @@ class MainActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        MobileScreenHelper.applyImmersiveFullscreen(window, this)
         setContentView(R.layout.activity_main)
 
         db = ZenDatabaseHelper.getInstance(this)
@@ -194,6 +215,7 @@ class MainActivity : FragmentActivity() {
         setupAdapters()
         setupNavigation()
         setupBackHandler()
+        MobileScreenHelper.applyImmersiveFullscreen(window, this)
 
         val shouldRestoreFromPlayer = navPrefs.getBoolean(KEY_AWAITING_PLAYER_RETURN, false)
         if (savedInstanceState != null || shouldRestoreFromPlayer) {
@@ -211,12 +233,32 @@ class MainActivity : FragmentActivity() {
 
     override fun onResume() {
         super.onResume()
+        MobileScreenHelper.applyImmersiveFullscreen(window, this)
         backKeyDownInWindow = false
         if (awaitingPlayerReturn) {
             awaitingPlayerReturn = false
             returnedFromPlayerElapsedMs = SystemClock.elapsedRealtime()
             navPrefs.edit().putBoolean(KEY_AWAITING_PLAYER_RETURN, false).apply()
             restoreLastPlayedFocus()
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            MobileScreenHelper.applyImmersiveFullscreen(window, this)
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (!MobileScreenHelper.isTelevisionDevice(this)) {
+            MobileScreenHelper.applyImmersiveFullscreen(window, this)
+            applyMobileAdaptiveLayout(newConfig)
+            updateAdaptiveGridSpans(newConfig)
+            if (::stalkerController.isInitialized) {
+                stalkerController.onConfigurationChanged(newConfig)
+            }
         }
     }
 
@@ -288,25 +330,308 @@ class MainActivity : FragmentActivity() {
         private const val PLAYER_RETURN_BACK_GUARD_MS = 850L
     }
 
-    private fun getPlaylistAndCategorySpanCount(): Int {
-        val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-        return if (isLandscape) 2 else 1
+    private fun getPlaylistAndCategorySpanCount(
+        config: Configuration = latestConfig ?: resources.configuration
+    ): Int {
+        if (MobileScreenHelper.isTelevisionDevice(this)) {
+            val isLandscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE
+            return if (isLandscape) 2 else 1
+        }
+        val contentW = MobileScreenHelper.getEffectiveContentWidthDp(this, config)
+        return if (contentW >= 520) 2 else 1
     }
 
-    private fun getChannelSpanCount(): Int {
-        val config = resources.configuration
-        val isLandscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE
-        if (!isLandscape) return 1
-        // 3 columns on TV/wide landscape (>= 700dp), 2 columns on narrower phone landscape so names never cut
-        return if (config.screenWidthDp >= 700) 3 else 2
+    private fun getChannelSpanCount(
+        config: Configuration = latestConfig ?: resources.configuration
+    ): Int {
+        if (MobileScreenHelper.isTelevisionDevice(this)) {
+            val isLandscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE
+            if (!isLandscape) return 1
+            // 3 columns on TV/wide landscape (>= 700dp), 2 columns on narrower phone landscape so names never cut
+            return if (config.screenWidthDp >= 700) 3 else 2
+        }
+        val contentW = MobileScreenHelper.getEffectiveContentWidthDp(this, config)
+        return when {
+            contentW >= 520 -> 3
+            contentW >= 280 -> 2
+            else -> 1
+        }
+    }
+
+    private fun getFavoritesSpanCount(
+        config: Configuration = latestConfig ?: resources.configuration
+    ): Int {
+        if (MobileScreenHelper.isTelevisionDevice(this)) {
+            val chSpan = getChannelSpanCount(config)
+            return if (chSpan == 3) 6 else chSpan
+        }
+        val contentW = MobileScreenHelper.getEffectiveContentWidthDp(this, config)
+        return when {
+            contentW >= 520 -> 6
+            contentW >= 280 -> 2
+            else -> 1
+        }
+    }
+
+    private fun dpToPx(dp: Float): Int = (dp * resources.displayMetrics.density).toInt()
+
+    private fun applyMobileAdaptiveLayout(config: Configuration = resources.configuration) {
+        if (MobileScreenHelper.isTelevisionDevice(this)) return
+        latestConfig = Configuration(config)
+
+        val isPortrait = MobileScreenHelper.isPortrait(this, config)
+        val isShortLandscape = MobileScreenHelper.isShortLandscape(this, config)
+        val screenWidthDp = MobileScreenHelper.getScreenWidthDp(this, config)
+
+        val navTabs = listOf(
+            Triple(navTabPlaylists, ivNavPlaylists, tvNavPlaylists),
+            Triple(navTabFavorites, ivNavFavorites, tvNavFavorites),
+            Triple(navTabStalker, ivNavStalker, tvNavStalker),
+            Triple(navTabSettings, ivNavSettings, tvNavSettings)
+        )
+
+        if (isPortrait) {
+            rootMainContainer.orientation = LinearLayout.VERTICAL
+
+            navRail.layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            navRail.setPadding(dpToPx(12f), dpToPx(10f), dpToPx(12f), dpToPx(8f))
+
+            llNavTopRow.setPadding(0, 0, 0, dpToPx(6f))
+            llNavHeader.setPadding(dpToPx(4f), 0, dpToPx(8f), 0)
+            tvBrandTitle.textSize = 20f
+
+            if (btnAddPlaylist.parent !== llNavTopRow) {
+                (btnAddPlaylist.parent as? ViewGroup)?.removeView(btnAddPlaylist)
+                llNavTopRow.addView(btnAddPlaylist)
+            }
+            btnAddPlaylist.layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                dpToPx(34f)
+            )
+            btnAddPlaylist.minWidth = 0
+            btnAddPlaylist.minimumWidth = 0
+            btnAddPlaylist.setPadding(dpToPx(12f), 0, dpToPx(12f), 0)
+            btnAddPlaylist.textSize = 11.5f
+
+            llRailSearch.layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dpToPx(38f)
+            ).apply {
+                bottomMargin = dpToPx(8f)
+            }
+
+            vNavSpacer.visibility = View.GONE
+            llNavTabsContainer.orientation = LinearLayout.HORIZONTAL
+
+            navTabs.forEachIndexed { idx, (tab, icon, label) ->
+                tab.layoutParams = LinearLayout.LayoutParams(0, dpToPx(50f), 1f).apply {
+                    marginEnd = if (idx < navTabs.lastIndex) dpToPx(4f) else 0
+                    bottomMargin = 0
+                }
+                tab.orientation = LinearLayout.VERTICAL
+                tab.gravity = Gravity.CENTER
+                tab.setPadding(dpToPx(4f), dpToPx(4f), dpToPx(4f), dpToPx(4f))
+
+                val iconPx = dpToPx(20f)
+                icon.layoutParams = LinearLayout.LayoutParams(iconPx, iconPx)
+
+                label.layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    marginStart = 0
+                    topMargin = dpToPx(2f)
+                }
+                label.textSize = 10.5f
+                label.maxLines = 1
+                label.ellipsize = TextUtils.TruncateAt.END
+                label.gravity = Gravity.CENTER
+            }
+
+            mainContentContainer.layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+            mainContentContainer.setPadding(dpToPx(12f), dpToPx(8f), dpToPx(12f), dpToPx(8f))
+
+            val compactTopBar = screenWidthDp < 480
+            tvMainTitle.textSize = if (compactTopBar) 15f else 17f
+            (btnAddStalkerPortal.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+                lp.height = if (compactTopBar) dpToPx(32f) else dpToPx(36f)
+                lp.marginStart = dpToPx(8f)
+                btnAddStalkerPortal.layoutParams = lp
+            }
+            btnAddStalkerPortal.setPadding(
+                dpToPx(if (compactTopBar) 10f else 14f),
+                0,
+                dpToPx(if (compactTopBar) 10f else 14f),
+                0
+            )
+            btnAddStalkerPortal.textSize = if (compactTopBar) 11f else 12f
+            (btnPlaylistBack.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+                lp.height = if (compactTopBar) dpToPx(30f) else dpToPx(34f)
+                lp.marginEnd = dpToPx(if (compactTopBar) 8f else 12f)
+                btnPlaylistBack.layoutParams = lp
+            }
+            tvBreadcrumb.maxWidth = if (compactTopBar) dpToPx(90f) else Int.MAX_VALUE
+            tvBreadcrumb.maxLines = 1
+            tvBreadcrumb.ellipsize = TextUtils.TruncateAt.END
+        } else {
+            rootMainContainer.orientation = LinearLayout.HORIZONTAL
+
+            val railWidthPx = dpToPx(if (isShortLandscape) 176f else 210f)
+            navRail.layoutParams = LinearLayout.LayoutParams(
+                railWidthPx,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            val vPad = dpToPx(if (isShortLandscape) 8f else 16f)
+            val hPad = dpToPx(if (isShortLandscape) 10f else 12f)
+            navRail.setPadding(hPad, vPad, hPad, vPad)
+
+            llNavTopRow.setPadding(0, 0, 0, dpToPx(if (isShortLandscape) 4f else 10f))
+            llNavHeader.setPadding(dpToPx(11f), 0, 0, 0)
+            tvBrandTitle.textSize = if (isShortLandscape) 20f else 24f
+
+            if (btnAddPlaylist.parent !== navRail) {
+                (btnAddPlaylist.parent as? ViewGroup)?.removeView(btnAddPlaylist)
+                navRail.addView(btnAddPlaylist)
+            }
+            vNavSpacer.visibility = View.VISIBLE
+            btnAddPlaylist.layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dpToPx(if (isShortLandscape) 38f else 44f)
+            )
+            btnAddPlaylist.setPadding(dpToPx(14f), 0, dpToPx(14f), 0)
+            btnAddPlaylist.textSize = if (isShortLandscape) 12f else 13f
+
+            llRailSearch.layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dpToPx(if (isShortLandscape) 36f else 42f)
+            ).apply {
+                bottomMargin = dpToPx(if (isShortLandscape) 6f else 12f)
+            }
+
+            llNavTabsContainer.orientation = LinearLayout.VERTICAL
+            val tabHeightPx = dpToPx(if (isShortLandscape) 38f else 48f)
+            val tabMarginPx = dpToPx(if (isShortLandscape) 4f else 6f)
+            val iconPx = dpToPx(if (isShortLandscape) 20f else 25f)
+
+            for ((tab, icon, label) in navTabs) {
+                tab.layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    tabHeightPx
+                ).apply {
+                    marginEnd = 0
+                    bottomMargin = tabMarginPx
+                }
+                tab.orientation = LinearLayout.HORIZONTAL
+                tab.gravity = Gravity.CENTER_VERTICAL
+                tab.setPadding(dpToPx(12f), 0, dpToPx(12f), 0)
+
+                icon.layoutParams = LinearLayout.LayoutParams(iconPx, iconPx)
+
+                label.layoutParams = LinearLayout.LayoutParams(
+                    0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    1f
+                ).apply {
+                    marginStart = dpToPx(12f)
+                    topMargin = 0
+                }
+                label.textSize = if (isShortLandscape) 12.5f else 13.5f
+                label.maxLines = 1
+                label.ellipsize = TextUtils.TruncateAt.END
+                label.gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            }
+
+            mainContentContainer.layoutParams = LinearLayout.LayoutParams(
+                0,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                1f
+            )
+            mainContentContainer.setPadding(
+                dpToPx(14f),
+                dpToPx(if (isShortLandscape) 10f else 16f),
+                dpToPx(14f),
+                dpToPx(if (isShortLandscape) 8f else 12f)
+            )
+
+            tvMainTitle.textSize = if (isShortLandscape) 16f else 18f
+            (btnAddStalkerPortal.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+                lp.height = dpToPx(36f)
+                lp.marginStart = dpToPx(10f)
+                btnAddStalkerPortal.layoutParams = lp
+            }
+            btnAddStalkerPortal.setPadding(dpToPx(14f), 0, dpToPx(14f), 0)
+            btnAddStalkerPortal.textSize = 12f
+            (btnPlaylistBack.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+                lp.height = dpToPx(34f)
+                lp.marginEnd = dpToPx(12f)
+                btnPlaylistBack.layoutParams = lp
+            }
+            tvBreadcrumb.maxWidth = Int.MAX_VALUE
+        }
+    }
+
+    private fun updateAdaptiveGridSpans(config: Configuration = resources.configuration) {
+        if (MobileScreenHelper.isTelevisionDevice(this)) return
+
+        val playlistSpan = getPlaylistAndCategorySpanCount(config)
+        val channelSpan = getChannelSpanCount(config)
+        val favSpan = getFavoritesSpanCount(config)
+
+        (rvPlaylists.layoutManager as? GridLayoutManager)?.let { lm ->
+            if (lm.spanCount != playlistSpan) {
+                lm.spanCount = playlistSpan
+                lm.requestLayout()
+            }
+        }
+        (rvCategories.layoutManager as? GridLayoutManager)?.let { lm ->
+            if (lm.spanCount != playlistSpan) {
+                lm.spanCount = playlistSpan
+                lm.requestLayout()
+            }
+        }
+        (rvChannels.layoutManager as? GridLayoutManager)?.let { lm ->
+            if (lm.spanCount != channelSpan) {
+                lm.spanCount = channelSpan
+                lm.requestLayout()
+            }
+        }
+        (rvFavorites.layoutManager as? GridLayoutManager)?.let { lm ->
+            if (lm.spanCount != favSpan) {
+                lm.spanCount = favSpan
+                lm.requestLayout()
+            }
+        }
     }
 
     private fun initViews() {
+        rootMainContainer = findViewById(R.id.root_main_container)
         navRail = findViewById(R.id.nav_rail)
+        llNavTopRow = findViewById(R.id.ll_nav_top_row)
+        llNavHeader = findViewById(R.id.ll_nav_header)
+        tvBrandTitle = findViewById(R.id.tv_brand_title)
+        llNavTabsContainer = findViewById(R.id.ll_nav_tabs_container)
+        vNavSpacer = findViewById(R.id.v_nav_spacer)
+        mainContentContainer = findViewById(R.id.main_content_container)
+        llRailSearch = findViewById(R.id.ll_rail_search)
         navTabPlaylists = findViewById(R.id.nav_tab_playlists)
         navTabFavorites = findViewById(R.id.nav_tab_favorites)
         navTabStalker = findViewById(R.id.nav_tab_stalker)
         navTabSettings = findViewById(R.id.nav_tab_settings)
+        ivNavPlaylists = findViewById(R.id.iv_nav_playlists)
+        ivNavFavorites = findViewById(R.id.iv_nav_favorites)
+        ivNavStalker = findViewById(R.id.iv_nav_stalker)
+        ivNavSettings = findViewById(R.id.iv_nav_settings)
+        tvNavPlaylists = findViewById(R.id.tv_nav_playlists)
+        tvNavFavorites = findViewById(R.id.tv_nav_favorites)
+        tvNavStalker = findViewById(R.id.tv_nav_stalker)
+        tvNavSettings = findViewById(R.id.tv_nav_settings)
         btnAddPlaylist = findViewById(R.id.btn_add_playlist)
 
         etSearchQuery = findViewById(R.id.et_search_query)
@@ -342,6 +667,10 @@ class MainActivity : FragmentActivity() {
 
         rvPlayers = findViewById(R.id.rv_players)
 
+        // Apply mobile-only cutout/IME insets and adaptive portrait/landscape chrome before grid spans
+        MobileScreenHelper.installCutoutAndImeInsets(this, rootMainContainer)
+        applyMobileAdaptiveLayout(resources.configuration)
+
         val playlistSpan = getPlaylistAndCategorySpanCount()
         val channelSpan = getChannelSpanCount()
         val sidebarProvider = { activeSidebarTabView() }
@@ -354,7 +683,8 @@ class MainActivity : FragmentActivity() {
             spanSizeLookup = object : GridLayoutManager.SpanSizeLookup() {
                 override fun getSpanSize(position: Int): Int {
                     // Index 0 ("All Channels") always crowns the top across full width
-                    return if (position == 0) playlistSpan else 1
+                    val span = getPlaylistAndCategorySpanCount()
+                    return if (position == 0) span else 1
                 }
             }
         }
@@ -369,14 +699,21 @@ class MainActivity : FragmentActivity() {
         rvChannels.recycledViewPool.setMaxRecycledViews(0, 14)
         rvChannels.itemAnimator = null
 
-        val favSpanCount = if (channelSpan == 3) 6 else channelSpan
+        val favSpanCount = getFavoritesSpanCount()
         val favLm = TvGridLayoutManager(this, favSpanCount, sidebarProvider).apply {
             spanSizeLookup = object : GridLayoutManager.SpanSizeLookup() {
                 override fun getSpanSize(position: Int): Int {
+                    val activeSpan = getFavoritesSpanCount()
                     return when (favoritesAdapter.getItemViewType(position)) {
-                        FavoritesAdapter.VIEW_TYPE_HEADER -> favSpanCount
-                        FavoritesAdapter.VIEW_TYPE_CATEGORY -> if (favSpanCount == 6) 3 else 1
-                        else -> if (favSpanCount == 6) 2 else 1
+                        FavoritesAdapter.VIEW_TYPE_HEADER -> activeSpan
+                        FavoritesAdapter.VIEW_TYPE_CATEGORY -> when (activeSpan) {
+                            6 -> 3
+                            2 -> if (!MobileScreenHelper.isTelevisionDevice(this@MainActivity) &&
+                                MobileScreenHelper.isPortrait(this@MainActivity)
+                            ) 2 else 1
+                            else -> 1
+                        }
+                        else -> if (activeSpan == 6) 2 else 1
                     }
                 }
             }
@@ -694,6 +1031,7 @@ class MainActivity : FragmentActivity() {
         etSearchQuery.isFocusableInTouchMode = false
         val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
         imm?.hideSoftInputFromWindow(etSearchQuery.windowToken, 0)
+        MobileScreenHelper.applyImmersiveFullscreen(window, this)
     }
 
     private fun showAddPlaylistDialog() {
@@ -1169,6 +1507,7 @@ class MainActivity : FragmentActivity() {
 
         dialog.show()
         dialog.window?.let { window ->
+            MobileScreenHelper.applyImmersiveFullscreen(window, this)
             val dm = resources.displayMetrics
             val targetWidth = minOf((460 * dm.density).toInt(), (dm.widthPixels * 0.90f).toInt())
             window.setLayout(targetWidth, ViewGroup.LayoutParams.WRAP_CONTENT)

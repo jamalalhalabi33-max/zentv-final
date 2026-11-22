@@ -18,6 +18,7 @@ import androidx.recyclerview.widget.RecyclerView
 import com.example.R
 import com.example.ui.adapter.FilePickerAdapter
 import com.example.ui.util.FocusUtils
+import com.example.ui.util.MobileScreenHelper
 import java.io.File
 
 class FilePickerDialog(
@@ -109,6 +110,7 @@ class FilePickerDialog(
         }
         dialog.show()
         dialog.window?.let { window ->
+            MobileScreenHelper.applyImmersiveFullscreen(window, context)
             val dm = context.resources.displayMetrics
             val targetWidth = minOf((560 * dm.density).toInt(), (dm.widthPixels * 0.92f).toInt())
             val targetHeight = minOf((460 * dm.density).toInt(), (dm.heightPixels * 0.85f).toInt())
