@@ -357,6 +357,9 @@ class StalkerPortalClient(
                     val inner = optClean(obj, "cmd")
                         .ifBlank { optClean(obj, "url") }
                         .ifBlank { optClean(obj, "stream_url") }
+                        .ifBlank { optClean(obj, "src") }
+                        .ifBlank { optClean(obj, "link") }
+                        .ifBlank { optClean(obj, "file") }
                     inner.ifBlank { null }
                 } else if (STREAM_SCHEMES.any { decoded.contains(it, ignoreCase = true) } || decoded.startsWith("/")) {
                     decoded
@@ -399,16 +402,20 @@ class StalkerPortalClient(
             val out = ArrayList<StalkerCategory>()
             val trimmed = jsonText.trim()
             if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return out
-            val arr: JSONArray = if (trimmed.startsWith("[")) {
-                JSONArray(trimmed)
-            } else {
-                val root = JSONObject(trimmed)
-                val jsAny = root.opt("js") ?: return out
-                when (jsAny) {
-                    is JSONArray -> jsAny
-                    is JSONObject -> jsAny.optJSONArray("data") ?: JSONArray()
-                    else -> JSONArray()
+            val arr: JSONArray = try {
+                if (trimmed.startsWith("[")) {
+                    JSONArray(trimmed)
+                } else {
+                    val root = JSONObject(trimmed)
+                    val jsAny = root.opt("js") ?: return out
+                    when (jsAny) {
+                        is JSONArray -> jsAny
+                        is JSONObject -> jsAny.optJSONArray("data") ?: JSONArray()
+                        else -> JSONArray()
+                    }
                 }
+            } catch (_: Throwable) {
+                return out
             }
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
@@ -444,32 +451,41 @@ class StalkerPortalClient(
             seasonIdContext: String = ""
         ): StalkerPageResult {
             val trimmed = jsonText.trim()
-            if (!trimmed.startsWith("{")) {
+            if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) {
                 return StalkerPageResult(emptyList(), 0, 1, false)
             }
-            val root = JSONObject(trimmed)
-            val jsAny = root.opt("js")
             val arr: JSONArray
             var totalItems = 0
             var maxPageItems = 14
             var curPage = 1
 
-            when (jsAny) {
-                is JSONObject -> {
-                    arr = jsAny.optJSONArray("data") ?: JSONArray()
-                    totalItems = optIntSafe(jsAny, "total_items").takeIf { it > 0 } ?: arr.length()
-                    maxPageItems = optIntSafe(jsAny, "max_page_items").takeIf { it > 0 }
-                        ?: if (arr.length() > 0) arr.length() else 14
-                    curPage = optIntSafe(jsAny, "cur_page").takeIf { it > 0 } ?: 1
-                }
-                is JSONArray -> {
-                    arr = jsAny
+            try {
+                if (trimmed.startsWith("[")) {
+                    arr = JSONArray(trimmed)
                     totalItems = arr.length()
                     maxPageItems = arr.length().coerceAtLeast(14)
+                } else {
+                    val root = JSONObject(trimmed)
+                    when (val jsAny = root.opt("js")) {
+                        is JSONObject -> {
+                            arr = jsAny.optJSONArray("data") ?: JSONArray()
+                            totalItems = optIntSafe(jsAny, "total_items").takeIf { it > 0 } ?: arr.length()
+                            maxPageItems = optIntSafe(jsAny, "max_page_items").takeIf { it > 0 }
+                                ?: if (arr.length() > 0) arr.length() else 14
+                            curPage = optIntSafe(jsAny, "cur_page").takeIf { it > 0 } ?: 1
+                        }
+                        is JSONArray -> {
+                            arr = jsAny
+                            totalItems = arr.length()
+                            maxPageItems = arr.length().coerceAtLeast(14)
+                        }
+                        else -> {
+                            return StalkerPageResult(emptyList(), 0, 1, false)
+                        }
+                    }
                 }
-                else -> {
-                    return StalkerPageResult(emptyList(), 0, 1, false)
-                }
+            } catch (_: Throwable) {
+                return StalkerPageResult(emptyList(), 0, 1, false)
             }
 
             val cleanFallbackCmd = if (fallbackParentCmd.equals("null", ignoreCase = true)) "" else fallbackParentCmd
@@ -561,6 +577,7 @@ class StalkerPortalClient(
                         isEpisodeFlag || inSpecificSeason -> StalkerItemKind.EPISODE
                         movieIdContext.isNotBlank() -> {
                             val looksPlayable = hasNestedCmds ||
+                                hasFilesFlag ||
                                 episodeNum > 0 ||
                                 cmd.contains("/media/", ignoreCase = true) ||
                                 hasPlayableScheme(cmd) ||
@@ -685,6 +702,7 @@ class StalkerPortalClient(
                 .trim()
                 .removePrefix(".")
                 .lowercase()
+            if (first in setOf("null", "undefined", "false", "none", "auto")) return ""
             return if (first.length in 2..6 && first.all { it in 'a'..'z' || it in '0'..'9' }) first else ""
         }
 
@@ -738,7 +756,8 @@ class StalkerPortalClient(
             mediaType: StalkerMediaType,
             fallbackStreamId: String = "",
             fallbackExtension: String = "",
-            tokenFromJson: String = ""
+            tokenFromJson: String = "",
+            preferLiveM3u8: Boolean = false
         ): String {
             if (!isPlayPhpEndpoint(url)) return url
             val qIdx = url.indexOf('?')
@@ -776,15 +795,18 @@ class StalkerPortalClient(
             val isLivePlay = lowerBase.contains("/play/live.php") || mediaType == StalkerMediaType.ITV
             if (isLivePlay) {
                 val curExt = queryMap["extension"]?.lowercase().orEmpty()
-                if (curExt.isBlank() || curExt == "m3u8" || curExt == "hls") {
-                    queryMap["extension"] = "ts"
+                if (curExt.isBlank() || curExt == "null" || curExt == "undefined" || curExt == "hls" || (curExt == "m3u8" && !preferLiveM3u8)) {
+                    queryMap["extension"] = if (preferLiveM3u8) "m3u8" else "ts"
+                } else if (curExt == "ts" && preferLiveM3u8) {
+                    queryMap["extension"] = "m3u8"
                 }
             } else {
                 val curStream = queryMap["stream"].orEmpty()
                 val streamHasExt = Regex("""\.[a-zA-Z0-9]{2,5}$""").containsMatchIn(curStream)
-                if (queryMap.containsKey("extension") && queryMap["extension"].isNullOrBlank()) {
+                val curExtNorm = normalizeExtension(queryMap["extension"].orEmpty())
+                if (queryMap.containsKey("extension") && curExtNorm.isBlank()) {
                     queryMap["extension"] = normalizeExtension(fallbackExtension).ifBlank { "mp4" }
-                } else if (!queryMap.containsKey("extension") && !streamHasExt && fallbackExtension.isNotBlank()) {
+                } else if (!queryMap.containsKey("extension") && !streamHasExt && normalizeExtension(fallbackExtension).isNotBlank()) {
                     queryMap["extension"] = normalizeExtension(fallbackExtension)
                 }
             }
@@ -1360,6 +1382,7 @@ class StalkerPortalClient(
         val resolvedStreamId = item.streamId.ifBlank {
             extractStreamIdFromText(effectiveCmd)
                 .ifBlank { extractStreamIdFromText(item.id) }
+                .ifBlank { extractStreamIdFromText(item.movieId) }
                 .ifBlank { if (!item.id.startsWith("row_") && !item.id.contains("_ep_")) item.id else "" }
         }
         val resolvedExt = item.containerExtension.ifBlank { extractExtensionFromText(effectiveCmd) }
@@ -1525,10 +1548,13 @@ class StalkerPortalClient(
         val (updatedAfterLookup, fileItems) = fetchVodOrEpisodeFileItems(current, item, origin, onSessionUpdated)
         current = updatedAfterLookup
         if (fileItems.isNotEmpty()) {
+            val playableFiles = fileItems.filter { it.kind != StalkerItemKind.FOLDER }.ifEmpty { fileItems }
             val chosen = if (item.seriesNumber > 0) {
-                fileItems.firstOrNull { it.seriesNumber == item.seriesNumber } ?: fileItems.first()
+                playableFiles.firstOrNull { it.seriesNumber == item.seriesNumber }
+                    ?: playableFiles.getOrNull(item.seriesNumber - 1)
+                    ?: playableFiles.first()
             } else {
-                fileItems.first()
+                playableFiles.first()
             }
 
             val chosenStreamId = chosen.streamId.ifBlank {
@@ -1544,10 +1570,13 @@ class StalkerPortalClient(
                 val cleaned = cleanCommandPrefix(chosen.cmd)
                 if (cleaned.isNotBlank()) fileCmds.add(cleaned)
             }
-            if (chosen.id.isNotBlank() && !chosen.id.startsWith("row_")) {
+            if (chosen.id.isNotBlank() && !chosen.id.startsWith("row_") && !chosen.id.contains("_ep_")) {
                 fileCmds.add("/media/file_${chosen.id}.mpg")
                 fileCmds.add("/media/${chosen.id}.mpg")
                 fileCmds.add("ffrt http://localhost/movie/${chosen.id}")
+                if (item.mediaType == StalkerMediaType.SERIES || item.kind == StalkerItemKind.EPISODE) {
+                    fileCmds.add("ffrt http://localhost/series/${chosen.id}")
+                }
                 fileCmds.add(chosen.id)
             }
 
@@ -1596,14 +1625,21 @@ class StalkerPortalClient(
 
         // Fallback /media/<id>.mpg & XUI movie/series candidates
         val mediaIdCandidates = LinkedHashSet<String>()
+        val isSeriesItem = item.mediaType == StalkerMediaType.SERIES || item.kind == StalkerItemKind.EPISODE
         if (item.id.isNotBlank() && !item.id.startsWith("row_") && !item.id.contains("_ep_")) {
             mediaIdCandidates.add("/media/file_${item.id}.mpg")
             mediaIdCandidates.add("/media/${item.id}.mpg")
             mediaIdCandidates.add("ffrt http://localhost/movie/${item.id}")
+            if (isSeriesItem) {
+                mediaIdCandidates.add("ffrt http://localhost/series/${item.id}")
+            }
         }
-        if (item.movieId.isNotBlank() && item.movieId != item.id && !item.movieId.startsWith("row_")) {
+        if (item.movieId.isNotBlank() && item.movieId != item.id && !item.movieId.startsWith("row_") && !item.movieId.contains("_ep_")) {
             mediaIdCandidates.add("/media/file_${item.movieId}.mpg")
             mediaIdCandidates.add("/media/${item.movieId}.mpg")
+            if (isSeriesItem) {
+                mediaIdCandidates.add("ffrt http://localhost/series/${item.movieId}")
+            }
         }
         for (cand in mediaIdCandidates) {
             for (typeTry in listOf("vod", "series")) {
@@ -1693,7 +1729,21 @@ class StalkerPortalClient(
         httpClient.newCall(reqBuilder.build()).execute().use { resp ->
             storeCookiesFromResponse(baseUrl, resp.headers)
             storeCookiesFromResponse(resp.request.url.toString(), resp.headers)
-            val body = resp.body?.string().orEmpty()
+            val respBody = resp.body
+            val body = if (respBody != null) {
+                val maxBytes = 32 * 1024 * 1024
+                val source = respBody.source()
+                val buf = okio.Buffer()
+                var total = 0L
+                while (total < maxBytes) {
+                    val read = source.read(buf, (maxBytes - total).coerceAtMost(65_536L))
+                    if (read == -1L) break
+                    total += read
+                }
+                buf.readUtf8()
+            } else {
+                ""
+            }
             if (!resp.isSuccessful && body.isBlank()) {
                 throw IllegalStateException("HTTP ${resp.code}")
             }

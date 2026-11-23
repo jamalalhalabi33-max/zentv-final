@@ -56,7 +56,8 @@ class StalkerController(
         title: String,
         itemId: String,
         pos: Int,
-        fromFavorites: Boolean
+        fromFavorites: Boolean,
+        isVod: Boolean
     ) -> Unit
 ) {
 
@@ -774,7 +775,10 @@ class StalkerController(
                     return@launch
                 }
                 val headers = StalkerPortalClient.buildStreamPlaybackHeaders(updatedPortal, streamUrl)
-                onLaunchPlayback(streamUrl, headers, item.name, item.id, position, fromFavorites)
+                val isVod = item.kind == StalkerItemKind.MOVIE ||
+                    item.kind == StalkerItemKind.EPISODE ||
+                    item.mediaType != StalkerMediaType.ITV
+                onLaunchPlayback(streamUrl, headers, item.name, item.id, position, fromFavorites, isVod)
             } catch (e: Throwable) {
                 if (e is CancellationException) throw e
                 progressLoading.visibility = View.GONE

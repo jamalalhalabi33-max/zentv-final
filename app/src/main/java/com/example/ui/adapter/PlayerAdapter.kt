@@ -5,32 +5,66 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.ImageView
 import android.widget.TextView
+import androidx.core.content.ContextCompat
 import androidx.recyclerview.widget.RecyclerView
 import com.example.R
 import com.example.data.model.VideoPlayerApp
 import com.example.ui.util.FocusUtils
 
+sealed class PlayerListRow {
+    data class PlayerOption(val app: VideoPlayerApp) : PlayerListRow()
+    data class LiveM3u8Setting(val enabled: Boolean) : PlayerListRow()
+}
+
 class PlayerAdapter(
-    private val onPlayerSelected: (VideoPlayerApp) -> Unit
-) : RecyclerView.Adapter<PlayerAdapter.PlayerViewHolder>() {
+    private val onPlayerSelected: (VideoPlayerApp) -> Unit,
+    private val onLiveM3u8Toggled: (Boolean) -> Unit = {}
+) : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
 
-    private val items = mutableListOf<VideoPlayerApp>()
+    private val items = mutableListOf<PlayerListRow>()
     private var selectedPackage: String? = null
+    private var liveM3u8Enabled: Boolean = false
 
-    fun submitData(newList: List<VideoPlayerApp>, currentPrefPackage: String?) {
+    companion object {
+        private const val VIEW_TYPE_PLAYER = 0
+        private const val VIEW_TYPE_SETTING_M3U8 = 1
+    }
+
+    fun submitData(
+        newList: List<VideoPlayerApp>,
+        currentPrefPackage: String?,
+        liveM3u8Enabled: Boolean = false
+    ) {
         items.clear()
-        items.addAll(newList)
+        for (app in newList) {
+            items.add(PlayerListRow.PlayerOption(app))
+        }
+        items.add(PlayerListRow.LiveM3u8Setting(liveM3u8Enabled))
         selectedPackage = currentPrefPackage
+        this.liveM3u8Enabled = liveM3u8Enabled
         notifyDataSetChanged()
     }
 
-    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): PlayerViewHolder {
-        val view = LayoutInflater.from(parent.context).inflate(R.layout.item_player_row, parent, false)
-        return PlayerViewHolder(view)
+    override fun getItemViewType(position: Int): Int {
+        return when (items[position]) {
+            is PlayerListRow.PlayerOption -> VIEW_TYPE_PLAYER
+            is PlayerListRow.LiveM3u8Setting -> VIEW_TYPE_SETTING_M3U8
+        }
     }
 
-    override fun onBindViewHolder(holder: PlayerViewHolder, position: Int) {
-        holder.bind(items[position])
+    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder {
+        val view = LayoutInflater.from(parent.context).inflate(R.layout.item_player_row, parent, false)
+        return when (viewType) {
+            VIEW_TYPE_SETTING_M3U8 -> SettingToggleViewHolder(view)
+            else -> PlayerViewHolder(view)
+        }
+    }
+
+    override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
+        when (val row = items[position]) {
+            is PlayerListRow.PlayerOption -> (holder as PlayerViewHolder).bind(row.app)
+            is PlayerListRow.LiveM3u8Setting -> (holder as SettingToggleViewHolder).bind(liveM3u8Enabled)
+        }
     }
 
     override fun getItemCount(): Int = items.size
@@ -66,12 +100,57 @@ class PlayerAdapter(
                 player.packageName == selectedPackage
             }
 
+            tvSelected.text = "ACTIVE"
+            tvSelected.setBackgroundResource(R.drawable.bg_badge)
+            tvSelected.setTextColor(ContextCompat.getColor(itemView.context, R.color.zen_gold))
             tvSelected.visibility = if (isSelected) View.VISIBLE else View.GONE
 
             itemView.setOnClickListener {
                 selectedPackage = if (player.isSystemDefault) null else player.packageName
                 notifyDataSetChanged()
                 onPlayerSelected(player)
+            }
+        }
+    }
+
+    inner class SettingToggleViewHolder(itemView: View) : RecyclerView.ViewHolder(itemView) {
+        private val ivIcon: ImageView = itemView.findViewById(R.id.iv_player_icon)
+        private val tvName: TextView = itemView.findViewById(R.id.tv_player_name)
+        private val tvPkg: TextView = itemView.findViewById(R.id.tv_player_pkg)
+        private val tvBadge: TextView = itemView.findViewById(R.id.tv_player_selected)
+
+        init {
+            FocusUtils.applyFocusHighlight(itemView, scale = 1.0f, elevationDp = 0f)
+            FocusUtils.applyPressFeedback(itemView)
+        }
+
+        fun bind(enabled: Boolean) {
+            val ctx = itemView.context
+            ivIcon.setImageResource(R.drawable.ic_stalker_live)
+            tvName.text = ctx.getString(R.string.setting_live_m3u8_title)
+            tvPkg.text = ctx.getString(R.string.setting_live_m3u8_desc)
+            tvBadge.visibility = View.VISIBLE
+            if (enabled) {
+                tvBadge.text = "ON"
+                tvBadge.setBackgroundResource(R.drawable.bg_badge_gold)
+                tvBadge.setTextColor(0xFF121212.toInt())
+            } else {
+                tvBadge.text = "OFF"
+                tvBadge.setBackgroundResource(R.drawable.bg_badge)
+                tvBadge.setTextColor(ContextCompat.getColor(ctx, R.color.zen_text_secondary))
+            }
+
+            itemView.setOnClickListener {
+                val newState = !liveM3u8Enabled
+                liveM3u8Enabled = newState
+                val pos = bindingAdapterPosition
+                if (pos != RecyclerView.NO_POSITION) {
+                    items[pos] = PlayerListRow.LiveM3u8Setting(newState)
+                    notifyItemChanged(pos)
+                } else {
+                    notifyDataSetChanged()
+                }
+                onLiveM3u8Toggled(newState)
             }
         }
     }

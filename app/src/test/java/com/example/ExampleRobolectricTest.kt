@@ -895,4 +895,133 @@ class ExampleRobolectricTest {
             server.close()
         }
     }
+
+    @Test
+    fun `movies and shows card uses fitCenter for uncut posters`() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val card = android.view.LayoutInflater.from(context).inflate(R.layout.item_stalker_media_card, null)
+        val poster = card.findViewById<android.widget.ImageView>(R.id.iv_media_poster)
+        assertEquals(android.widget.ImageView.ScaleType.FIT_CENTER, poster.scaleType)
+    }
+
+    @Test
+    fun `live tv extension=m3u8 switch converts extension=ts only on Live TV and ZeroStreamEngine sets HLS mime`() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val sm = com.example.data.settings.SettingsManager(context)
+        sm.setPreferredPlayer(sm.getInstalledVideoPlayers().first { it.isBuiltIn })
+
+        val liveTsUrl = "http://main.light-ott.net:80/play/live.php?mac=A0:BB:3E:02:40:2B&stream=1141382&extension=ts&play_token=i6n5CjcEVj"
+        val nonTsLiveUrl = "http://cdn.example.tv/live/stream_99.ts"
+        val vodTsParamUrl = "http://main.light-ott.net:80/play/movie.php?mac=A0:BB:3E:02:40:2B&stream=555&extension=ts&play_token=vodTok"
+
+        // Default OFF keeps extension=ts
+        sm.setLiveM3u8Enabled(false)
+        assertFalse(sm.isLiveM3u8Enabled())
+        assertEquals(liveTsUrl, sm.buildStreamIntent(liveTsUrl, isVod = false)?.dataString)
+
+        // Toggled ON replaces extension=ts -> extension=m3u8 on Live TV only
+        sm.setLiveM3u8Enabled(true)
+        assertTrue(sm.isLiveM3u8Enabled())
+        val convertedLive = sm.buildStreamIntent(liveTsUrl, isVod = false)?.dataString
+        assertEquals(
+            "http://main.light-ott.net:80/play/live.php?mac=A0:BB:3E:02:40:2B&stream=1141382&extension=m3u8&play_token=i6n5CjcEVj",
+            convertedLive
+        )
+        // Live stream without extension=ts stays untouched
+        assertEquals(nonTsLiveUrl, sm.buildStreamIntent(nonTsLiveUrl, isVod = false)?.dataString)
+        // VOD movie/show never converts to m3u8
+        assertEquals(vodTsParamUrl, sm.buildStreamIntent(vodTsParamUrl, isVod = true)?.dataString)
+
+        // ZeroStreamEngine recognizes query extension=m3u8 as HLS
+        val engine = com.example.player.ZeroStreamEngine(
+            context = context,
+            settings = com.example.settings.SettingsManager(context).getSettings()
+        )
+        val hlsMediaItem = engine.buildMediaItem(android.net.Uri.parse(convertedLive!!))
+        assertEquals(
+            androidx.media3.common.MimeTypes.APPLICATION_M3U8,
+            hlsMediaItem.localConfiguration?.mimeType
+        )
+    }
+
+    @Test
+    fun `stalker parser recovers safely from malformed json, null ext, has_files episodes, and base64 src`() {
+        val emptyCorrupt = com.example.data.stalker.StalkerPortalClient.parseOrderedListJson(
+            jsonText = "{corrupt_not_json",
+            portalId = "p1",
+            portalOrigin = "http://portal.tv",
+            mediaType = com.example.data.stalker.StalkerMediaType.VOD,
+            categoryId = "*"
+        )
+        assertTrue(emptyCorrupt.items.isEmpty())
+
+        val seriesEpJson = """
+            {"js":{"data":[
+                {"id":"ep_88","name":"Pilot","has_files":1,"cmd":"","series":[]}
+            ]}}
+        """.trimIndent()
+        val parsedEp = com.example.data.stalker.StalkerPortalClient.parseOrderedListJson(
+            jsonText = seriesEpJson,
+            portalId = "p1",
+            portalOrigin = "http://portal.tv",
+            mediaType = com.example.data.stalker.StalkerMediaType.SERIES,
+            categoryId = "2",
+            movieIdContext = "show_50",
+            seasonIdContext = "0"
+        )
+        assertEquals(1, parsedEp.items.size)
+        assertEquals(com.example.data.stalker.StalkerItemKind.EPISODE, parsedEp.items[0].kind)
+
+        val srcJson = """{"src":"http://cdn.tv/vod/sample.mkv"}"""
+        val encodedSrc = android.util.Base64.encodeToString(srcJson.toByteArray(), android.util.Base64.NO_WRAP)
+        assertEquals(
+            "http://cdn.tv/vod/sample.mkv",
+            com.example.data.stalker.StalkerPortalClient.tryDecodeBase64Command(encodedSrc)
+        )
+
+        val repairedVod = com.example.data.stalker.StalkerPortalClient.repairPlayEndpointUrl(
+            url = "http://portal.tv/play/movie.php?mac=AA:BB:CC:DD:EE:FF&stream=77&extension=null&play_token=t1",
+            macAddress = "AA:BB:CC:DD:EE:FF",
+            mediaType = com.example.data.stalker.StalkerMediaType.VOD,
+            fallbackStreamId = "77",
+            fallbackExtension = "mkv"
+        )
+        assertTrue(repairedVod.contains("extension=mkv"))
+    }
+
+    @Test
+    fun `PlayerActivity uses Media3 PlayerView controls on VOD and raw zero-UI surface on Live TV`() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+
+        val vodIntent = android.content.Intent(context, com.example.player.PlayerActivity::class.java).apply {
+            data = android.net.Uri.parse("http://cdn.example.com/movie.mp4")
+            putExtra(com.example.player.PlayerActivity.EXTRA_IS_VOD, true)
+            putExtra(com.example.player.PlayerActivity.EXTRA_TITLE, "Inception")
+        }
+        val vodController = org.robolectric.Robolectric.buildActivity(
+            com.example.player.PlayerActivity::class.java,
+            vodIntent
+        ).setup()
+        val vodActivity = vodController.get()
+        val playerView = vodActivity.findViewById<androidx.media3.ui.PlayerView>(R.id.vod_player_view)
+        assertNotNull("Movies & Shows must attach Media3 PlayerView controls", playerView)
+        assertTrue(playerView.useController)
+        assertNotNull(playerView.player)
+        vodController.pause().stop().destroy()
+
+        val liveIntent = android.content.Intent(context, com.example.player.PlayerActivity::class.java).apply {
+            data = android.net.Uri.parse("http://cdn.example.com/live/123.ts")
+            putExtra(com.example.player.PlayerActivity.EXTRA_IS_VOD, false)
+        }
+        val liveController = org.robolectric.Robolectric.buildActivity(
+            com.example.player.PlayerActivity::class.java,
+            liveIntent
+        ).setup()
+        val liveActivity = liveController.get()
+        assertNull(
+            "Live TV must keep zero-UI raw surface without PlayerView overlay",
+            liveActivity.findViewById<android.view.View>(R.id.vod_player_view)
+        )
+        liveController.pause().stop().destroy()
+    }
 }

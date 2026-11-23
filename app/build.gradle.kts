@@ -97,6 +97,7 @@ dependencies {
   implementation(libs.androidx.media3.exoplayer.dash)
   implementation(libs.androidx.media3.exoplayer.rtsp)
   implementation(libs.androidx.media3.datasource.okhttp)
+  implementation(libs.androidx.media3.ui)
   testImplementation(libs.androidx.core)
   testImplementation(libs.androidx.junit)
   testImplementation(libs.junit)

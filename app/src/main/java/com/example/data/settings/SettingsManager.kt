@@ -18,7 +18,10 @@ class SettingsManager(private val context: Context) {
         private const val KEY_PLAYER_PACKAGE = "preferred_player_package"
         private const val KEY_PLAYER_ACTIVITY = "preferred_player_activity"
         private const val KEY_PLAYER_LABEL = "preferred_player_label"
+        private const val KEY_LIVE_M3U8_ENABLED = "live_tv_use_m3u8"
         const val PACKAGE_BUILT_IN = "zentv_built_in_player"
+
+        private val EXT_TS_REGEX = Regex("""([?&])extension=ts(?=&|$|#)""", RegexOption.IGNORE_CASE)
 
         private val KNOWN_TV_PLAYERS = listOf(
             "org.videolan.vlc",
@@ -35,6 +38,18 @@ class SettingsManager(private val context: Context) {
     fun getPreferredPlayerActivity(): String? = prefs.getString(KEY_PLAYER_ACTIVITY, null)
     fun getPreferredPlayerLabel(): String? = prefs.getString(KEY_PLAYER_LABEL, null)
     fun isBuiltInPlayerSelected(): Boolean = getPreferredPlayerPackage() == PACKAGE_BUILT_IN
+    fun isLiveM3u8Enabled(): Boolean = prefs.getBoolean(KEY_LIVE_M3U8_ENABLED, false)
+
+    fun setLiveM3u8Enabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_LIVE_M3U8_ENABLED, enabled).apply()
+    }
+
+    fun applyLiveM3u8Preference(url: String, isVod: Boolean): String {
+        if (isVod || !isLiveM3u8Enabled()) return url
+        return EXT_TS_REGEX.replace(url) { match ->
+            "${match.groupValues[1]}extension=m3u8"
+        }
+    }
 
     fun setPreferredPlayer(player: VideoPlayerApp) {
         if (player.isSystemDefault) {
@@ -140,12 +155,15 @@ class SettingsManager(private val context: Context) {
     fun buildStreamIntent(
         streamUrl: String,
         forceNewTask: Boolean = true,
-        headers: Map<String, String> = emptyMap()
+        headers: Map<String, String> = emptyMap(),
+        isVod: Boolean = false,
+        streamTitle: String? = null
     ): Intent? {
         val cleanUrl = streamUrl.replace("\r", "").replace("\n", "").trim().replace(" ", "%20")
         if (cleanUrl.isEmpty()) return null
+        val effectiveUrl = applyLiveM3u8Preference(cleanUrl, isVod)
         val uri = try {
-            Uri.parse(cleanUrl)
+            Uri.parse(effectiveUrl)
         } catch (_: Exception) {
             return null
         }
@@ -166,6 +184,10 @@ class SettingsManager(private val context: Context) {
                 data = uri
                 if (forceNewTask || context !is android.app.Activity) {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                putExtra(com.example.player.PlayerActivity.EXTRA_IS_VOD, isVod)
+                if (!streamTitle.isNullOrBlank()) {
+                    putExtra(com.example.player.PlayerActivity.EXTRA_TITLE, streamTitle)
                 }
                 for ((key, value) in cleanHeaders) {
                     putExtra("header_$key", value)

@@ -729,7 +729,7 @@ class MainActivity : FragmentActivity() {
         rvFavorites.itemAnimator = null
 
         rvPlayers.layoutManager = TvLinearLayoutManager(this, sidebarProvider)
-        rvPlayers.setHasFixedSize(true)
+        rvPlayers.setHasFixedSize(false)
         rvPlayers.itemAnimator = null
 
         stalkerController = StalkerController(
@@ -761,8 +761,8 @@ class MainActivity : FragmentActivity() {
             },
             onReturnToFavorites = { selectTab(1) },
             onFavoritesDirty = { favoritesDirty = true },
-            onLaunchPlayback = { streamUrl, headers, title, itemId, pos, fromFav ->
-                playStalkerStream(streamUrl, headers, title, itemId, pos, fromFav)
+            onLaunchPlayback = { streamUrl, headers, title, itemId, pos, fromFav, isVod ->
+                playStalkerStream(streamUrl, headers, title, itemId, pos, fromFav, isVod)
             }
         )
 
@@ -885,10 +885,17 @@ class MainActivity : FragmentActivity() {
         )
         rvFavorites.adapter = favoritesAdapter
 
-        playerAdapter = PlayerAdapter { selectedPlayer ->
-            settingsManager.setPreferredPlayer(selectedPlayer)
-            Toast.makeText(this, "${selectedPlayer.label} selected", Toast.LENGTH_SHORT).show()
-        }
+        playerAdapter = PlayerAdapter(
+            onPlayerSelected = { selectedPlayer ->
+                settingsManager.setPreferredPlayer(selectedPlayer)
+                Toast.makeText(this, "${selectedPlayer.label} selected", Toast.LENGTH_SHORT).show()
+            },
+            onLiveM3u8Toggled = { enabled ->
+                settingsManager.setLiveM3u8Enabled(enabled)
+                val msg = if (enabled) "Live TV HLS (.m3u8) enabled" else "Live TV HLS (.m3u8) disabled"
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+            }
+        )
         rvPlayers.adapter = playerAdapter
     }
 
@@ -1864,7 +1871,7 @@ class MainActivity : FragmentActivity() {
             cachedPlayersList = it
         }
         val currentPref = settingsManager.getPreferredPlayerPackage()
-        playerAdapter.submitData(players, currentPref)
+        playerAdapter.submitData(players, currentPref, settingsManager.isLiveM3u8Enabled())
         if (focusGrid) {
             rvPlayers.requestFocus()
         }
@@ -1874,7 +1881,12 @@ class MainActivity : FragmentActivity() {
     // STREAM PLAYBACK & RETURN RESTORATION
     // ==========================================
     private fun playChannel(channel: Channel) {
-        val intent = settingsManager.buildStreamIntent(channel.streamUrl, forceNewTask = true)
+        val intent = settingsManager.buildStreamIntent(
+            streamUrl = channel.streamUrl,
+            forceNewTask = true,
+            isVod = false,
+            streamTitle = channel.name
+        )
         if (intent == null) {
             Toast.makeText(this, R.string.error_playback, Toast.LENGTH_LONG).show()
             return
@@ -1901,12 +1913,15 @@ class MainActivity : FragmentActivity() {
         title: String,
         itemId: String,
         position: Int,
-        fromFavorites: Boolean
+        fromFavorites: Boolean,
+        isVod: Boolean
     ) {
         val intent = settingsManager.buildStreamIntent(
             streamUrl = streamUrl,
             forceNewTask = true,
-            headers = headers
+            headers = headers,
+            isVod = isVod,
+            streamTitle = title
         )
         if (intent == null) {
             Toast.makeText(this, R.string.error_playback, Toast.LENGTH_LONG).show()

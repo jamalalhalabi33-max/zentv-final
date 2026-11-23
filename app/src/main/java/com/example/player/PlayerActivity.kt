@@ -28,6 +28,8 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.ui.PlayerView
+import com.example.R
 import com.example.settings.PlayerSettings
 import com.example.settings.SettingsManager
 import org.json.JSONObject
@@ -43,8 +45,10 @@ class PlayerActivity : ComponentActivity() {
 
     private var rawSurfaceView: SurfaceView? = null
     private var rawTextureView: TextureView? = null
+    private var vodPlayerView: PlayerView? = null
     private var rootContainer: FrameLayout? = null
 
+    private var isVodPlayback = false
     private var currentVideoWidth = 0
     private var currentVideoHeight = 0
 
@@ -64,7 +68,7 @@ class PlayerActivity : ComponentActivity() {
             }
         }
 
-        // Pure black container with zero UI controls and zero touch/click listeners
+        // Pure black container; Live TV uses raw un-decorated surface, VOD inflates lightweight Media3 PlayerView
         val container = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
             layoutParams = ViewGroup.LayoutParams(
@@ -90,6 +94,7 @@ class PlayerActivity : ComponentActivity() {
     private fun startPlaybackFromIntent(targetIntent: Intent?) {
         val streamUri = extractStreamUri(targetIntent)
         val headers = extractHeaders(targetIntent)
+        isVodPlayback = targetIntent?.getBooleanExtra(EXTRA_IS_VOD, false) ?: false
 
         if (streamUri == null) {
             Log.e(tag, "No playable stream URI found in intent: $targetIntent")
@@ -98,11 +103,12 @@ class PlayerActivity : ComponentActivity() {
             return
         }
 
-        Log.d(tag, "Launching 0ms Engine for stream: $streamUri")
+        Log.d(tag, "Launching Engine (vod=$isVodPlayback) for stream: $streamUri")
 
         try {
-            // Release any prior engine cleanly before creating new one (important for singleTask channel switch)
+            // Release any prior engine cleanly before creating new one (important for singleTask switch)
             streamEngine?.let { prior ->
+                vodPlayerView?.player = null
                 rawSurfaceView?.let { prior.player?.clearVideoSurfaceView(it) }
                 rawTextureView?.let { prior.player?.clearVideoTextureView(it) }
                 prior.release()
@@ -110,13 +116,49 @@ class PlayerActivity : ComponentActivity() {
 
             val container = rootContainer ?: return
             container.removeAllViews()
+            vodPlayerView = null
             rawSurfaceView = null
             rawTextureView = null
 
-            streamEngine = ZeroStreamEngine(this, settings, headers)
+            streamEngine = ZeroStreamEngine(
+                context = this,
+                settings = settings,
+                extraHeaders = headers,
+                isVodContent = isVodPlayback,
+                onVodFatalError = { errMsg ->
+                    if (!isFinishing && !isDestroyed) {
+                        Toast.makeText(
+                            this,
+                            "${getString(R.string.vod_error_playback)}: $errMsg",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            )
             val exoPlayer = streamEngine!!.initPlayer()
 
-            if (settings.useSurfaceView) {
+            if (isVodPlayback) {
+                val layoutRes = if (settings.useSurfaceView) {
+                    R.layout.view_vod_player_surface
+                } else {
+                    R.layout.view_vod_player_texture
+                }
+                val pv = layoutInflater.inflate(layoutRes, container, false) as PlayerView
+                pv.controllerAutoShow = true
+                pv.controllerShowTimeoutMs = 4500
+                pv.setShowRewindButton(true)
+                pv.setShowFastForwardButton(true)
+                pv.setShowSubtitleButton(true)
+                pv.setShowNextButton(false)
+                pv.setShowPreviousButton(false)
+                pv.setShowShuffleButton(false)
+                pv.setShowVrButton(false)
+                pv.setKeepContentOnPlayerReset(true)
+                pv.player = exoPlayer
+                vodPlayerView = pv
+                container.addView(pv)
+                pv.requestFocus()
+            } else if (settings.useSurfaceView) {
                 val surfaceView = SurfaceView(this).apply {
                     layoutParams = FrameLayout.LayoutParams(
                         FrameLayout.LayoutParams.MATCH_PARENT,
@@ -127,8 +169,9 @@ class PlayerActivity : ComponentActivity() {
                     holder.setKeepScreenOn(true)
                     holder.addCallback(object : SurfaceHolder.Callback {
                         override fun surfaceCreated(holder: SurfaceHolder) {
-                            if (settings.autoFrameRate && exoPlayer.videoFormat != null) {
-                                afrHelper?.applyFrameRate(exoPlayer.videoFormat!!.frameRate, holder.surface)
+                            val fps = exoPlayer.videoFormat?.frameRate ?: 0f
+                            if (settings.autoFrameRate && fps > 0f) {
+                                afrHelper?.applyFrameRate(fps, holder.surface)
                             }
                         }
 
@@ -159,15 +202,18 @@ class PlayerActivity : ComponentActivity() {
                     if (videoSize.width > 0 && videoSize.height > 0) {
                         currentVideoWidth = videoSize.width
                         currentVideoHeight = videoSize.height
-                        adjustAspectRatio(
-                            videoSize.width,
-                            videoSize.height,
-                            videoSize.pixelWidthHeightRatio
-                        )
+                        if (!isVodPlayback) {
+                            adjustAspectRatio(
+                                videoSize.width,
+                                videoSize.height,
+                                videoSize.pixelWidthHeightRatio
+                            )
+                        }
 
-                        if (settings.autoFrameRate && exoPlayer.videoFormat != null) {
+                        val fps = exoPlayer.videoFormat?.frameRate ?: 0f
+                        if (settings.autoFrameRate && fps > 0f) {
                             val surface = rawSurfaceView?.holder?.surface
-                            afrHelper?.applyFrameRate(exoPlayer.videoFormat!!.frameRate, surface)
+                            afrHelper?.applyFrameRate(fps, surface)
                         }
                     }
                 }
@@ -260,7 +306,56 @@ class PlayerActivity : ComponentActivity() {
         }
     }
 
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val pv = vodPlayerView
+        if (isVodPlayback && pv != null) {
+            if (event.keyCode == KeyEvent.KEYCODE_BACK || event.keyCode == KeyEvent.KEYCODE_ESCAPE) {
+                if (event.action == KeyEvent.ACTION_UP) {
+                    if (pv.isControllerFullyVisible) {
+                        pv.hideController()
+                    } else {
+                        finish()
+                    }
+                }
+                return true
+            }
+            if (pv.dispatchKeyEvent(event)) {
+                return true
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (isVodPlayback) {
+            when (keyCode) {
+                KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_ESCAPE -> {
+                    val pv = vodPlayerView
+                    if (pv != null && pv.isControllerFullyVisible) {
+                        pv.hideController()
+                    } else {
+                        finish()
+                    }
+                    return true
+                }
+                KeyEvent.KEYCODE_MEDIA_REWIND -> {
+                    if (streamEngine?.canSafelySeek() == true) {
+                        streamEngine?.seekSafely(-10_000L)
+                        vodPlayerView?.showController()
+                    }
+                    return true
+                }
+                KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
+                    if (streamEngine?.canSafelySeek() == true) {
+                        streamEngine?.seekSafely(10_000L)
+                        vodPlayerView?.showController()
+                    }
+                    return true
+                }
+            }
+            return super.onKeyDown(keyCode, event)
+        }
+
         when (keyCode) {
             KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_ESCAPE -> {
                 finish()
@@ -272,7 +367,7 @@ class PlayerActivity : ComponentActivity() {
             KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
             KeyEvent.KEYCODE_MEDIA_PAUSE,
             KeyEvent.KEYCODE_MEDIA_PLAY -> {
-                // Nothing pauses playback
+                // Nothing pauses Live TV playback
                 streamEngine?.player?.play()
                 return true
             }
@@ -332,6 +427,8 @@ class PlayerActivity : ComponentActivity() {
         } catch (e: Exception) {
             Log.w(tag, "Error restoring AFR: ${e.message}")
         }
+        vodPlayerView?.player = null
+        vodPlayerView = null
         streamEngine?.let { engine ->
             rawSurfaceView?.let { engine.player?.clearVideoSurfaceView(it) }
             rawTextureView?.let { engine.player?.clearVideoTextureView(it) }
@@ -341,13 +438,26 @@ class PlayerActivity : ComponentActivity() {
     }
 
     companion object {
+        const val EXTRA_IS_VOD = "extra_is_vod"
+        const val EXTRA_TITLE = "extra_title"
+
         private val URL_EXTRACT_REGEX =
             Regex("""(https?|rtmps?|rtsp|mms|mmsh|udp|rtp|content|file)://[^\s"'<>]+""", RegexOption.IGNORE_CASE)
 
-        fun launch(context: Context, uri: Uri, headers: Map<String, String> = emptyMap()) {
+        fun launch(
+            context: Context,
+            uri: Uri,
+            headers: Map<String, String> = emptyMap(),
+            isVod: Boolean = false,
+            title: String? = null
+        ) {
             val intent = Intent(context, PlayerActivity::class.java).apply {
                 data = uri
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                putExtra(EXTRA_IS_VOD, isVod)
+                if (!title.isNullOrBlank()) {
+                    putExtra(EXTRA_TITLE, title)
+                }
                 for ((key, value) in headers) {
                     putExtra("header_$key", value)
                 }

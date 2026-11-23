@@ -3,8 +3,6 @@ package com.example.data.image
 import android.app.ActivityManager
 import android.content.ComponentCallbacks2
 import android.content.Context
-import android.graphics.Bitmap
-import android.graphics.drawable.BitmapDrawable
 import android.util.Base64
 import android.util.LruCache
 import android.widget.ImageView
@@ -20,22 +18,27 @@ import coil.fetch.SourceResult
 import coil.load
 import coil.memory.MemoryCache
 import coil.request.CachePolicy
+import coil.request.ImageRequest
 import coil.request.Options
 import coil.size.Precision
+import coil.size.Scale
 import com.example.R
+import com.example.player.FastDns
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okio.Buffer
 import java.io.File
 import java.util.concurrent.TimeUnit
 
 /**
- * Low-RAM, zero-glitch Coil image loader tuned for 1GB Amlogic TV sticks & 1M+ channel playlists:
- * - Decodes at 96x96 RGB_565/ARGB_8888 (27% smaller bitmaps than 112x112, crisp in 54dp frame)
- * - Strictly 8% max memory cache on 1GB sticks + instant release when launching video playback
- * - Negative failed-URL cache (5-minute TTL) stops broken logos from stalling scrolling
- * - Preload deduplication + synchronous MemoryCache hit eliminates wrong-logo flicker
+ * Low-RAM, high-speed Coil image loader tuned for both Android TV boxes and mobile:
+ * - FastDns (0ms IPv4-first cached DNS) + HTTP/2 + generous ConnectionPool avoids slow poster stalls
+ * - Preserves caller headers (e.g., MAG200 User-Agent) instead of overwriting them
+ * - RGB_565 decoding (50% lower bitmap RAM & faster decode, with automatic ARGB upgrade for alpha PNGs)
+ * - Negative failed-URL cache (5-minute TTL) stops broken image URLs from re-stalling scrolling
+ * - Lookahead poster prefetching via preloadPoster()
  */
 class TvImageLoader private constructor(context: Context) {
 
@@ -43,38 +46,47 @@ class TvImageLoader private constructor(context: Context) {
     private val okHttpClient: OkHttpClient
     private val isLowRamDevice: Boolean
 
-    // Small bounded negative cache so dead/404 IPTV logo hosts never re-stall fast scrolling
+    // Small bounded negative cache so dead/404 IPTV image hosts never re-stall fast scrolling
     private val failedUrlTimestamps = LruCache<String, Long>(256)
-    private val recentPreloadUrls = LruCache<String, Boolean>(128)
+    private val recentPreloadUrls = LruCache<String, Boolean>(256)
 
     init {
         val appContext = context.applicationContext
         val am = appContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         isLowRamDevice = am?.isLowRamDevice == true || (am?.memoryClass ?: 128) <= 128
-        val memoryPercent = if (isLowRamDevice) 0.08 else 0.12
+        val memoryPercent = if (isLowRamDevice) 0.10 else 0.16
 
         val dispatcher = Dispatcher().apply {
-            maxRequests = if (isLowRamDevice) 10 else 18
-            maxRequestsPerHost = 5
+            maxRequests = if (isLowRamDevice) 14 else 28
+            maxRequestsPerHost = if (isLowRamDevice) 6 else 12
         }
 
         okHttpClient = OkHttpClient.Builder()
+            .dns(FastDns)
             .dispatcher(dispatcher)
-            .connectionPool(ConnectionPool(3, 25, TimeUnit.SECONDS))
-            .connectTimeout(2000, TimeUnit.MILLISECONDS)
-            .readTimeout(3000, TimeUnit.MILLISECONDS)
-            .retryOnConnectionFailure(false)
+            .connectionPool(ConnectionPool(8, 30, TimeUnit.SECONDS))
+            .connectTimeout(3500, TimeUnit.MILLISECONDS)
+            .readTimeout(5000, TimeUnit.MILLISECONDS)
+            .retryOnConnectionFailure(true)
             .followRedirects(true)
             .followSslRedirects(true)
+            .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
             .addInterceptor { chain ->
-                val request = chain.request().newBuilder()
-                    .header(
+                val orig = chain.request()
+                val reqBuilder = orig.newBuilder()
+                if (orig.header("User-Agent") == null) {
+                    reqBuilder.header(
                         "User-Agent",
                         "Mozilla/5.0 (Linux; Android 12; Android TV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
                     )
-                    .header("Accept", "image/png,image/jpeg,image/webp,image/svg+xml,image/*,*/*;q=0.8")
-                    .build()
-                chain.proceed(request)
+                }
+                if (orig.header("Accept") == null) {
+                    reqBuilder.header(
+                        "Accept",
+                        "image/webp,image/png,image/jpeg,image/svg+xml,image/*,*/*;q=0.8"
+                    )
+                }
+                chain.proceed(reqBuilder.build())
             }
             .build()
 
@@ -86,7 +98,7 @@ class TvImageLoader private constructor(context: Context) {
 
         imageLoader = ImageLoader.Builder(appContext)
             .okHttpClient(okHttpClient)
-            .bitmapFactoryMaxParallelism(2)
+            .bitmapFactoryMaxParallelism(if (isLowRamDevice) 2 else 4)
             .respectCacheHeaders(false)
             .components {
                 add(DataUriFetcher.Factory())
@@ -101,20 +113,22 @@ class TvImageLoader private constructor(context: Context) {
             .diskCache {
                 DiskCache.Builder()
                     .directory(favCacheDir)
-                    .maxSizeBytes(32L * 1024 * 1024)
+                    .maxSizeBytes(48L * 1024 * 1024)
                     .build()
             }
             .memoryCachePolicy(CachePolicy.ENABLED)
             .diskCachePolicy(CachePolicy.ENABLED)
             .networkCachePolicy(CachePolicy.ENABLED)
             .allowHardware(false)
-            .allowRgb565(false)
+            .allowRgb565(true)
             .crossfade(false)
             .build()
     }
 
     companion object {
         private const val LOGO_DECODE_PX = 216
+        private const val POSTER_DECODE_W = 280
+        private const val POSTER_DECODE_H = 380
         private const val FAILED_TTL_MS = 5 * 60 * 1000L
 
         @Volatile
@@ -150,7 +164,7 @@ class TvImageLoader private constructor(context: Context) {
     private fun sanitizeHeaderKey(raw: String): String {
         val sb = StringBuilder(raw.length)
         for (ch in raw.trim()) {
-            if (ch.code in 33..126 && ch != ':') {
+            if (ch.code in 33..126 && ch != ':' && ch != '(' && ch != ')' && ch != '<' && ch != '>') {
                 sb.append(ch)
             }
         }
@@ -165,6 +179,22 @@ class TvImageLoader private constructor(context: Context) {
             }
         }
         return sb.toString().trim()
+    }
+
+    private fun buildOkHttpHeaders(headers: Map<String, String>, validUrl: String): okhttp3.Headers? {
+        if (headers.isEmpty() || validUrl.startsWith("data:", ignoreCase = true)) return null
+        val hb = okhttp3.Headers.Builder()
+        for ((k, v) in headers) {
+            val cleanK = sanitizeHeaderKey(k)
+            val cleanV = sanitizeHeaderValue(v)
+            if (cleanK.isNotEmpty() && cleanV.isNotEmpty()) {
+                try {
+                    hb.addUnsafeNonAscii(cleanK, cleanV)
+                } catch (_: Exception) {}
+            }
+        }
+        val built = hb.build()
+        return if (built.size > 0) built else null
     }
 
     fun load(imageView: ImageView, url: String?) {
@@ -182,22 +212,14 @@ class TvImageLoader private constructor(context: Context) {
             return
         }
 
-        imageView.dispose()
-        imageView.setTag(R.id.iv_channel_logo, validUrl)
-
-        val memCached = imageLoader.memoryCache?.get(MemoryCache.Key(validUrl))
-        val cachedBitmap: Bitmap? = memCached?.bitmap
-        if (cachedBitmap != null && !cachedBitmap.isRecycled) {
-            imageView.setImageDrawable(BitmapDrawable(imageView.resources, cachedBitmap))
-            return
-        }
-
         if (isRecentlyFailed(validUrl)) {
+            imageView.setTag(R.id.iv_channel_logo, null)
+            imageView.dispose()
             imageView.setImageResource(R.drawable.ic_tv_placeholder)
             return
         }
 
-        imageView.setImageResource(R.drawable.ic_tv_placeholder)
+        imageView.setTag(R.id.iv_channel_logo, validUrl)
 
         try {
             imageView.load(validUrl, imageLoader) {
@@ -206,9 +228,10 @@ class TvImageLoader private constructor(context: Context) {
                 placeholder(R.drawable.ic_tv_placeholder)
                 error(R.drawable.ic_tv_placeholder)
                 size(LOGO_DECODE_PX, LOGO_DECODE_PX)
+                scale(Scale.FIT)
                 precision(Precision.INEXACT)
                 allowHardware(false)
-                allowRgb565(false)
+                allowRgb565(true)
                 crossfade(false)
                 listener(
                     onError = { _, _ ->
@@ -244,49 +267,30 @@ class TvImageLoader private constructor(context: Context) {
             return
         }
 
-        imageView.dispose()
-        imageView.setTag(R.id.iv_channel_logo, validUrl)
-
-        val memCached = imageLoader.memoryCache?.get(MemoryCache.Key(validUrl))
-        val cachedBitmap: Bitmap? = memCached?.bitmap
-        if (cachedBitmap != null && !cachedBitmap.isRecycled) {
-            imageView.setImageDrawable(BitmapDrawable(imageView.resources, cachedBitmap))
-            return
-        }
-
         if (isRecentlyFailed(validUrl)) {
+            imageView.setTag(R.id.iv_channel_logo, null)
+            imageView.dispose()
             imageView.setImageResource(R.drawable.ic_tv_placeholder)
             return
         }
 
-        imageView.setImageResource(R.drawable.ic_tv_placeholder)
+        imageView.setTag(R.id.iv_channel_logo, validUrl)
 
         try {
-            val builtHeaders = if (headers.isNotEmpty() && !validUrl.startsWith("data:", ignoreCase = true)) {
-                val hb = okhttp3.Headers.Builder()
-                for ((k, v) in headers) {
-                    val cleanK = sanitizeHeaderKey(k)
-                    val cleanV = sanitizeHeaderValue(v)
-                    if (cleanK.isNotEmpty() && cleanV.isNotEmpty()) {
-                        hb.addUnsafeNonAscii(cleanK, cleanV)
-                    }
-                }
-                hb.build()
-            } else {
-                null
-            }
+            val builtHeaders = buildOkHttpHeaders(headers, validUrl)
 
             imageView.load(validUrl, imageLoader) {
                 memoryCacheKey(validUrl)
                 diskCacheKey(validUrl)
                 placeholder(R.drawable.ic_tv_placeholder)
                 error(R.drawable.ic_tv_placeholder)
-                size(320, 220)
+                size(POSTER_DECODE_W, POSTER_DECODE_H)
+                scale(Scale.FIT)
                 precision(Precision.INEXACT)
                 allowHardware(false)
-                allowRgb565(false)
+                allowRgb565(true)
                 crossfade(false)
-                if (builtHeaders != null && builtHeaders.size > 0) {
+                if (builtHeaders != null) {
                     headers(builtHeaders)
                 }
                 listener(
@@ -301,6 +305,50 @@ class TvImageLoader private constructor(context: Context) {
         } catch (_: Throwable) {
             failedUrlTimestamps.put(validUrl, System.currentTimeMillis())
             imageView.setImageResource(R.drawable.ic_tv_placeholder)
+        }
+    }
+
+    fun preloadPoster(
+        context: Context,
+        url: String?,
+        headers: Map<String, String> = emptyMap()
+    ) {
+        val cleanUrl = url?.trim()
+        if (!isSupportedImageUrl(cleanUrl)) return
+        val validUrl = requireNotNull(cleanUrl)
+        if (isRecentlyFailed(validUrl)) return
+        if (imageLoader.memoryCache?.get(MemoryCache.Key(validUrl)) != null) return
+        if (recentPreloadUrls.get(validUrl) != null) return
+        recentPreloadUrls.put(validUrl, true)
+
+        try {
+            val builtHeaders = buildOkHttpHeaders(headers, validUrl)
+            val request = ImageRequest.Builder(context.applicationContext)
+                .data(validUrl)
+                .memoryCacheKey(validUrl)
+                .diskCacheKey(validUrl)
+                .size(POSTER_DECODE_W, POSTER_DECODE_H)
+                .scale(Scale.FIT)
+                .precision(Precision.INEXACT)
+                .allowHardware(false)
+                .allowRgb565(true)
+                .apply {
+                    if (builtHeaders != null) {
+                        headers(builtHeaders)
+                    }
+                }
+                .listener(
+                    onError = { _, _ ->
+                        failedUrlTimestamps.put(validUrl, System.currentTimeMillis())
+                    },
+                    onSuccess = { _, _ ->
+                        failedUrlTimestamps.remove(validUrl)
+                    }
+                )
+                .build()
+            imageLoader.enqueue(request)
+        } catch (_: Throwable) {
+            failedUrlTimestamps.put(validUrl, System.currentTimeMillis())
         }
     }
 
@@ -323,14 +371,15 @@ class TvImageLoader private constructor(context: Context) {
         recentPreloadUrls.put(validUrl, true)
 
         try {
-            val request = coil.request.ImageRequest.Builder(context.applicationContext)
+            val request = ImageRequest.Builder(context.applicationContext)
                 .data(validUrl)
                 .memoryCacheKey(validUrl)
                 .diskCacheKey(validUrl)
                 .size(LOGO_DECODE_PX, LOGO_DECODE_PX)
+                .scale(Scale.FIT)
                 .precision(Precision.INEXACT)
                 .allowHardware(false)
-                .allowRgb565(false)
+                .allowRgb565(true)
                 .listener(
                     onError = { _, _ ->
                         failedUrlTimestamps.put(validUrl, System.currentTimeMillis())

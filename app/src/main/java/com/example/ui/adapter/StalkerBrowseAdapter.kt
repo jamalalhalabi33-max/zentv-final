@@ -183,6 +183,22 @@ class StalkerBrowseAdapter(
                     holder.bind(row.item)
                 } else if (holder is MediaPosterViewHolder) {
                     holder.bind(row.item)
+                    val maxLookahead = minOf(itemCount - 1, position + 6)
+                    if (position + 1 <= maxLookahead) {
+                        val loader = TvImageLoader.get(holder.itemView.context)
+                        for (idx in (position + 1)..maxLookahead) {
+                            val nextRow = getItem(idx)
+                            if (nextRow is StalkerListItem.MediaRow &&
+                                nextRow.item.kind != StalkerItemKind.CHANNEL
+                            ) {
+                                loader.preloadPoster(
+                                    holder.itemView.context,
+                                    nextRow.item.logoUrl,
+                                    imageHeaders
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }

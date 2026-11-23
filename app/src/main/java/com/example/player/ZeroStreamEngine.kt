@@ -44,7 +44,9 @@ import java.util.concurrent.TimeUnit
 class ZeroStreamEngine(
     private val context: Context,
     private val settings: PlayerSettings,
-    private val extraHeaders: Map<String, String> = emptyMap()
+    private val extraHeaders: Map<String, String> = emptyMap(),
+    private val isVodContent: Boolean = false,
+    private val onVodFatalError: ((String) -> Unit)? = null
 ) {
     private val tag = "ZeroStreamEngine"
     private val handler = Handler(Looper.getMainLooper())
@@ -134,21 +136,20 @@ class ZeroStreamEngine(
 
         mediaSourceFactory = DefaultMediaSourceFactory(upstreamDataSourceFactory, extractorsFactory)
 
-        // Memory-aware LoadControl:
-        // - bufferForPlaybackMs = 60ms -> ultra-fast startup & chunk refresh without 0ms decoder race
-        // - minBufferMs / maxBufferMs generous -> prevents TCP choke & mid-playback random freezes
-        // - BackBuffer enabled -> instant backward seeks on static long videos
+        // Memory & heap-aware LoadControl to avoid OOM on large MKV/MP4 files on standard Android heaps
         val isLowRam = isLowRamDevice()
+        val maxHeapMb = Runtime.getRuntime().maxMemory() / (1024L * 1024L)
+        val constrainedHeap = isLowRam || maxHeapMb <= 256L
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                /* minBufferMs = */ if (isLowRam) 6_000 else 10_000,
-                /* maxBufferMs = */ if (isLowRam) 15_000 else 30_000,
-                /* bufferForPlaybackMs = */ 60,
-                /* bufferForPlaybackAfterRebufferMs = */ 250
+                /* minBufferMs = */ if (constrainedHeap) 6_000 else 10_000,
+                /* maxBufferMs = */ if (constrainedHeap) 14_000 else 24_000,
+                /* bufferForPlaybackMs = */ if (isVodContent) 250 else 60,
+                /* bufferForPlaybackAfterRebufferMs = */ if (isVodContent) 500 else 250
             )
-            .setTargetBufferBytes(if (isLowRam) 16 * 1024 * 1024 else 48 * 1024 * 1024)
+            .setTargetBufferBytes(if (constrainedHeap) 16 * 1024 * 1024 else 32 * 1024 * 1024)
             .setPrioritizeTimeOverSizeThresholds(true)
-            .setBackBuffer(if (isLowRam) 5_000 else 10_000, true)
+            .setBackBuffer(if (constrainedHeap) 5_000 else 10_000, true)
             .build()
 
         // TrackSelector: disable tunneling (prevents AMLogic video freeze while audio plays)
@@ -264,10 +265,19 @@ class ZeroStreamEngine(
         // IMPORTANT: Do NOT set LiveConfiguration on progressive files (MP4/MKV/TS), as that
         // breaks static VOD playback and triggers timeline/offset freezes.
         when {
-            uriStr.endsWith(".m3u8") || uriStr.contains(".m3u8?") || uriStr.contains("/hls/") -> {
+            uriStr.endsWith(".m3u8") ||
+                uriStr.contains(".m3u8?") ||
+                uriStr.contains("/hls/") ||
+                uriStr.contains("extension=m3u8") ||
+                uriStr.contains("output=m3u8") ||
+                uriStr.contains("type=m3u8") -> {
                 builder.setMimeType(MimeTypes.APPLICATION_M3U8)
             }
-            uriStr.endsWith(".mpd") || uriStr.contains(".mpd?") || uriStr.contains("/dash/") -> {
+            uriStr.endsWith(".mpd") ||
+                uriStr.contains(".mpd?") ||
+                uriStr.contains("/dash/") ||
+                uriStr.contains("extension=mpd") ||
+                uriStr.contains("output=mpd") -> {
                 builder.setMimeType(MimeTypes.APPLICATION_MPD)
             }
             uriStr.startsWith("rtsp://") -> {
@@ -284,7 +294,7 @@ class ZeroStreamEngine(
     }
 
     private fun isStaticLongVod(exo: ExoPlayer): Boolean {
-        if (isLocalUri()) return true
+        if (isVodContent || isLocalUri()) return true
         val duration = exo.duration
         return duration != C.TIME_UNSET && duration > 180_000L && !exo.isCurrentMediaItemLive
     }
@@ -344,10 +354,8 @@ class ZeroStreamEngine(
                 when (playbackState) {
                     Player.STATE_ENDED -> {
                         if (isStaticLongVod(exo)) {
-                            // Static long movie/file finished naturally at the end; do not hijack into live loop
-                            Log.d(tag, "Static VOD reached natural end.")
+                            Log.d(tag, "VOD reached natural end.")
                         } else if (settings.zeroRefreshEngine) {
-                            // Live / broken ~30s chunk reached EOF -> Execute immediate 0ms refresh!
                             Log.d(tag, "Stream chunk reached STATE_ENDED -> Executing instant 0ms refresh")
                             consecutiveErrorCount = 0
                             triggerZeroMsRefresh(forceImmediate = true)
@@ -357,7 +365,7 @@ class ZeroStreamEngine(
                         lastObservedPositionMs = exo.currentPosition
                         positionStallCount = 0
                         consecutiveErrorCount = 0
-                        if (!exo.playWhenReady) {
+                        if (!isVodContent && !exo.playWhenReady) {
                             exo.playWhenReady = true
                         }
                     }
@@ -371,8 +379,8 @@ class ZeroStreamEngine(
             }
 
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
-                // Rule: NOTHING pauses the player.
-                if (!playWhenReady) {
+                // Live TV enforces continuous unpausable playback; Movies/Shows allow user pause/play
+                if (!isVodContent && !playWhenReady) {
                     Log.d(tag, "Pause intercepted (reason=$reason): Enforcing continuous playback")
                     exo.playWhenReady = true
                 }
@@ -388,34 +396,45 @@ class ZeroStreamEngine(
                     FastDns.invalidate(currentStreamUri?.host)
                 }
 
-                if (isStaticLongVod(exo)) {
-                    // Recover static long video from last position without resetting to 0:00
-                    val resumeAt = (exo.currentPosition.takeIf { it > 0 } ?: lastStaticResumePosMs)
-                    val item = currentMediaItem ?: return
-                    handler.postDelayed({
-                        if (player == exo) {
-                            exo.setMediaItem(item, resumeAt)
-                            exo.prepare()
-                            exo.playWhenReady = true
-                        }
-                    }, 300L)
+                if (isVodContent || isStaticLongVod(exo)) {
+                    consecutiveErrorCount++
+                    val isTransientIo = error.errorCode in 2000..2999
+                    val resumeAt = (exo.currentPosition.takeIf { it > 0 } ?: lastStaticResumePosMs).coerceAtLeast(0L)
+                    val item = currentMediaItem
+                    if (item != null && isTransientIo && consecutiveErrorCount <= 2) {
+                        handler.postDelayed({
+                            if (player == exo) {
+                                try {
+                                    exo.setMediaItem(item, resumeAt)
+                                    exo.prepare()
+                                    exo.playWhenReady = true
+                                } catch (e: Throwable) {
+                                    Log.e(tag, "VOD recovery failed: ${e.message}")
+                                    onVodFatalError?.invoke(error.errorCodeName)
+                                }
+                            }
+                        }, 600L)
+                    } else {
+                        onVodFatalError?.invoke(error.localizedMessage ?: error.errorCodeName)
+                    }
                     return
                 }
 
                 if (settings.zeroRefreshEngine) {
                     val now = System.currentTimeMillis()
-                    if (now - lastErrorTimestamp < 1000L) {
+                    if (now - lastErrorTimestamp < 1500L) {
                         consecutiveErrorCount++
                     } else {
                         consecutiveErrorCount = 1
                     }
                     lastErrorTimestamp = now
 
-                    if (consecutiveErrorCount > 5) {
-                        handler.postDelayed({ triggerZeroMsRefresh(forceImmediate = true) }, 400L)
-                    } else {
-                        triggerZeroMsRefresh(forceImmediate = true)
-                    }
+                    val delayMs = if (consecutiveErrorCount > 5) 450L else 60L
+                    handler.postDelayed({
+                        if (player == exo) {
+                            triggerZeroMsRefresh(forceImmediate = true)
+                        }
+                    }, delayMs)
                 }
             }
         })
@@ -424,11 +443,14 @@ class ZeroStreamEngine(
     fun playStream(mediaItem: MediaItem) {
         currentMediaItem = mediaItem
         lastStaticResumePosMs = 0L
+        consecutiveErrorCount = 0
         player?.let { exo ->
             exo.setMediaSource(mediaSourceFactory.createMediaSource(mediaItem), true)
             exo.prepare()
             exo.playWhenReady = true
-            startWatchdog()
+            if (!isVodContent) {
+                startWatchdog()
+            }
         }
     }
 
@@ -522,6 +544,7 @@ class ZeroStreamEngine(
 
     fun release() {
         stopWatchdog()
+        handler.removeCallbacksAndMessages(null)
         player?.release()
         player = null
         currentMediaItem = null
