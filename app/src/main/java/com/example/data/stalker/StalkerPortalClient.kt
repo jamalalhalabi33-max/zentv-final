@@ -623,6 +623,8 @@ class StalkerPortalClient(
                     .ifBlank { optClean(obj, "category_id") }
                     .ifBlank { categoryId }
 
+                val rawSubUrl = extractSubtitleUrlFromJson(obj, portalOrigin)
+
                 items.add(
                     StalkerMediaItem(
                         id = id,
@@ -643,7 +645,8 @@ class StalkerPortalClient(
                         seriesNumber = episodeNum,
                         hasFiles = hasFilesFlag,
                         streamId = resolvedStreamId,
-                        containerExtension = containerExtension
+                        containerExtension = containerExtension,
+                        subtitleUrl = rawSubUrl
                     )
                 )
             }
@@ -982,6 +985,47 @@ class StalkerPortalClient(
                 trimmed.contains("access denied", ignoreCase = true) ||
                 trimmed.contains("\"status\":0", ignoreCase = true) ||
                 trimmed.contains("\"status\":\"0\"", ignoreCase = true)
+        }
+
+        private fun extractSubtitleUrlFromJson(obj: JSONObject?, portalOrigin: String): String? {
+            if (obj == null) return null
+            val directKeys = listOf("subtitle_url", "subtitles_url", "subtitle", "srt", "sub", "ext_sub")
+            for (k in directKeys) {
+                val raw = optClean(obj, k)
+                if (raw.isNotBlank() && !raw.startsWith("{") && !raw.startsWith("[")) {
+                    return resolveAssetUrl(portalOrigin, raw)
+                }
+            }
+            val arr = obj.optJSONArray("subtitles") ?: obj.optJSONArray("subtitle")
+            if (arr != null && arr.length() > 0) {
+                var fallbackUrl: String? = null
+                var bestScore = Int.MAX_VALUE
+                for (i in 0 until arr.length()) {
+                    when (val elem = arr.opt(i)) {
+                        is String -> {
+                            val resolved = resolveAssetUrl(portalOrigin, elem)
+                            if (resolved != null && fallbackUrl == null) fallbackUrl = resolved
+                        }
+                        is JSONObject -> {
+                            val rawUrl = optClean(elem, "url")
+                                .ifBlank { optClean(elem, "file") }
+                                .ifBlank { optClean(elem, "src") }
+                                .ifBlank { optClean(elem, "link") }
+                            val resolved = resolveAssetUrl(portalOrigin, rawUrl) ?: continue
+                            val lang = optClean(elem, "lang")
+                                .ifBlank { optClean(elem, "language") }
+                                .ifBlank { optClean(elem, "title") }
+                            val score = com.example.ai.SubtitleExtractor.languagePriorityScore(lang, lang)
+                            if (score < bestScore) {
+                                bestScore = score
+                                fallbackUrl = resolved
+                            }
+                        }
+                    }
+                }
+                return fallbackUrl
+            }
+            return null
         }
 
         private fun isEmptyJsResponse(body: String): Boolean {

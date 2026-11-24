@@ -1473,4 +1473,286 @@ class ExampleRobolectricTest {
             runCatching { serverSocket.close() }
         }
     }
+
+    @Test
+    fun `SubtitleExtractor prioritizes English then Spanish source tracks and skips PGS bitmap tracks`() {
+        val scoreEn = com.example.ai.SubtitleExtractor.languagePriorityScore("eng", "English")
+        val scoreEs = com.example.ai.SubtitleExtractor.languagePriorityScore("spa", "Spanish")
+        val scoreFr = com.example.ai.SubtitleExtractor.languagePriorityScore("fra", "French")
+        val scoreTr = com.example.ai.SubtitleExtractor.languagePriorityScore("tur", "Turkish")
+        val scoreAr = com.example.ai.SubtitleExtractor.languagePriorityScore("ara", "Arabic")
+        val scoreUnd = com.example.ai.SubtitleExtractor.languagePriorityScore("und", "")
+
+        assertTrue(scoreEn > scoreEs)
+        assertTrue(scoreEs > scoreFr)
+        assertTrue(scoreFr > scoreTr)
+        assertTrue(scoreTr > scoreAr)
+        assertTrue(scoreAr > scoreUnd)
+
+        val fmtPgs = androidx.media3.common.Format.Builder()
+            .setSampleMimeType(MimeTypes.APPLICATION_PGS)
+            .setLanguage("en")
+            .build()
+        val fmtEs = androidx.media3.common.Format.Builder()
+            .setSampleMimeType(MimeTypes.APPLICATION_SUBRIP)
+            .setLanguage("es")
+            .build()
+        val fmtEn = androidx.media3.common.Format.Builder()
+            .setSampleMimeType(MimeTypes.APPLICATION_SUBRIP)
+            .setLanguage("en")
+            .build()
+
+        val tgPgs = androidx.media3.common.TrackGroup(fmtPgs)
+        val tgEs = androidx.media3.common.TrackGroup(fmtEs)
+        val tgEn = androidx.media3.common.TrackGroup(fmtEn)
+
+        val pgsGroup = androidx.media3.common.Tracks.Group(tgPgs, false, intArrayOf(androidx.media3.common.C.FORMAT_HANDLED), booleanArrayOf(false))
+        val esGroup = androidx.media3.common.Tracks.Group(tgEs, false, intArrayOf(androidx.media3.common.C.FORMAT_HANDLED), booleanArrayOf(true))
+        val enGroup = androidx.media3.common.Tracks.Group(tgEn, false, intArrayOf(androidx.media3.common.C.FORMAT_HANDLED), booleanArrayOf(false))
+
+        val candidates = listOf(
+            com.example.player.VodSubtitleTrack(0, 0, pgsGroup, fmtPgs, "English PGS", "en", false, isBitmapBased = true),
+            com.example.player.VodSubtitleTrack(1, 0, esGroup, fmtEs, "Spanish", "es", isSelected = true, isBitmapBased = false),
+            com.example.player.VodSubtitleTrack(2, 0, enGroup, fmtEn, "English", "en", isSelected = false, isBitmapBased = false)
+        )
+
+        val picked = com.example.ai.SubtitleExtractor.selectBestSourceSubtitleTrack(candidates)
+        assertNotNull(picked)
+        assertEquals("English", picked!!.displayTitle)
+        assertFalse(picked.isBitmapBased)
+    }
+
+    @Test
+    fun `SubtitleExtractor extracts full-movie MP4 tx3g cues via HTTP Range without HEAD or downloading mdat`() {
+        fun u32(v: Int): ByteArray = byteArrayOf(
+            ((v ushr 24) and 0xFF).toByte(),
+            ((v ushr 16) and 0xFF).toByte(),
+            ((v ushr 8) and 0xFF).toByte(),
+            (v and 0xFF).toByte()
+        )
+        fun box(type: String, payload: ByteArray): ByteArray {
+            val len = 8 + payload.size
+            return u32(len) + type.toByteArray(Charsets.US_ASCII) + payload
+        }
+        fun fullBox(type: String, version: Int, flags: Int, payload: ByteArray): ByteArray {
+            val hdr = byteArrayOf(
+                (version and 0xFF).toByte(),
+                ((flags ushr 16) and 0xFF).toByte(),
+                ((flags ushr 8) and 0xFF).toByte(),
+                (flags and 0xFF).toByte()
+            )
+            return box(type, hdr + payload)
+        }
+        fun packLang(iso: String): ByteArray {
+            val bits = (((iso[0].code - 0x60) and 0x1F) shl 10) or
+                (((iso[1].code - 0x60) and 0x1F) shl 5) or
+                ((iso[2].code - 0x60) and 0x1F)
+            return byteArrayOf(((bits ushr 8) and 0xFF).toByte(), (bits and 0xFF).toByte())
+        }
+        fun tx3gSample(text: String): ByteArray {
+            val tb = text.toByteArray(Charsets.UTF_8)
+            return byteArrayOf(((tb.size ushr 8) and 0xFF).toByte(), (tb.size and 0xFF).toByte()) + tb
+        }
+
+        // Virtual MP4 layout (> 120 MB virtual size):
+        // [0..23]: ftyp (24 bytes)
+        // [24..120_000_023]: huge virtual mdat (120,000,000 bytes; only tiny tail subtitle chunks are real!)
+        // [120_000_024..end]: moov box at the end (no faststart!)
+        val ftyp = box("ftyp", "isom".toByteArray() + u32(512) + "isomiso2".toByteArray())
+        val mdatOffset = ftyp.size.toLong() // 24
+        val mdatSize = 120_000_000L
+
+        val esSample1 = tx3gSample("Hola mundo")
+        val enSample1 = tx3gSample("Opening line")
+        val enSample2 = tx3gSample("Final scene line")
+
+        val esSample1Offset = mdatOffset + 1_000_000L
+        val enSample1Offset = mdatOffset + 2_000_000L
+        val enSample2Offset = mdatOffset + 115_000_000L
+
+        fun buildSubTrak(lang: String, offsets: LongArray, sizes: IntArray, durationsTicks: LongArray): ByteArray {
+            val mdhdPayload = u32(0) + u32(0) + u32(1000) + u32(7_200_000) + packLang(lang) + byteArrayOf(0, 0)
+            val mdhd = fullBox("mdhd", 0, 0, mdhdPayload)
+            val hdlr = fullBox("hdlr", 0, 0, u32(0) + "sbtl".toByteArray() + u32(0) + u32(0) + u32(0) + byteArrayOf(0))
+
+            val stsdEntry = box("tx3g", ByteArray(8))
+            val stsd = fullBox("stsd", 0, 0, u32(1) + stsdEntry)
+
+            val sttsBody = java.io.ByteArrayOutputStream().apply {
+                write(u32(durationsTicks.size))
+                for (d in durationsTicks) {
+                    write(u32(1))
+                    write(u32(d.toInt()))
+                }
+            }.toByteArray()
+            val stts = fullBox("stts", 0, 0, sttsBody)
+
+            val stscBody = java.io.ByteArrayOutputStream().apply {
+                write(u32(1))
+                write(u32(1)) // first_chunk
+                write(u32(1)) // samples_per_chunk
+                write(u32(1)) // sample_desc_index
+            }.toByteArray()
+            val stsc = fullBox("stsc", 0, 0, stscBody)
+
+            val stszBody = java.io.ByteArrayOutputStream().apply {
+                write(u32(0))
+                write(u32(sizes.size))
+                for (sz in sizes) write(u32(sz))
+            }.toByteArray()
+            val stsz = fullBox("stsz", 0, 0, stszBody)
+
+            val stcoBody = java.io.ByteArrayOutputStream().apply {
+                write(u32(offsets.size))
+                for (off in offsets) write(u32(off.toInt()))
+            }.toByteArray()
+            val stco = fullBox("stco", 0, 0, stcoBody)
+
+            val stbl = box("stbl", stsd + stts + stsc + stsz + stco)
+            val minf = box("minf", stbl)
+            val mdia = box("mdia", mdhd + hdlr + minf)
+            return box("trak", mdia)
+        }
+
+        val mvhd = fullBox("mvhd", 0, 0, u32(0) + u32(0) + u32(1000) + u32(7_200_000))
+        val trakEs = buildSubTrak("spa", longArrayOf(esSample1Offset), intArrayOf(esSample1.size), longArrayOf(2500))
+        val trakEn = buildSubTrak(
+            "eng",
+            longArrayOf(enSample1Offset, enSample2Offset),
+            intArrayOf(enSample1.size, enSample2.size),
+            longArrayOf(3000, 4000)
+        )
+        val moov = box("moov", mvhd + trakEs + trakEn)
+        val moovOffset = mdatOffset + mdatSize
+        val totalSize = moovOffset + moov.size
+
+        val headRequests = java.util.concurrent.atomic.AtomicInteger(0)
+        val maxRangeRead = java.util.concurrent.atomic.AtomicLong(0)
+
+        fun sliceVirtualMp4(start: Long, endInclusive: Long): ByteArray {
+            val len = (endInclusive - start + 1L).toInt()
+            val out = ByteArray(len)
+            fun overlay(regionStart: Long, src: ByteArray) {
+                val regionEnd = regionStart + src.size
+                val ovStart = maxOf(start, regionStart)
+                val ovEnd = minOf(endInclusive + 1L, regionEnd)
+                if (ovEnd > ovStart) {
+                    System.arraycopy(src, (ovStart - regionStart).toInt(), out, (ovStart - start).toInt(), (ovEnd - ovStart).toInt())
+                }
+            }
+            overlay(0L, ftyp)
+            overlay(mdatOffset, u32(mdatSize.toInt()) + "mdat".toByteArray())
+            overlay(esSample1Offset, esSample1)
+            overlay(enSample1Offset, enSample1)
+            overlay(enSample2Offset, enSample2)
+            overlay(moovOffset, moov)
+            return out
+        }
+
+        val serverSocket = java.net.ServerSocket(0)
+        val port = serverSocket.localPort
+        val serverThread = Thread {
+            while (!serverSocket.isClosed) {
+                try {
+                    val sock = serverSocket.accept()
+                    val reader = java.io.BufferedReader(java.io.InputStreamReader(sock.getInputStream()))
+                    val reqLine = reader.readLine() ?: continue
+                    var rangeHeader = ""
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.isEmpty()) break
+                        if (line.startsWith("Range:", ignoreCase = true)) {
+                            rangeHeader = line.substringAfter(":").trim()
+                        }
+                    }
+                    if (reqLine.startsWith("HEAD", ignoreCase = true)) {
+                        headRequests.incrementAndGet()
+                    }
+                    val out = sock.getOutputStream()
+                    if (rangeHeader.startsWith("bytes=")) {
+                        val parts = rangeHeader.removePrefix("bytes=").split("-")
+                        val start = parts[0].toLong()
+                        val end = parts.getOrNull(1)?.toLongOrNull()?.coerceAtMost(totalSize - 1L) ?: (totalSize - 1L)
+                        val chunk = sliceVirtualMp4(start, end)
+                        maxRangeRead.addAndGet(chunk.size.toLong())
+                        val hdr = "HTTP/1.1 206 Partial Content\r\n" +
+                            "Content-Range: bytes $start-$end/$totalSize\r\n" +
+                            "Content-Length: ${chunk.size}\r\n" +
+                            "Accept-Ranges: bytes\r\n" +
+                            "Connection: close\r\n\r\n"
+                        out.write(hdr.toByteArray(Charsets.US_ASCII))
+                        out.write(chunk)
+                    } else {
+                        val hdr = "HTTP/1.1 200 OK\r\nContent-Length: $totalSize\r\nConnection: close\r\n\r\n"
+                        out.write(hdr.toByteArray(Charsets.US_ASCII))
+                    }
+                    out.flush()
+                    sock.close()
+                } catch (_: Throwable) {
+                    break
+                }
+            }
+        }
+        serverThread.isDaemon = true
+        serverThread.start()
+
+        try {
+            val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+            val url = "http://127.0.0.1:$port/movie_2h.mp4"
+            val result = kotlinx.coroutines.runBlocking {
+                com.example.ai.SubtitleExtractor.extractAllSubtitlesDetailed(
+                    context = context,
+                    streamUri = android.net.Uri.parse(url),
+                    headers = emptyMap(),
+                    preferredLanguage = null,
+                    externalSubtitleUrl = null,
+                    liveBuffer = com.example.ai.LiveCueCaptureBuffer(),
+                    httpClient = okhttp3.OkHttpClient(),
+                    streamMetadata = com.example.player.VodStreamMetadata(
+                        resolvedUrl = url,
+                        contentLength = totalSize,
+                        acceptsByteRanges = true,
+                        contentType = "video/mp4"
+                    )
+                )
+            }
+            assertEquals("Must never send a competing HEAD request on the stream", 0, headRequests.get())
+            assertEquals(com.example.ai.ExtractionSource.MP4_RANGE, result.source)
+            assertTrue("Should download only tiny headers + subtitle chunks (< 256KB) instead of 120MB video", maxRangeRead.get() < 256 * 1024L)
+            assertEquals("Should prioritize English track over Spanish track", 2, result.cues.size)
+            assertEquals("Opening line", result.cues[0].text)
+            assertEquals(0L, result.cues[0].startUs)
+            assertEquals(3_000_000L, result.cues[0].endUs)
+            assertEquals("Final scene line", result.cues[1].text)
+            assertEquals(3_000_000L, result.cues[1].startUs)
+            assertEquals(7_000_000L, result.cues[1].endUs)
+        } finally {
+            runCatching { serverSocket.close() }
+        }
+    }
+
+    @Test
+    fun `VodExoPlayerEngine defines high-speed VOD buffers and parses 206 Content-Range totals`() {
+        assertTrue(com.example.player.VodExoPlayerEngine.VOD_MIN_BUFFER_MS >= 30_000)
+        assertTrue(com.example.player.VodExoPlayerEngine.VOD_MAX_BUFFER_MS >= 90_000)
+        assertTrue(com.example.player.VodExoPlayerEngine.VOD_TARGET_BUFFER_BYTES >= 32 * 1024 * 1024)
+        assertTrue(com.example.player.VodExoPlayerEngine.INITIAL_BITRATE_ESTIMATE_BPS >= 10_000_000L)
+
+        assertEquals(
+            2_147_483_648L,
+            com.example.player.VodExoPlayerEngine.parseTotalContentLength(
+                contentRangeHeader = "bytes 0-65535/2147483648",
+                contentLengthHeader = "65536",
+                statusCode = 206
+            )
+        )
+        assertEquals(
+            12_345_678L,
+            com.example.player.VodExoPlayerEngine.parseTotalContentLength(
+                contentRangeHeader = null,
+                contentLengthHeader = "12345678",
+                statusCode = 200
+            )
+        )
+    }
 }

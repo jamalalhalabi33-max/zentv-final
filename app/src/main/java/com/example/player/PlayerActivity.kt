@@ -11,6 +11,7 @@ import android.graphics.PixelFormat
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Looper
 import android.util.Log
 import android.util.Rational
 import android.view.KeyEvent
@@ -73,10 +74,13 @@ class PlayerActivity : AppCompatActivity() {
     private var isVodPlayback = false
     private var currentVideoWidth = 0
     private var currentVideoHeight = 0
+    private var previousUncaughtHandler: Thread.UncaughtExceptionHandler? = null
+    private var activeRecoveryTier = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setupCleanEdgeToEdge()
+        installScopedPlaybackExceptionGuard()
 
         settingsManager = SettingsManager(this)
         settings = settingsManager.getSettings()
@@ -94,6 +98,31 @@ class PlayerActivity : AppCompatActivity() {
         setContentView(container)
 
         startPlaybackFromIntent(intent)
+    }
+
+    private fun installScopedPlaybackExceptionGuard() {
+        val prev = Thread.getDefaultUncaughtExceptionHandler()
+        if (prev != null && previousUncaughtHandler == null) {
+            previousUncaughtHandler = prev
+        }
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            val isMain = thread === Looper.getMainLooper().thread
+            if (!isMain && !isFinishing && !isDestroyed) {
+                Log.e(tag, "Caught background thread exception safely in PlayerActivity (${thread.name}): ${throwable.message}", throwable)
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        val msg = throwable.localizedMessage ?: getString(R.string.vod_error_playback)
+                        if (isVodPlayback) {
+                            vodUiController?.showErrorDialog(msg) ?: showStandaloneDismissDialog(msg)
+                        } else {
+                            Toast.makeText(this, "Player error: $msg", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+            } else {
+                previousUncaughtHandler?.uncaughtException(thread, throwable)
+            }
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -122,6 +151,7 @@ class PlayerActivity : AppCompatActivity() {
         sharedLiveCueBuffer.clear()
 
         if (isVodPlayback) {
+            activeRecoveryTier = 0
             startVodPlayback(streamUri, headers)
         } else {
             startLiveTvPlayback(streamUri, headers)
@@ -129,13 +159,24 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     /**
-     * Movies & Shows (VOD): Uses raw ExoPlayer with ONLY universal 8-bit SDR color format
-     * and our custom native HUD + non-crashing Error Dialog with Dismiss button.
+     * Movies & Shows (VOD): Uses ExoPlayer with universal 8-bit SDR color format,
+     * fast OkHttp+LoadControl buffering, automatic software decoder fallback,
+     * custom native HUD, and non-crashing Error Dialog with Dismiss button.
      */
-    private fun startVodPlayback(streamUri: Uri, headers: Map<String, String>) {
+    private fun startVodPlayback(
+        streamUri: Uri,
+        headers: Map<String, String>,
+        startPositionMs: Long = 0L,
+        forceSoftwareVideo: Boolean = false,
+        forceSoftwareAudio: Boolean = false,
+        useTextureView: Boolean = false,
+        recoveryTier: Int = 0
+    ) {
         val container = rootContainer ?: return
         try {
-            releaseActiveEngines(container)
+            val prevController = vodUiController
+            releaseActiveVodEngineOnly(container, keepUiController = prevController != null)
+            activeRecoveryTier = recoveryTier
 
             // Universal 8-bit color space on window
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -146,47 +187,77 @@ class PlayerActivity : AppCompatActivity() {
                 }
             }
 
-            val pv = layoutInflater.inflate(R.layout.view_vod_player_surface, container, false) as PlayerView
-            vodPlayerView = pv
-            runCatching {
-                (pv.videoSurfaceView as? SurfaceView)?.holder?.setFormat(PixelFormat.RGBA_8888)
+            val pv = if (useTextureView) {
+                PlayerView(this).apply {
+                    id = R.id.vod_player_view
+                    layoutParams = FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.MATCH_PARENT
+                    )
+                    setBackgroundColor(Color.BLACK)
+                    isFocusable = true
+                    isFocusableInTouchMode = true
+                    keepScreenOn = true
+                    useController = false
+                }
+            } else {
+                layoutInflater.inflate(R.layout.view_vod_player_surface, container, false) as PlayerView
             }
+            vodPlayerView = pv
             container.addView(pv, 0)
 
-            val subOverlay = SubtitleView(this).apply {
+            val subOverlay = aiSubtitleView ?: SubtitleView(this).apply {
                 layoutParams = FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT,
                     FrameLayout.LayoutParams.MATCH_PARENT
                 )
                 visibility = View.GONE
+            }.also {
+                aiSubtitleView = it
+                container.addView(it)
             }
-            aiSubtitleView = subOverlay
-            container.addView(subOverlay)
 
-            val hudView = layoutInflater.inflate(R.layout.view_vod_controller, container, false)
-            container.addView(hudView)
-
-            val titleDisplay = activeTitle.ifBlank {
-                streamUri.lastPathSegment ?: getString(R.string.app_name)
+            val controller = prevController ?: run {
+                val hudView = layoutInflater.inflate(R.layout.view_vod_controller, container, false)
+                container.addView(hudView)
+                val titleDisplay = activeTitle.ifBlank {
+                    streamUri.lastPathSegment ?: getString(R.string.app_name)
+                }
+                VodPlayerUiController(
+                    activity = this,
+                    lifecycleScope = lifecycleScope,
+                    playerView = pv,
+                    controllerRoot = hudView,
+                    aiSubtitleView = subOverlay,
+                    streamTitle = titleDisplay,
+                    streamUri = streamUri,
+                    headers = headers,
+                    externalSubtitleUrl = activeExternalSubUrl,
+                    onClosePlayer = { finish() }
+                ).also { vodUiController = it }
             }
-            val controller = VodPlayerUiController(
-                activity = this,
-                lifecycleScope = lifecycleScope,
-                playerView = pv,
-                controllerRoot = hudView,
-                aiSubtitleView = subOverlay,
-                streamTitle = titleDisplay,
-                streamUri = streamUri,
-                headers = headers,
-                externalSubtitleUrl = activeExternalSubUrl,
-                onClosePlayer = { finish() }
-            )
-            vodUiController = controller
 
             val engine = VodExoPlayerEngine(
                 context = this,
                 extraHeaders = headers,
+                forceSoftwareVideo = forceSoftwareVideo,
+                forceSoftwareAudio = forceSoftwareAudio,
+                recoveryTier = recoveryTier,
                 liveCueBuffer = sharedLiveCueBuffer,
+                onCodecRecoveryNeeded = { req ->
+                    if (!isFinishing && !isDestroyed) {
+                        Log.i(tag, "Recovering VOD playback (tier=${req.nextTier}, swVideo=${req.forceSoftwareVideo}, texture=${req.useTextureView}) at ${req.resumePosMs}ms")
+                        startVodPlayback(
+                            streamUri = streamUri,
+                            headers = headers,
+                            startPositionMs = req.resumePosMs,
+                            forceSoftwareVideo = req.forceSoftwareVideo,
+                            forceSoftwareAudio = req.forceSoftwareAudio,
+                            useTextureView = req.useTextureView,
+                            recoveryTier = req.nextTier
+                        )
+                    }
+                },
                 onPlaybackError = { errMsg ->
                     if (!isFinishing && !isDestroyed) {
                         vodUiController?.showErrorDialog(errMsg) ?: showStandaloneDismissDialog(errMsg)
@@ -206,14 +277,43 @@ class PlayerActivity : AppCompatActivity() {
             })
 
             pv.player = exoPlayer
+            controller.updatePlayerView(pv)
             controller.attachEngine(engine)
 
             val mediaItem = engine.buildMediaItem(streamUri)
-            engine.playStream(mediaItem)
+            engine.playStream(mediaItem, startPositionMs)
         } catch (t: Throwable) {
             Log.e(tag, "VOD playback error caught safely (no crash): ${t.message}", t)
             val errMsg = t.localizedMessage ?: getString(R.string.vod_error_playback)
             vodUiController?.showErrorDialog(errMsg) ?: showStandaloneDismissDialog(errMsg)
+        }
+    }
+
+    private fun releaseActiveVodEngineOnly(container: FrameLayout, keepUiController: Boolean) {
+        if (!keepUiController) {
+            vodUiController?.release()
+            vodUiController = null
+            aiSubtitleView = null
+        }
+        vodPlayerView?.let { oldPv ->
+            oldPv.player = null
+            if (keepUiController) {
+                container.removeView(oldPv)
+            }
+        }
+        vodPlayerView = null
+        vodEngine?.release()
+        vodEngine = null
+        streamEngine?.let { prior ->
+            rawSurfaceView?.let { runCatching { prior.player?.clearVideoSurfaceView(it) } }
+            rawTextureView?.let { runCatching { prior.player?.clearVideoTextureView(it) } }
+            prior.release()
+        }
+        streamEngine = null
+        rawSurfaceView = null
+        rawTextureView = null
+        if (!keepUiController) {
+            container.removeAllViews()
         }
     }
 
@@ -505,6 +605,8 @@ class PlayerActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        previousUncaughtHandler?.let { Thread.setDefaultUncaughtExceptionHandler(it) }
+        previousUncaughtHandler = null
         runCatching { afrHelper?.restore() }
         runCatching { fallbackErrorDialog?.dismiss() }
         fallbackErrorDialog = null

@@ -57,6 +57,7 @@ data class StalkerMediaItem(
     val hasFiles: Boolean = false,
     val streamId: String = "",
     val containerExtension: String = "",
+    val subtitleUrl: String? = null,
     var isFavorite: Boolean = false
 )
 

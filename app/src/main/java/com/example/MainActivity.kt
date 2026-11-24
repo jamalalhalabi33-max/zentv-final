@@ -289,7 +289,10 @@ class MainActivity : FragmentActivity() {
             // Release Favorites image cache & DB scratch buffers safely without mutating active RecyclerView pools
             TvImageLoader.get(this).releaseForPlayback()
             if (httpClientLazy.isInitialized()) {
-                httpClient.connectionPool.evictAll()
+                Thread { runCatching { httpClient.connectionPool.evictAll() } }.apply {
+                    isDaemon = true
+                    start()
+                }
             }
             SQLiteDatabase.releaseMemory()
         }
@@ -790,8 +793,8 @@ class MainActivity : FragmentActivity() {
             onReturnToFavorites = { selectTab(1) },
             onFavoritesDirty = { favoritesDirty = true },
             onStateChanged = { persistNavigationState(awaitingPlayer = awaitingPlayerReturn) },
-            onLaunchPlayback = { streamUrl, headers, title, itemId, pos, fromFav, isVod ->
-                playStalkerStream(streamUrl, headers, title, itemId, pos, fromFav, isVod)
+            onLaunchPlayback = { streamUrl, headers, title, itemId, pos, fromFav, isVod, subtitleUrl ->
+                playStalkerStream(streamUrl, headers, title, itemId, pos, fromFav, isVod, subtitleUrl)
             }
         )
 
@@ -1958,14 +1961,16 @@ class MainActivity : FragmentActivity() {
         itemId: String,
         position: Int,
         fromFavorites: Boolean,
-        isVod: Boolean
+        isVod: Boolean,
+        subtitleUrl: String? = null
     ) {
         val intent = settingsManager.buildStreamIntent(
             streamUrl = streamUrl,
             forceNewTask = true,
             headers = headers,
             isVod = isVod,
-            streamTitle = title
+            streamTitle = title,
+            subtitleUrl = subtitleUrl
         )
         if (intent == null) {
             Toast.makeText(this, R.string.error_playback, Toast.LENGTH_LONG).show()
@@ -2236,7 +2241,10 @@ class MainActivity : FragmentActivity() {
         ) {
             SQLiteDatabase.releaseMemory()
             if (httpClientLazy.isInitialized()) {
-                httpClient.connectionPool.evictAll()
+                Thread { runCatching { httpClient.connectionPool.evictAll() } }.apply {
+                    isDaemon = true
+                    start()
+                }
             }
             if (::rvPlaylists.isInitialized && rvPlaylists.visibility != View.VISIBLE) {
                 rvPlaylists.recycledViewPool.clear()

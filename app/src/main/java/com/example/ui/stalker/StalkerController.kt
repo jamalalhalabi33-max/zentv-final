@@ -58,7 +58,8 @@ class StalkerController(
         itemId: String,
         pos: Int,
         fromFavorites: Boolean,
-        isVod: Boolean
+        isVod: Boolean,
+        subtitleUrl: String?
     ) -> Unit
 ) {
 
@@ -800,7 +801,7 @@ class StalkerController(
                 } else {
                     item.name
                 }
-                onLaunchPlayback(streamUrl, headers, displayTitle, item.id, position, fromFavorites, isVod)
+                onLaunchPlayback(streamUrl, headers, displayTitle, item.id, position, fromFavorites, isVod, item.subtitleUrl)
             } catch (e: Throwable) {
                 if (e is CancellationException) throw e
                 progressLoading.visibility = View.GONE

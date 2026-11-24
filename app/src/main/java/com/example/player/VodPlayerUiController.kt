@@ -27,6 +27,7 @@ import androidx.media3.ui.SubtitleView
 import androidx.media3.ui.TimeBar
 import com.example.R
 import com.example.ai.AiSubtitleLanguage
+import com.example.ai.ExtractionSource
 import com.example.ai.GeminiSubtitleTranslator
 import com.example.ai.SubtitleExtractor
 import com.example.ai.TimedSubtitleCue
@@ -45,7 +46,7 @@ import java.util.Locale
 class VodPlayerUiController(
     private val activity: PlayerActivity,
     private val lifecycleScope: LifecycleCoroutineScope,
-    private val playerView: PlayerView,
+    private var playerView: PlayerView,
     private val controllerRoot: View,
     private val aiSubtitleView: SubtitleView,
     private val streamTitle: String,
@@ -197,6 +198,18 @@ class VodPlayerUiController(
         )
         subView.setFractionalTextSize(SubtitleView.DEFAULT_TEXT_SIZE_FRACTION * 1.08f)
         subView.setApplyEmbeddedStyles(false)
+    }
+
+    fun updatePlayerView(newPlayerView: PlayerView) {
+        this.playerView = newPlayerView
+        configureSubtitleViewAppearance(newPlayerView.subtitleView)
+        if (activeAiLanguage != null) {
+            newPlayerView.subtitleView?.visibility = View.GONE
+            aiSubtitleView.visibility = View.VISIBLE
+        }
+        newPlayerView.setOnClickListener {
+            if (isHudVisible) hideController() else showController(focusPlayPause = false)
+        }
     }
 
     fun attachEngine(newEngine: VodExoPlayerEngine) {
@@ -508,10 +521,9 @@ class VodPlayerUiController(
         }
 
         val subTracks = currentEngine.getSubtitleTracks()
-        val activeOrFirstTextTrack = subTracks.firstOrNull { it.isSelected && !it.isBitmapBased }
-            ?: subTracks.firstOrNull { !it.isBitmapBased }
+        val bestTextTrack = SubtitleExtractor.selectBestSourceSubtitleTrack(subTracks)
 
-        if (activeOrFirstTextTrack == null && externalSubtitleUrl.isNullOrBlank() && currentEngine.liveCueBuffer.count() == 0) {
+        if (bestTextTrack == null && externalSubtitleUrl.isNullOrBlank() && currentEngine.liveCueBuffer.count() == 0) {
             val onlyBitmap = subTracks.any { it.isBitmapBased }
             val msg = if (onlyBitmap) {
                 "Only image-based (PGS/VobSub) subtitles found; text subtitles needed for AI translation"
@@ -522,39 +534,37 @@ class VodPlayerUiController(
             return
         }
 
-        if (activeOrFirstTextTrack != null && !activeOrFirstTextTrack.isSelected) {
-            currentEngine.selectSubtitleTrack(activeOrFirstTextTrack)
-        }
-
+        // Do NOT call selectSubtitleTrack before container/HLS extraction so we never interrupt ExoPlayer buffering!
         aiJob?.cancel()
         liveIncrementalJob?.cancel()
         isTranslating = true
         updateAiButtonUi()
 
         val okHttp = currentEngine.subtitleHttpClient
+        val streamMeta = currentEngine.latestStreamMetadata
         aiJob = lifecycleScope.launch {
             try {
-                if (currentEngine.liveCueBuffer.count() == 0) {
-                    delay(900L)
-                }
-
-                var rawCues = SubtitleExtractor.extractAllSubtitles(
+                val result = SubtitleExtractor.extractAllSubtitlesDetailed(
                     context = activity,
                     streamUri = streamUri,
                     headers = currentEngine.sanitizedHeaders.ifEmpty { headers },
-                    preferredLanguage = activeOrFirstTextTrack?.languageCode,
+                    preferredLanguage = bestTextTrack?.languageCode,
                     externalSubtitleUrl = externalSubtitleUrl,
                     liveBuffer = currentEngine.liveCueBuffer,
-                    httpClient = okHttp
+                    httpClient = okHttp,
+                    streamMetadata = streamMeta
                 )
 
-                var usedLive = false
+                var rawCues = result.cues
+                var usedLive = result.source == ExtractionSource.LIVE_BUFFER
+
                 if (rawCues.isEmpty()) {
-                    delay(1200L)
-                    rawCues = currentEngine.liveCueBuffer.snapshotAll()
-                }
-                if (rawCues.isNotEmpty() && currentEngine.liveCueBuffer.count() == rawCues.size) {
                     usedLive = true
+                    if (bestTextTrack != null && !bestTextTrack.isSelected) {
+                        currentEngine.selectSubtitleTrack(bestTextTrack)
+                    }
+                    delay(1400L)
+                    rawCues = currentEngine.liveCueBuffer.snapshotAll()
                 }
 
                 if (rawCues.isEmpty()) {
@@ -562,7 +572,7 @@ class VodPlayerUiController(
                     updateAiButtonUi()
                     Toast.makeText(
                         activity,
-                        "No dialogue cues buffered yet. Try again once subtitles appear.",
+                        "No dialogue cues extracted yet. Try again once subtitles appear.",
                         Toast.LENGTH_LONG
                     ).show()
                     return@launch
@@ -577,7 +587,7 @@ class VodPlayerUiController(
                 )
 
                 isTranslating = false
-                lastLiveCueTranslatedCount = rawCues.size
+                lastLiveCueTranslatedCount = if (usedLive) rawCues.size else 0
                 applyTranslatedCues(apiKey, language, translated, isLiveStreamFallback = usedLive)
                 Toast.makeText(
                     activity,

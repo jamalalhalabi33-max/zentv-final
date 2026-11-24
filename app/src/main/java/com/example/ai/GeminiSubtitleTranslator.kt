@@ -10,6 +10,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import com.example.player.FastDns
 import java.util.concurrent.TimeUnit
 
 /**
@@ -25,15 +26,17 @@ object GeminiSubtitleTranslator {
     const val MODEL_ID = "gemini-3.1-flash-lite"
     const val DEFAULT_GENERATE_URL =
         "https://generativelanguage.googleapis.com/v1beta/models/$MODEL_ID:generateContent"
-    private const val REQUEST_TIMEOUT_MS = 60_000L
+    private const val REQUEST_TIMEOUT_MS = 90_000L
     private const val TEST_TIMEOUT_MS = 20_000L
+    private const val MAX_OUTPUT_TOKENS = 65_536
     private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
     private val sharedHttpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
+            .dns(FastDns)
             .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(60, TimeUnit.SECONDS)
-            .writeTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(90, TimeUnit.SECONDS)
+            .writeTimeout(25, TimeUnit.SECONDS)
             .build()
     }
 
@@ -201,6 +204,7 @@ object GeminiSubtitleTranslator {
 
         val generationConfig = JSONObject().apply {
             put("temperature", 0.2)
+            put("maxOutputTokens", MAX_OUTPUT_TOKENS)
             put("responseMimeType", "application/json")
             put("responseSchema", responseSchema)
         }

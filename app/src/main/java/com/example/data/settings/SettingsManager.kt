@@ -171,7 +171,8 @@ class SettingsManager(private val context: Context) {
         forceNewTask: Boolean = true,
         headers: Map<String, String> = emptyMap(),
         isVod: Boolean = false,
-        streamTitle: String? = null
+        streamTitle: String? = null,
+        subtitleUrl: String? = null
     ): Intent? {
         val cleanUrl = streamUrl.replace("\r", "").replace("\n", "").trim().replace(" ", "%20")
         if (cleanUrl.isEmpty()) return null
@@ -202,6 +203,9 @@ class SettingsManager(private val context: Context) {
                 putExtra(com.example.player.PlayerActivity.EXTRA_IS_VOD, isVod)
                 if (!streamTitle.isNullOrBlank()) {
                     putExtra(com.example.player.PlayerActivity.EXTRA_TITLE, streamTitle)
+                }
+                if (!subtitleUrl.isNullOrBlank()) {
+                    putExtra(com.example.player.PlayerActivity.EXTRA_SUBTITLE_URL, subtitleUrl)
                 }
                 for ((key, value) in cleanHeaders) {
                     putExtra("header_$key", value)

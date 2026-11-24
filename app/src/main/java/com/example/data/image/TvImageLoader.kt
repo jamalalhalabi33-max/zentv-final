@@ -406,15 +406,27 @@ class TvImageLoader private constructor(context: Context) {
         } catch (_: Exception) {}
     }
 
+    private fun evictNetworkIdleAsync(cancelPending: Boolean) {
+        val t = Thread {
+            runCatching {
+                if (cancelPending) {
+                    okHttpClient.dispatcher.cancelAll()
+                }
+                okHttpClient.connectionPool.evictAll()
+            }
+        }
+        t.isDaemon = true
+        t.start()
+    }
+
     /**
-     * Proactively frees bitmap memory cache & sockets right before/when switching to external video player,
+     * Proactively frees bitmap memory cache & sockets right before/when switching to video player,
      * dramatically reducing LMK process kills on 1GB RAM TV sticks while keeping Favorites disk cache intact.
      */
     fun releaseForPlayback() {
         recentPreloadUrls.evictAll()
-        okHttpClient.dispatcher.cancelAll()
-        okHttpClient.connectionPool.evictAll()
         imageLoader.memoryCache?.clear()
+        evictNetworkIdleAsync(cancelPending = true)
     }
 
     fun trimMemory(level: Int) {
@@ -424,12 +436,12 @@ class TvImageLoader private constructor(context: Context) {
         ) {
             recentPreloadUrls.evictAll()
             imageLoader.memoryCache?.clear()
-            okHttpClient.connectionPool.evictAll()
+            evictNetworkIdleAsync(cancelPending = false)
         } else if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
             level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
         ) {
             imageLoader.memoryCache?.trimMemory(level)
-            okHttpClient.connectionPool.evictAll()
+            evictNetworkIdleAsync(cancelPending = false)
         }
     }
 
