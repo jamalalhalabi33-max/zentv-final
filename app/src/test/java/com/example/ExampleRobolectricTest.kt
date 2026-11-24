@@ -1,10 +1,14 @@
 package com.example
 
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.MimeTypes
+import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.db.ZenDatabaseHelper
 import com.example.data.model.Channel
 import com.example.data.model.Playlist
 import org.junit.Assert.*
+import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -13,6 +17,16 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class ExampleRobolectricTest {
+
+    @Before
+    fun resetSessionState() {
+        ZenTvApplication.hasActiveNavigationSession = false
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        context.getSharedPreferences("zentv_nav_state", android.content.Context.MODE_PRIVATE)
+            .edit()
+            .clear()
+            .commit()
+    }
 
     @Test
     fun `launch MainActivity starts on Favorites tab with search unfocused`() {
@@ -990,7 +1004,7 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `PlayerActivity uses Media3 PlayerView controls on VOD and raw zero-UI surface on Live TV`() {
+    fun `PlayerActivity uses native ZenTV VOD HUD on Movies and raw zero-UI surface on Live TV`() {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
 
         val vodIntent = android.content.Intent(context, com.example.player.PlayerActivity::class.java).apply {
@@ -1004,9 +1018,30 @@ class ExampleRobolectricTest {
         ).setup()
         val vodActivity = vodController.get()
         val playerView = vodActivity.findViewById<androidx.media3.ui.PlayerView>(R.id.vod_player_view)
-        assertNotNull("Movies & Shows must attach Media3 PlayerView controls", playerView)
-        assertTrue(playerView.useController)
+        val nativeHud = vodActivity.findViewById<android.view.View>(R.id.vod_controller_overlay)
+        val btnSoundtrack = vodActivity.findViewById<android.view.View>(R.id.btn_vod_soundtrack)
+        val btnSubtitles = vodActivity.findViewById<android.view.View>(R.id.btn_vod_subtitles)
+        val btnAiTranslate = vodActivity.findViewById<android.view.View>(R.id.btn_vod_ai_translate)
+        val btnPlayPause = vodActivity.findViewById<android.view.View>(R.id.btn_vod_play_pause)
+        val btnDecoder = vodActivity.findViewById<android.view.View>(R.id.btn_vod_decoder)
+        val timeBar = vodActivity.findViewById<androidx.media3.ui.DefaultTimeBar>(R.id.vod_time_bar)
+
+        assertNotNull("Movies & Shows must render PlayerView", playerView)
+        assertFalse("Stock HTML-like Media3 controller must be disabled", playerView.useController)
         assertNotNull(playerView.player)
+        assertNotNull("Native ZenTV VOD controller overlay must be attached", nativeHud)
+        assertNotNull(btnSoundtrack)
+        assertNotNull(btnSubtitles)
+        assertNotNull(btnAiTranslate)
+        assertNotNull(btnPlayPause)
+        assertNotNull(btnDecoder)
+        assertNotNull(timeBar)
+        assertTrue(btnSoundtrack.isFocusable)
+        assertTrue(btnAiTranslate.isFocusable)
+        assertEquals(
+            "Inception",
+            vodActivity.findViewById<android.widget.TextView>(R.id.tv_vod_title).text.toString()
+        )
         vodController.pause().stop().destroy()
 
         val liveIntent = android.content.Intent(context, com.example.player.PlayerActivity::class.java).apply {
@@ -1022,6 +1057,191 @@ class ExampleRobolectricTest {
             "Live TV must keep zero-UI raw surface without PlayerView overlay",
             liveActivity.findViewById<android.view.View>(R.id.vod_player_view)
         )
+        assertNull(
+            "Live TV must not attach VOD controller overlay",
+            liveActivity.findViewById<android.view.View>(R.id.vod_controller_overlay)
+        )
         liveController.pause().stop().destroy()
+    }
+
+    @Test
+    fun `ZeroStreamEngine detects mtk 10bit decoder failure, extracts codec name, and ranks universal SW decoder first`() {
+        val mtkInitCause = IllegalStateException(
+            "Decoder init failed: c2.mtk.hevc.decoder, Format(1, null, video/x-matroska, video/hevc, " +
+                "hvc1.2.4.L150.90, -1, und, [3832, 1600, -1.0, ColorInfo(BT709, Limited range, " +
+                "SDR SMPTE 170M, false, 10bit Luma, 10bit Chroma)], [-1, -1, -1])"
+        )
+        val initEx = PlaybackException(
+            "Decoder init error",
+            mtkInitCause,
+            PlaybackException.ERROR_CODE_DECODER_INIT_FAILED
+        )
+        assertTrue(com.example.player.ZeroStreamEngine.isCodecOrRenderFailure(initEx))
+        assertEquals(
+            "c2.mtk.hevc.decoder",
+            com.example.player.ZeroStreamEngine.extractFailedCodecName(initEx, null, null)
+        )
+
+        val runtimeEx = PlaybackException(
+            "Decoder failed: c2.mtk.hevc.decoder",
+            IllegalStateException("Decoder failed: c2.mtk.hevc.decoder"),
+            PlaybackException.ERROR_CODE_DECODING_FAILED
+        )
+        assertTrue(com.example.player.ZeroStreamEngine.isCodecOrRenderFailure(runtimeEx))
+        assertEquals(
+            "c2.mtk.hevc.decoder",
+            com.example.player.ZeroStreamEngine.extractFailedCodecName(runtimeEx, null, null)
+        )
+
+        val mtkHw = MediaCodecInfo.newInstance(
+            "c2.mtk.hevc.decoder",
+            MimeTypes.VIDEO_H265,
+            MimeTypes.VIDEO_H265,
+            null,
+            true,
+            false,
+            true,
+            false,
+            false
+        )
+        val otherHw = MediaCodecInfo.newInstance(
+            "c2.qti.hevc.decoder",
+            MimeTypes.VIDEO_H265,
+            MimeTypes.VIDEO_H265,
+            null,
+            true,
+            false,
+            true,
+            false,
+            false
+        )
+        val swHevc = MediaCodecInfo.newInstance(
+            "c2.android.hevc.decoder",
+            MimeTypes.VIDEO_H265,
+            MimeTypes.VIDEO_H265,
+            null,
+            false,
+            true,
+            false,
+            false,
+            false
+        )
+
+        val ranked = com.example.player.ZeroStreamEngine.rankDecoderInfos(
+            rawInfos = listOf(mtkHw, otherHw, swHevc),
+            mimeType = MimeTypes.VIDEO_H265,
+            useSoftwareVideoFirst = true,
+            useSoftwareAudioFirst = true,
+            amlogicFix = false,
+            blacklistedCodecs = setOf("c2.mtk.hevc.decoder")
+        )
+        assertFalse(ranked.any { it.name == "c2.mtk.hevc.decoder" })
+        assertEquals("c2.android.hevc.decoder", ranked.first().name)
+    }
+
+    @Test
+    fun `AI subtitle translator supports only EN TR AR, passes full title in one request, and preserves timings`() {
+        assertEquals(
+            listOf(
+                com.example.ai.AiSubtitleLanguage.ENGLISH,
+                com.example.ai.AiSubtitleLanguage.TURKISH,
+                com.example.ai.AiSubtitleLanguage.ARABIC
+            ),
+            com.example.ai.AiSubtitleLanguage.entries.toList()
+        )
+
+        val cues = listOf(
+            com.example.ai.TimedSubtitleCue(0, 1_250_000L, 4_500_000L, "Hello, Paul."),
+            com.example.ai.TimedSubtitleCue(1, 5_000_000L, 8_750_000L, "The spice must flow."),
+            com.example.ai.TimedSubtitleCue(2, 10_000_000L, 12_100_000L, "Follow the path.")
+        )
+        val prompt = com.example.ai.GeminiSubtitleTranslator.buildSingleRequestPrompt(
+            movieOrShowTitle = "Dune: Part Two (2024)",
+            targetLanguage = com.example.ai.AiSubtitleLanguage.TURKISH,
+            cues = cues
+        )
+        assertTrue(prompt.contains("Dune: Part Two (2024)"))
+        assertTrue(prompt.contains("Turkish"))
+        assertTrue(prompt.contains("Hello, Paul."))
+        assertTrue(prompt.contains("Follow the path."))
+
+        // Omit cue id=2 on purpose to verify non-shifted fallback on missing item
+        val jsonPayload = """
+            {
+              "translations": [
+                {"id": 0, "text": "Merhaba, Paul."},
+                {"id": 1, "text": "Baharat akmalı."}
+              ]
+            }
+        """.trimIndent()
+        val translated = com.example.ai.GeminiSubtitleTranslator.applyTranslatedPayload(cues, jsonPayload)
+        assertEquals(3, translated.size)
+        assertEquals(1_250_000L, translated[0].startUs)
+        assertEquals(4_500_000L, translated[0].endUs)
+        assertEquals("Merhaba, Paul.", translated[0].text)
+        assertEquals(5_000_000L, translated[1].startUs)
+        assertEquals(8_750_000L, translated[1].endUs)
+        assertEquals("Baharat akmalı.", translated[1].text)
+        assertEquals(10_000_000L, translated[2].startUs)
+        assertEquals(12_100_000L, translated[2].endUs)
+        assertEquals("Follow the path.", translated[2].text)
+    }
+
+    @Test
+    fun `MainActivity background pause and recreate restores exact Stalker portal and category navigation`() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val db = ZenDatabaseHelper.getInstance(context)
+        val portal = com.example.data.stalker.StalkerPortal(
+            id = "portal_bg_1",
+            name = "Main OTT",
+            portalUrl = "http://main.light-ott.net/c/",
+            endpointUrl = "http://main.light-ott.net/portal.php",
+            macAddress = "A0:BB:3E:02:40:2B",
+            serialNumber = "SERIAL123",
+            deviceId = "DEV123",
+            lastToken = "tok_123"
+        )
+        db.insertStalkerPortal(portal)
+
+        val navPrefs = context.getSharedPreferences("zentv_nav_state", android.content.Context.MODE_PRIVATE)
+        val stalkerJson = org.json.JSONObject().apply {
+            put("level", 3)
+            put("portalId", portal.id)
+            put("mediaType", com.example.data.stalker.StalkerMediaType.VOD.name)
+            put("returnToFavoritesOnBack", false)
+            put("searchQuery", "dune")
+            put("scrollPos", 4)
+            put(
+                "category",
+                org.json.JSONObject().apply {
+                    put("id", "cat_scifi")
+                    put("title", "Sci-Fi Movies")
+                    put("mediaType", com.example.data.stalker.StalkerMediaType.VOD.name)
+                    put("isAllCategory", false)
+                    put("isFavorite", false)
+                }
+            )
+        }.toString()
+
+        navPrefs.edit()
+            .putInt("nav_tab", 2)
+            .putString("nav_stalker_state", stalkerJson)
+            .apply()
+        ZenTvApplication.hasActiveNavigationSession = true
+
+        val recreated = org.robolectric.Robolectric.buildActivity(MainActivity::class.java)
+            .setup()
+        val activity = recreated.get()
+        org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+
+        val flipper = activity.findViewById<android.widget.ViewFlipper>(R.id.content_flipper)
+        val stalkerTab = activity.findViewById<android.view.View>(R.id.nav_tab_stalker)
+        assertEquals("Background resume must restore Stalker tab (index 2)", 2, flipper.displayedChild)
+        assertTrue("Stalker nav rail tab must stay selected", stalkerTab.isSelected)
+
+        // Clean background pause keeps active session true; finishing back exit clears it
+        recreated.pause()
+        assertTrue(ZenTvApplication.hasActiveNavigationSession)
+        recreated.stop().destroy()
     }
 }

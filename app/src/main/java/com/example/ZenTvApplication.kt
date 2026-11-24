@@ -23,4 +23,9 @@ class ZenTvApplication : Application() {
         TvImageLoader.get(this).trimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)
         SQLiteDatabase.releaseMemory()
     }
+
+    companion object {
+        @Volatile
+        var hasActiveNavigationSession: Boolean = false
+    }
 }

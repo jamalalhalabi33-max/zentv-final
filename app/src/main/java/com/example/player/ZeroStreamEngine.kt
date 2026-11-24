@@ -2,7 +2,9 @@ package com.example.player
 
 import android.app.ActivityManager
 import android.content.Context
+import android.media.MediaFormat
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -14,22 +16,36 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
+import androidx.media3.common.util.Consumer
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.Renderer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.mediacodec.MediaCodecAdapter
 import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
+import androidx.media3.exoplayer.mediacodec.MediaCodecRenderer
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
+import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
+import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
+import androidx.media3.exoplayer.video.VideoRendererEventListener
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.mp4.FragmentedMp4Extractor
 import androidx.media3.extractor.mp4.Mp4Extractor
+import androidx.media3.extractor.text.CuesWithTiming
+import androidx.media3.extractor.text.DefaultSubtitleParserFactory
+import androidx.media3.extractor.text.SubtitleParser
 import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
+import com.example.ai.LiveCueCaptureBuffer
 import com.example.settings.PlayerSettings
 import okhttp3.ConnectionPool
 import okhttp3.Cookie
@@ -37,8 +53,43 @@ import okhttp3.CookieJar
 import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+
+@OptIn(UnstableApi::class)
+data class VodAudioTrack(
+    val groupIndex: Int,
+    val trackIndex: Int,
+    val group: Tracks.Group,
+    val format: Format,
+    val displayTitle: String,
+    val subtitle: String,
+    val isSelected: Boolean,
+    val isSupported: Boolean
+)
+
+@OptIn(UnstableApi::class)
+data class VodSubtitleTrack(
+    val groupIndex: Int,
+    val trackIndex: Int,
+    val group: Tracks.Group,
+    val format: Format,
+    val displayTitle: String,
+    val languageCode: String?,
+    val isSelected: Boolean,
+    val isBitmapBased: Boolean
+)
+
+data class DecoderRecoveryRequest(
+    val resumePosMs: Long,
+    val forceSoftwareVideo: Boolean,
+    val forceSoftwareAudio: Boolean,
+    val forceStereoPcm: Boolean,
+    val useTextureView: Boolean,
+    val preferUniversal8Bit: Boolean,
+    val reason: String
+)
 
 @OptIn(UnstableApi::class)
 class ZeroStreamEngine(
@@ -46,6 +97,13 @@ class ZeroStreamEngine(
     private val settings: PlayerSettings,
     private val extraHeaders: Map<String, String> = emptyMap(),
     private val isVodContent: Boolean = false,
+    val forceSoftwareVideo: Boolean = false,
+    val forceSoftwareAudio: Boolean = false,
+    val forceStereoPcm: Boolean = false,
+    val preferUniversal8Bit: Boolean = false,
+    private val recoveryTier: Int = 0,
+    val liveCueBuffer: LiveCueCaptureBuffer = LiveCueCaptureBuffer(),
+    private val onEngineRecoveryNeeded: ((DecoderRecoveryRequest) -> Unit)? = null,
     private val onVodFatalError: ((String) -> Unit)? = null
 ) {
     private val tag = "ZeroStreamEngine"
@@ -54,10 +112,19 @@ class ZeroStreamEngine(
     var player: ExoPlayer? = null
         private set
 
+    var httpClient: OkHttpClient? = null
+        private set
+
+    var sanitizedHeaders: Map<String, String> = emptyMap()
+        private set
+
     private lateinit var mediaSourceFactory: DefaultMediaSourceFactory
     private var currentMediaItem: MediaItem? = null
     private var currentStreamUri: Uri? = null
     private var detectedContainerMimeType: String? = null
+
+    private var activeVideoDecoderName: String? = null
+    private var activeAudioDecoderName: String? = null
 
     private var lastObservedPositionMs: Long = -1L
     private var positionStallCount = 0
@@ -67,6 +134,7 @@ class ZeroStreamEngine(
     private var consecutiveErrorCount = 0
     private var lastErrorTimestamp = 0L
     private var lastStaticResumePosMs: Long = 0L
+    private var recoveryTriggered = false
 
     private val watchdogRunnable = object : Runnable {
         override fun run() {
@@ -79,8 +147,8 @@ class ZeroStreamEngine(
 
     fun initPlayer(): ExoPlayer {
         val cleanHeaders = sanitizeHeaders(extraHeaders)
+        sanitizedHeaders = cleanHeaders
 
-        // Lightweight in-memory CookieJar for IPTV redirects & token sessions
         val sessionCookieJar = object : CookieJar {
             private val cookieStore = ConcurrentHashMap<String, List<Cookie>>()
             override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
@@ -93,26 +161,25 @@ class ZeroStreamEngine(
             }
         }
 
-        // High-speed OkHttpClient: FastDns (0ms cached lookup), 45s ConnectionPool keeps TCP+TLS warm
-        // across 30s chunk reloads without holding dead stale sockets for 15 minutes
-        val okHttpClient = OkHttpClient.Builder()
+        val okHttp = OkHttpClient.Builder()
             .dns(FastDns)
             .cookieJar(sessionCookieJar)
-            .connectTimeout(3000, TimeUnit.MILLISECONDS)
-            .readTimeout(8000, TimeUnit.MILLISECONDS)
-            .writeTimeout(3000, TimeUnit.MILLISECONDS)
+            .connectTimeout(4000, TimeUnit.MILLISECONDS)
+            .readTimeout(12000, TimeUnit.MILLISECONDS)
+            .writeTimeout(4000, TimeUnit.MILLISECONDS)
             .connectionPool(ConnectionPool(8, 45, TimeUnit.SECONDS))
             .retryOnConnectionFailure(true)
             .followRedirects(true)
             .followSslRedirects(true)
             .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
             .build()
+        httpClient = okHttp
 
         val userAgent = cleanHeaders["User-Agent"]
             ?: cleanHeaders["user-agent"]
-            ?: "ZeroStream/2.1 (Linux; Android; ExoPlayer/1.5.1)"
+            ?: "ZeroStream/2.2 (Linux; Android; ExoPlayer/1.5.1)"
 
-        val httpDataSourceFactory = OkHttpDataSource.Factory(okHttpClient)
+        val httpDataSourceFactory = OkHttpDataSource.Factory(okHttp)
             .setUserAgent(userAgent)
 
         if (cleanHeaders.isNotEmpty()) {
@@ -121,41 +188,40 @@ class ZeroStreamEngine(
 
         val upstreamDataSourceFactory = DefaultDataSource.Factory(context, httpDataSourceFactory)
 
-        // Optimized Extractors:
-        // - Ignore faulty MP4/fMP4 edit lists that freeze static MP4s
-        // - Allow non-IDR keyframes & access unit detection for fast TS lock
-        // - Never force CBR seeking globally (prevents false seekability on live TS streams)
         val extractorsFactory = DefaultExtractorsFactory()
             .setTsExtractorFlags(
                 DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
-                DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS
+                    DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS
             )
             .setTsExtractorTimestampSearchBytes(600 * 188)
             .setMp4ExtractorFlags(Mp4Extractor.FLAG_WORKAROUND_IGNORE_EDIT_LISTS)
             .setFragmentedMp4ExtractorFlags(FragmentedMp4Extractor.FLAG_WORKAROUND_IGNORE_EDIT_LISTS)
 
-        mediaSourceFactory = DefaultMediaSourceFactory(upstreamDataSourceFactory, extractorsFactory)
+        val capturingSubFactory = CapturingSubtitleParserFactory(
+            delegate = DefaultSubtitleParserFactory(),
+            buffer = liveCueBuffer
+        )
 
-        // Memory & heap-aware LoadControl to avoid OOM on large MKV/MP4 files on standard Android heaps
+        mediaSourceFactory = DefaultMediaSourceFactory(upstreamDataSourceFactory, extractorsFactory)
+            .setSubtitleParserFactory(capturingSubFactory)
+
         val isLowRam = isLowRamDevice()
         val maxHeapMb = Runtime.getRuntime().maxMemory() / (1024L * 1024L)
         val constrainedHeap = isLowRam || maxHeapMb <= 256L
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                /* minBufferMs = */ if (constrainedHeap) 6_000 else 10_000,
-                /* maxBufferMs = */ if (constrainedHeap) 14_000 else 24_000,
-                /* bufferForPlaybackMs = */ if (isVodContent) 250 else 60,
-                /* bufferForPlaybackAfterRebufferMs = */ if (isVodContent) 500 else 250
+                if (constrainedHeap) 6_000 else 10_000,
+                if (constrainedHeap) 14_000 else 24_000,
+                if (isVodContent) 250 else 60,
+                if (isVodContent) 500 else 250
             )
             .setTargetBufferBytes(if (constrainedHeap) 16 * 1024 * 1024 else 32 * 1024 * 1024)
             .setPrioritizeTimeOverSizeThresholds(true)
             .setBackBuffer(if (constrainedHeap) 5_000 else 10_000, true)
             .build()
 
-        // TrackSelector: disable tunneling (prevents AMLogic video freeze while audio plays)
-        // and allow seamless adaptiveness across profile/resolution transitions
         val trackSelector = DefaultTrackSelector(context).apply {
-            parameters = buildUponParameters()
+            val builder = buildUponParameters()
                 .setTunnelingEnabled(false)
                 .setAllowVideoMixedMimeTypeAdaptiveness(true)
                 .setAllowVideoNonSeamlessAdaptiveness(true)
@@ -163,23 +229,28 @@ class ZeroStreamEngine(
                 .setAllowAudioMixedSampleRateAdaptiveness(true)
                 .setAllowAudioMixedChannelCountAdaptiveness(true)
                 .setExceedRendererCapabilitiesIfNecessary(true)
-                .build()
+                .setExceedVideoConstraintsIfNecessary(true)
+                .setExceedAudioConstraintsIfNecessary(true)
+            if (forceStereoPcm) {
+                builder.setMaxAudioChannelCount(2)
+            }
+            parameters = builder.build()
         }
 
-        // RenderersFactory: safe joining time (5000ms prevents video drop freezes) + decoder fallback
-        val renderersFactory = DefaultRenderersFactory(context).apply {
+        val renderersFactory = UniversalRenderersFactory(
+            context = context,
+            preferUniversal8Bit = preferUniversal8Bit || forceSoftwareVideo
+        ).apply {
             setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF)
             setAllowedVideoJoiningTimeMs(5000L)
             setEnableDecoderFallback(true)
             setMediaCodecSelector(buildCodecSelector())
         }
 
-        // High initial bitrate estimate prevents adaptive streams starting at low quality
         val bandwidthMeter = DefaultBandwidthMeter.Builder(context)
             .setInitialBitrateEstimate(12_000_000L)
             .build()
 
-        // Never handle audio focus (nothing should pause playback, even notifications)
         val audioAttributes = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
             .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
@@ -190,12 +261,12 @@ class ZeroStreamEngine(
             .setLoadControl(loadControl)
             .setMediaSourceFactory(mediaSourceFactory)
             .setBandwidthMeter(bandwidthMeter)
-            .setAudioAttributes(audioAttributes, /* handleAudioFocus = */ false)
+            .setAudioAttributes(audioAttributes, false)
             .setWakeMode(C.WAKE_MODE_NETWORK)
             .setPauseAtEndOfMediaItems(false)
             .setUsePlatformDiagnostics(false)
             .setVideoChangeFrameRateStrategy(
-                if (settings.autoFrameRate) {
+                if (settings.autoFrameRate && !preferUniversal8Bit) {
                     C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS
                 } else {
                     C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF
@@ -221,36 +292,38 @@ class ZeroStreamEngine(
         }
     }
 
-    private fun buildCodecSelector(): MediaCodecSelector {
+    fun buildCodecSelector(): MediaCodecSelector {
         return MediaCodecSelector { mimeType, requiresSecureDecoder, requiresTunnelingDecoder ->
-            val tunneling = if (settings.amlogicFix) false else requiresTunnelingDecoder
-            val infos = try {
-                MediaCodecSelector.DEFAULT.getDecoderInfos(mimeType, requiresSecureDecoder, tunneling)
-            } catch (_: Exception) {
-                emptyList<MediaCodecInfo>()
-            }
-
-            val isVideo = MimeTypes.isVideo(mimeType)
-            val isAudio = MimeTypes.isAudio(mimeType)
-
-            val useSoftwareOnly = (isVideo && !settings.hardwareVideoDecoding) ||
-                (isAudio && !settings.hardwareAudioDecoding)
-
-            if (useSoftwareOnly) {
-                val swOnly = infos.filter {
-                    it.softwareOnly ||
-                    it.name.startsWith("OMX.google.", ignoreCase = true) ||
-                    it.name.startsWith("c2.android.", ignoreCase = true)
-                }
-                swOnly.ifEmpty { infos }
-            } else if (settings.amlogicFix && isVideo) {
-                // Keep non-tunneled hardware decoders first, avoiding broken secure/tunneled variants
-                val nonTunneled = infos.filter { !it.tunneling }
-                nonTunneled.ifEmpty { infos }
-            } else {
-                infos
-            }
+            selectDecodersForMime(
+                mimeType = mimeType,
+                requiresSecureDecoder = requiresSecureDecoder,
+                requiresTunnelingDecoder = requiresTunnelingDecoder
+            )
         }
+    }
+
+    internal fun selectDecodersForMime(
+        mimeType: String,
+        requiresSecureDecoder: Boolean,
+        requiresTunnelingDecoder: Boolean,
+        provider: ((String, Boolean, Boolean) -> List<MediaCodecInfo>)? = null
+    ): List<MediaCodecInfo> {
+        val tunneling = if (settings.amlogicFix || isVodContent) false else requiresTunnelingDecoder
+        val rawInfos = try {
+            provider?.invoke(mimeType, requiresSecureDecoder, tunneling)
+                ?: MediaCodecSelector.DEFAULT.getDecoderInfos(mimeType, requiresSecureDecoder, tunneling)
+        } catch (_: Exception) {
+            emptyList()
+        }
+
+        return rankDecoderInfos(
+            rawInfos = rawInfos,
+            mimeType = mimeType,
+            useSoftwareVideoFirst = forceSoftwareVideo || !settings.hardwareVideoDecoding,
+            useSoftwareAudioFirst = forceSoftwareAudio || !settings.hardwareAudioDecoding,
+            amlogicFix = settings.amlogicFix,
+            blacklistedCodecs = sessionBlacklistedCodecs
+        )
     }
 
     fun buildMediaItem(uri: Uri): MediaItem {
@@ -258,12 +331,9 @@ class ZeroStreamEngine(
         detectedContainerMimeType = null
         uri.host?.let { FastDns.prewarm(it) }
 
-        val uriStr = uri.toString().lowercase()
+        val uriStr = uri.toString().lowercase(Locale.US)
         val builder = MediaItem.Builder().setUri(uri)
 
-        // Set explicit MIME hints ONLY when unambiguous so static MP4/MKV/TS work natively
-        // IMPORTANT: Do NOT set LiveConfiguration on progressive files (MP4/MKV/TS), as that
-        // breaks static VOD playback and triggers timeline/offset freezes.
         when {
             uriStr.endsWith(".m3u8") ||
                 uriStr.contains(".m3u8?") ||
@@ -289,7 +359,7 @@ class ZeroStreamEngine(
     }
 
     private fun isLocalUri(): Boolean {
-        val scheme = currentStreamUri?.scheme?.lowercase()
+        val scheme = currentStreamUri?.scheme?.lowercase(Locale.US)
         return scheme == "file" || scheme == "content"
     }
 
@@ -317,6 +387,148 @@ class ZeroStreamEngine(
         exo.seekTo(target)
     }
 
+    fun getAudioTracks(): List<VodAudioTrack> {
+        val exo = player ?: return emptyList()
+        val result = ArrayList<VodAudioTrack>()
+        var trackCounter = 0
+        exo.currentTracks.groups.forEachIndexed { groupIdx, group ->
+            if (group.type != C.TRACK_TYPE_AUDIO) return@forEachIndexed
+            for (i in 0 until group.length) {
+                val fmt = group.getTrackFormat(i)
+                trackCounter++
+                val langName = resolveLanguageName(fmt.language)
+                val label = fmt.label?.trim().orEmpty()
+                val title = when {
+                    langName != null && label.isNotBlank() && !label.equals(langName, ignoreCase = true) ->
+                        "$langName — $label"
+                    langName != null -> langName
+                    label.isNotBlank() -> label
+                    else -> "Audio Track $trackCounter"
+                }
+                val codecTag = formatCodecShortName(fmt.sampleMimeType, fmt.codecs)
+                val channelTag = formatChannels(fmt.channelCount)
+                val bitrateTag = if (fmt.bitrate > 0) "${fmt.bitrate / 1000} kbps" else ""
+                val subtitle = listOf(codecTag, channelTag, bitrateTag)
+                    .filter { it.isNotBlank() }
+                    .joinToString(" • ")
+
+                result.add(
+                    VodAudioTrack(
+                        groupIndex = groupIdx,
+                        trackIndex = i,
+                        group = group,
+                        format = fmt,
+                        displayTitle = title,
+                        subtitle = subtitle,
+                        isSelected = group.isTrackSelected(i),
+                        isSupported = group.isTrackSupported(i)
+                    )
+                )
+            }
+        }
+        return result
+    }
+
+    fun selectAudioTrack(track: VodAudioTrack) {
+        val exo = player ?: return
+        val params = exo.trackSelectionParameters
+            .buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+            .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+            .addOverride(TrackSelectionOverride(track.group.mediaTrackGroup, track.trackIndex))
+            .build()
+        exo.trackSelectionParameters = params
+    }
+
+    fun getSubtitleTracks(): List<VodSubtitleTrack> {
+        val exo = player ?: return emptyList()
+        val result = ArrayList<VodSubtitleTrack>()
+        var counter = 0
+        exo.currentTracks.groups.forEachIndexed { groupIdx, group ->
+            if (group.type != C.TRACK_TYPE_TEXT) return@forEachIndexed
+            for (i in 0 until group.length) {
+                val fmt = group.getTrackFormat(i)
+                counter++
+                val langName = resolveLanguageName(fmt.language)
+                val label = fmt.label?.trim().orEmpty()
+                val title = when {
+                    langName != null && label.isNotBlank() && !label.equals(langName, ignoreCase = true) ->
+                        "$langName ($label)"
+                    langName != null -> langName
+                    label.isNotBlank() -> label
+                    else -> "Subtitle $counter"
+                }
+                val mime = fmt.sampleMimeType
+                val isBitmap = mime == MimeTypes.APPLICATION_PGS ||
+                    mime == MimeTypes.APPLICATION_VOBSUB ||
+                    mime == MimeTypes.APPLICATION_DVBSUBS
+                result.add(
+                    VodSubtitleTrack(
+                        groupIndex = groupIdx,
+                        trackIndex = i,
+                        group = group,
+                        format = fmt,
+                        displayTitle = title,
+                        languageCode = fmt.language,
+                        isSelected = group.isTrackSelected(i),
+                        isBitmapBased = isBitmap
+                    )
+                )
+            }
+        }
+        return result
+    }
+
+    fun selectSubtitleTrack(track: VodSubtitleTrack?) {
+        val exo = player ?: return
+        val builder = exo.trackSelectionParameters
+            .buildUpon()
+            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+        if (track == null) {
+            builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+        } else {
+            builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            builder.addOverride(TrackSelectionOverride(track.group.mediaTrackGroup, track.trackIndex))
+        }
+        exo.trackSelectionParameters = builder.build()
+    }
+
+    private fun resolveLanguageName(langCode: String?): String? {
+        val clean = langCode?.trim()?.lowercase(Locale.US)
+        if (clean.isNullOrEmpty() || clean == "und" || clean == "unknown") return null
+        val display = Locale.forLanguageTag(clean).getDisplayLanguage(Locale.ENGLISH)
+        return display.takeIf { it.isNotBlank() && !it.equals(clean, ignoreCase = true) }
+            ?.replaceFirstChar { it.uppercase() }
+            ?: clean.uppercase(Locale.US)
+    }
+
+    private fun formatCodecShortName(mime: String?, codecs: String?): String {
+        return when (mime?.lowercase(Locale.US)) {
+            MimeTypes.AUDIO_AAC -> "AAC"
+            MimeTypes.AUDIO_AC3 -> "Dolby AC3"
+            MimeTypes.AUDIO_E_AC3, MimeTypes.AUDIO_E_AC3_JOC -> "Dolby E-AC3"
+            MimeTypes.AUDIO_DTS, MimeTypes.AUDIO_DTS_HD -> "DTS"
+            MimeTypes.AUDIO_TRUEHD -> "TrueHD"
+            MimeTypes.AUDIO_OPUS -> "Opus"
+            MimeTypes.AUDIO_VORBIS -> "Vorbis"
+            MimeTypes.AUDIO_MPEG -> "MP3"
+            MimeTypes.AUDIO_FLAC -> "FLAC"
+            MimeTypes.AUDIO_RAW -> "PCM"
+            else -> codecs?.uppercase(Locale.US) ?: mime?.substringAfter('/')?.uppercase(Locale.US).orEmpty()
+        }
+    }
+
+    private fun formatChannels(channelCount: Int): String {
+        return when (channelCount) {
+            1 -> "Mono"
+            2 -> "Stereo"
+            6 -> "5.1"
+            8 -> "7.1"
+            in 3..16 -> "${channelCount}ch"
+            else -> ""
+        }
+    }
+
     private fun sanitizeHeaders(headers: Map<String, String>): Map<String, String> {
         val result = mutableMapOf<String, String>()
         for ((k, v) in headers) {
@@ -334,6 +546,28 @@ class ZeroStreamEngine(
     }
 
     private fun setupPlayerListeners(exo: ExoPlayer) {
+        exo.addAnalyticsListener(object : AnalyticsListener {
+            override fun onVideoDecoderInitialized(
+                eventTime: AnalyticsListener.EventTime,
+                decoderName: String,
+                initializedTimestampMs: Long,
+                initializationDurationMs: Long
+            ) {
+                activeVideoDecoderName = decoderName
+                Log.d(tag, "Video decoder initialized: $decoderName")
+            }
+
+            override fun onAudioDecoderInitialized(
+                eventTime: AnalyticsListener.EventTime,
+                decoderName: String,
+                initializedTimestampMs: Long,
+                initializationDurationMs: Long
+            ) {
+                activeAudioDecoderName = decoderName
+                Log.d(tag, "Audio decoder initialized: $decoderName")
+            }
+        })
+
         exo.addListener(object : Player.Listener {
             override fun onTracksChanged(tracks: Tracks) {
                 if (detectedContainerMimeType == null) {
@@ -356,7 +590,6 @@ class ZeroStreamEngine(
                         if (isStaticLongVod(exo)) {
                             Log.d(tag, "VOD reached natural end.")
                         } else if (settings.zeroRefreshEngine) {
-                            Log.d(tag, "Stream chunk reached STATE_ENDED -> Executing instant 0ms refresh")
                             consecutiveErrorCount = 0
                             triggerZeroMsRefresh(forceImmediate = true)
                         }
@@ -379,17 +612,14 @@ class ZeroStreamEngine(
             }
 
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
-                // Live TV enforces continuous unpausable playback; Movies/Shows allow user pause/play
                 if (!isVodContent && !playWhenReady) {
-                    Log.d(tag, "Pause intercepted (reason=$reason): Enforcing continuous playback")
                     exo.playWhenReady = true
                 }
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                Log.w(tag, "Player error (${error.errorCodeName}): ${error.message}")
+                Log.w(tag, "Player error (${error.errorCodeName}): ${error.message}", error)
 
-                // If network error happened, invalidate cached DNS in case CDN rotated IP
                 if (error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
                     error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT
                 ) {
@@ -397,26 +627,7 @@ class ZeroStreamEngine(
                 }
 
                 if (isVodContent || isStaticLongVod(exo)) {
-                    consecutiveErrorCount++
-                    val isTransientIo = error.errorCode in 2000..2999
-                    val resumeAt = (exo.currentPosition.takeIf { it > 0 } ?: lastStaticResumePosMs).coerceAtLeast(0L)
-                    val item = currentMediaItem
-                    if (item != null && isTransientIo && consecutiveErrorCount <= 2) {
-                        handler.postDelayed({
-                            if (player == exo) {
-                                try {
-                                    exo.setMediaItem(item, resumeAt)
-                                    exo.prepare()
-                                    exo.playWhenReady = true
-                                } catch (e: Throwable) {
-                                    Log.e(tag, "VOD recovery failed: ${e.message}")
-                                    onVodFatalError?.invoke(error.errorCodeName)
-                                }
-                            }
-                        }, 600L)
-                    } else {
-                        onVodFatalError?.invoke(error.localizedMessage ?: error.errorCodeName)
-                    }
+                    handleVodPlaybackError(exo, error)
                     return
                 }
 
@@ -440,12 +651,76 @@ class ZeroStreamEngine(
         })
     }
 
-    fun playStream(mediaItem: MediaItem) {
+    private fun handleVodPlaybackError(exo: ExoPlayer, error: PlaybackException) {
+        val resumeAt = (exo.currentPosition.takeIf { it > 0 } ?: lastStaticResumePosMs).coerceAtLeast(0L)
+
+        // Extract and blacklist failing codec (e.g. c2.mtk.hevc.decoder on 10-bit HEVC MKVs)
+        extractFailedCodecName(error, activeVideoDecoderName, activeAudioDecoderName)?.let { codec ->
+            sessionBlacklistedCodecs.add(codec)
+            Log.w(tag, "Blacklisted failing codec for universal compatibility: $codec")
+        }
+
+        val isDecoderOrAudioFailure = isCodecOrRenderFailure(error)
+        if (isDecoderOrAudioFailure && !recoveryTriggered && recoveryTier < MAX_RECOVERY_TIERS) {
+            val isAudioError = error.errorCode in 5000..5999 ||
+                (error.cause?.message?.contains("audio", ignoreCase = true) == true)
+
+            val nextSoftwareVideo = forceSoftwareVideo || !isAudioError || recoveryTier >= 1
+            val nextSoftwareAudio = forceSoftwareAudio || isAudioError || recoveryTier >= 1
+            val nextStereoPcm = forceStereoPcm || isAudioError || recoveryTier >= 1
+            val nextTextureView = recoveryTier >= 1
+            val nextRequest = DecoderRecoveryRequest(
+                resumePosMs = resumeAt,
+                forceSoftwareVideo = nextSoftwareVideo,
+                forceSoftwareAudio = nextSoftwareAudio,
+                forceStereoPcm = nextStereoPcm,
+                useTextureView = nextTextureView,
+                preferUniversal8Bit = true,
+                reason = error.errorCodeName
+            )
+
+            if (onEngineRecoveryNeeded != null) {
+                recoveryTriggered = true
+                handler.post {
+                    onEngineRecoveryNeeded.invoke(nextRequest)
+                }
+                return
+            }
+        }
+
+        consecutiveErrorCount++
+        val isTransientIo = error.errorCode in 2000..2999
+        val item = currentMediaItem
+        if (item != null && isTransientIo && consecutiveErrorCount <= 2) {
+            handler.postDelayed({
+                if (player == exo) {
+                    try {
+                        exo.setMediaItem(item, resumeAt)
+                        exo.prepare()
+                        exo.playWhenReady = true
+                    } catch (e: Throwable) {
+                        Log.e(tag, "VOD IO recovery failed: ${e.message}")
+                        onVodFatalError?.invoke(error.errorCodeName)
+                    }
+                }
+            }, 600L)
+        } else {
+            onVodFatalError?.invoke(error.localizedMessage ?: error.errorCodeName)
+        }
+    }
+
+    fun playStream(mediaItem: MediaItem, startPositionMs: Long = 0L) {
         currentMediaItem = mediaItem
-        lastStaticResumePosMs = 0L
+        lastStaticResumePosMs = startPositionMs.coerceAtLeast(0L)
         consecutiveErrorCount = 0
+        recoveryTriggered = false
         player?.let { exo ->
-            exo.setMediaSource(mediaSourceFactory.createMediaSource(mediaItem), true)
+            val mediaSource = mediaSourceFactory.createMediaSource(mediaItem)
+            if (startPositionMs > 0L) {
+                exo.setMediaSource(mediaSource, startPositionMs)
+            } else {
+                exo.setMediaSource(mediaSource, true)
+            }
             exo.prepare()
             exo.playWhenReady = true
             if (!isVodContent) {
@@ -476,19 +751,15 @@ class ZeroStreamEngine(
     private fun executeSeamlessRefresh(exo: ExoPlayer, item: MediaItem) {
         try {
             if (player == null || player != exo) return
-            // Reuse detected container MIME type on refresh to skip extractor sniffing overhead
             val effectiveItem = if (item.localConfiguration?.mimeType == null && !detectedContainerMimeType.isNullOrBlank()) {
                 item.buildUpon().setMimeType(detectedContainerMimeType).build()
             } else {
                 item
             }
 
-            // Create fresh MediaSource directly (triggers fresh HTTP GET immediately while
-            // SurfaceView keeps the last decoded frame visible with 0 black screen)
-            exo.setMediaSource(mediaSourceFactory.createMediaSource(effectiveItem), /* resetPosition = */ true)
+            exo.setMediaSource(mediaSourceFactory.createMediaSource(effectiveItem), true)
             exo.prepare()
             exo.playWhenReady = true
-            Log.d(tag, "0ms Refresh: Fresh MediaSource prepared and armed.")
         } catch (e: Exception) {
             Log.e(tag, "Error during 0ms refresh: ${e.message}")
         }
@@ -513,13 +784,11 @@ class ZeroStreamEngine(
             return
         }
 
-        // Static long videos manage their own buffering smoothly; never interrupt them with live watchdog
         if (isStaticLongVod(exo)) {
             positionStallCount = 0
             return
         }
 
-        // Active healthy playback -> never touch it
         if (exo.isPlaying) {
             positionStallCount = 0
             lastObservedPositionMs = exo.currentPosition
@@ -527,12 +796,9 @@ class ZeroStreamEngine(
         }
 
         val currentPos = exo.currentPosition
-
-        // Only recover genuine dead freezes (not playing and position stuck for 4s)
         if (currentPos == lastObservedPositionMs && currentPos > 0) {
             positionStallCount++
             if (positionStallCount >= 4) {
-                Log.d(tag, "Watchdog: Stream frozen for 4s at ${currentPos}ms. Refreshing...")
                 positionStallCount = 0
                 triggerZeroMsRefresh(forceImmediate = false)
             }
@@ -545,8 +811,203 @@ class ZeroStreamEngine(
     fun release() {
         stopWatchdog()
         handler.removeCallbacksAndMessages(null)
-        player?.release()
+        runCatching { player?.release() }
         player = null
         currentMediaItem = null
+    }
+
+    private class CapturingSubtitleParserFactory(
+        private val delegate: DefaultSubtitleParserFactory,
+        private val buffer: LiveCueCaptureBuffer
+    ) : SubtitleParser.Factory {
+        override fun supportsFormat(format: Format): Boolean = delegate.supportsFormat(format)
+
+        override fun getCueReplacementBehavior(format: Format): Int =
+            delegate.getCueReplacementBehavior(format)
+
+        override fun create(format: Format): SubtitleParser {
+            val inner = delegate.create(format)
+            return object : SubtitleParser {
+                override fun parse(
+                    data: ByteArray,
+                    offset: Int,
+                    length: Int,
+                    outputOptions: SubtitleParser.OutputOptions,
+                    output: Consumer<CuesWithTiming>
+                ) {
+                    inner.parse(data, offset, length, outputOptions) { cuesWithTiming ->
+                        buffer.onCuesParsed(cuesWithTiming)
+                        output.accept(cuesWithTiming)
+                    }
+                }
+
+                override fun getCueReplacementBehavior(): Int = inner.cueReplacementBehavior
+
+                override fun reset() {
+                    inner.reset()
+                }
+            }
+        }
+    }
+
+    private class UniversalRenderersFactory(
+        context: Context,
+        private val preferUniversal8Bit: Boolean
+    ) : DefaultRenderersFactory(context) {
+        override fun buildVideoRenderers(
+            context: Context,
+            extensionRendererMode: Int,
+            mediaCodecSelector: MediaCodecSelector,
+            enableDecoderFallback: Boolean,
+            eventHandler: Handler,
+            eventListener: VideoRendererEventListener,
+            allowedVideoJoiningTimeMs: Long,
+            out: ArrayList<Renderer>
+        ) {
+            val compatRenderer = object : MediaCodecVideoRenderer(
+                context,
+                MediaCodecAdapter.Factory.getDefault(context),
+                mediaCodecSelector,
+                allowedVideoJoiningTimeMs,
+                enableDecoderFallback,
+                eventHandler,
+                eventListener,
+                MAX_DROPPED_VIDEO_FRAME_COUNT_TO_NOTIFY
+            ) {
+                override fun getMediaFormat(
+                    format: Format,
+                    codecMimeType: String,
+                    codecMaxValues: CodecMaxValues,
+                    codecOperatingRate: Float,
+                    deviceNeedsNoPostProcessWorkaround: Boolean,
+                    tunnelingAudioSessionId: Int
+                ): MediaFormat {
+                    val mf = super.getMediaFormat(
+                        format,
+                        codecMimeType,
+                        codecMaxValues,
+                        codecOperatingRate,
+                        deviceNeedsNoPostProcessWorkaround,
+                        tunnelingAudioSessionId
+                    )
+                    if (preferUniversal8Bit && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                        // Force universal 8-bit SDR hints when recovering from 10-bit/HDR decoder failures
+                        if (mf.containsKey(MediaFormat.KEY_HDR_STATIC_INFO)) {
+                            runCatching { mf.removeFeature(MediaFormat.KEY_HDR_STATIC_INFO) }
+                        }
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && mf.containsKey("hdr10-plus-info")) {
+                            runCatching { mf.removeKey("hdr10-plus-info") }
+                        }
+                        mf.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                        mf.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                    }
+                    return mf
+                }
+            }
+            out.add(compatRenderer)
+        }
+    }
+
+    companion object {
+        private const val MAX_RECOVERY_TIERS = 2
+        private val CODEC_NAME_REGEX = Regex("""Decoder(?:\s+init)?\s+failed:\s*([^\s,]+)""", RegexOption.IGNORE_CASE)
+
+        val sessionBlacklistedCodecs: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+        fun clearBlacklistedCodecs() {
+            sessionBlacklistedCodecs.clear()
+        }
+
+        fun isSoftwareCodec(info: MediaCodecInfo): Boolean {
+            return info.softwareOnly ||
+                info.name.startsWith("OMX.google.", ignoreCase = true) ||
+                info.name.startsWith("c2.android.", ignoreCase = true) ||
+                info.name.startsWith("OMX.ffmpeg.", ignoreCase = true)
+        }
+
+        fun rankDecoderInfos(
+            rawInfos: List<MediaCodecInfo>,
+            mimeType: String,
+            useSoftwareVideoFirst: Boolean,
+            useSoftwareAudioFirst: Boolean,
+            amlogicFix: Boolean,
+            blacklistedCodecs: Set<String>
+        ): List<MediaCodecInfo> {
+            val isVideo = MimeTypes.isVideo(mimeType)
+            val isAudio = MimeTypes.isAudio(mimeType)
+
+            val eligible = rawInfos.filterNot { blacklistedCodecs.contains(it.name) }
+                .ifEmpty { rawInfos }
+
+            val swFirst = (isVideo && useSoftwareVideoFirst) || (isAudio && useSoftwareAudioFirst)
+            return if (swFirst) {
+                val sw = eligible.filter { isSoftwareCodec(it) }
+                val hw = eligible.filterNot { isSoftwareCodec(it) }
+                sw + hw
+            } else if (amlogicFix && isVideo) {
+                val nonTunneledHw = eligible.filter { !it.tunneling && !isSoftwareCodec(it) }
+                val sw = eligible.filter { isSoftwareCodec(it) }
+                val tunneled = eligible.filter { it.tunneling }
+                (nonTunneledHw + sw + tunneled).distinctBy { it.name }
+            } else {
+                val hw = eligible.filterNot { isSoftwareCodec(it) }
+                val sw = eligible.filter { isSoftwareCodec(it) }
+                hw + sw
+            }
+        }
+
+        fun isCodecOrRenderFailure(error: PlaybackException): Boolean {
+            if (error.errorCode in 4001..4006 ||
+                error.errorCode in 5001..5004 ||
+                error.errorCode in 7000..7002
+            ) {
+                return true
+            }
+            var cause: Throwable? = error.cause
+            var depth = 0
+            while (cause != null && depth < 6) {
+                val cls = cause.javaClass.name
+                val msg = cause.message.orEmpty()
+                if (cause is MediaCodecRenderer.DecoderInitializationException ||
+                    cause is MediaCodecUtil.DecoderQueryException ||
+                    cls.contains("CodecException") ||
+                    cls.contains("DecoderException") ||
+                    msg.contains("Decoder init failed", ignoreCase = true) ||
+                    msg.contains("Decoder failed", ignoreCase = true)
+                ) {
+                    return true
+                }
+                cause = cause.cause
+                depth++
+            }
+            return false
+        }
+
+        fun extractFailedCodecName(
+            error: PlaybackException,
+            activeVideoCodec: String?,
+            activeAudioCodec: String?
+        ): String? {
+            var cause: Throwable? = error.cause
+            var depth = 0
+            while (cause != null && depth < 6) {
+                if (cause is MediaCodecRenderer.DecoderInitializationException && cause.codecInfo != null) {
+                    return cause.codecInfo?.name
+                }
+                val msg = cause.message
+                if (!msg.isNullOrBlank()) {
+                    val m = CODEC_NAME_REGEX.find(msg)
+                    if (m != null) return m.groupValues[1].trim()
+                }
+                cause = cause.cause
+                depth++
+            }
+            val topMsg = error.message
+            if (!topMsg.isNullOrBlank()) {
+                val m = CODEC_NAME_REGEX.find(topMsg)
+                if (m != null) return m.groupValues[1].trim()
+            }
+            return if (error.errorCode in 5000..5999) activeAudioCodec else activeVideoCodec
+        }
     }
 }

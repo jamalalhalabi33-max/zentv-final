@@ -42,6 +42,7 @@ import androidx.paging.Pager
 import androidx.paging.PagingConfig
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import com.example.ai.configureAppCheck
 import com.example.data.db.ChannelPagingSource
 import com.example.data.db.ZenDatabaseHelper
 import com.example.data.image.TvImageLoader
@@ -205,6 +206,7 @@ class MainActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        configureAppCheck(this, intent)
         MobileScreenHelper.applyImmersiveFullscreen(window, this)
         setContentView(R.layout.activity_main)
 
@@ -218,7 +220,10 @@ class MainActivity : FragmentActivity() {
         MobileScreenHelper.applyImmersiveFullscreen(window, this)
 
         val shouldRestoreFromPlayer = navPrefs.getBoolean(KEY_AWAITING_PLAYER_RETURN, false)
-        if (savedInstanceState != null || shouldRestoreFromPlayer) {
+        val shouldRestore = savedInstanceState != null ||
+            shouldRestoreFromPlayer ||
+            ZenTvApplication.hasActiveNavigationSession
+        if (shouldRestore) {
             restoreNavigationState(savedInstanceState)
         } else {
             // Always start on Favorites tab when opening the app fresh
@@ -241,6 +246,21 @@ class MainActivity : FragmentActivity() {
             navPrefs.edit().putBoolean(KEY_AWAITING_PLAYER_RETURN, false).apply()
             restoreLastPlayedFocus()
         }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        if (!isFinishing) {
+            ZenTvApplication.hasActiveNavigationSession = true
+        }
+        persistNavigationState(awaitingPlayer = awaitingPlayerReturn)
+    }
+
+    override fun onDestroy() {
+        if (isFinishing) {
+            ZenTvApplication.hasActiveNavigationSession = false
+        }
+        super.onDestroy()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -307,6 +327,12 @@ class MainActivity : FragmentActivity() {
         outState.putBoolean(KEY_IN_STALKER_TAB, lastPlayedInStalker)
         outState.putInt(KEY_STALKER_POS, lastPlayedStalkerPos)
         outState.putString(KEY_STALKER_ID, lastPlayedStalkerId)
+        val stalkerState = if (::stalkerController.isInitialized) {
+            stalkerController.exportStateJson()
+        } else {
+            navPrefs.getString(KEY_STALKER_STATE, null)
+        }
+        outState.putString(KEY_STALKER_STATE, stalkerState)
         persistNavigationState(awaitingPlayer = awaitingPlayerReturn)
     }
 
@@ -324,6 +350,7 @@ class MainActivity : FragmentActivity() {
         private const val KEY_IN_STALKER_TAB = "nav_in_stalker_tab"
         private const val KEY_STALKER_POS = "nav_stalker_pos"
         private const val KEY_STALKER_ID = "nav_stalker_id"
+        private const val KEY_STALKER_STATE = "nav_stalker_state"
         private const val KEY_AWAITING_PLAYER_RETURN = "nav_awaiting_player"
         private const val KEY_STORAGE_PROMPTED = "storage_prompted_once"
         private const val SEARCH_COUNT_CAP = 10000
@@ -761,6 +788,7 @@ class MainActivity : FragmentActivity() {
             },
             onReturnToFavorites = { selectTab(1) },
             onFavoritesDirty = { favoritesDirty = true },
+            onStateChanged = { persistNavigationState(awaitingPlayer = awaitingPlayerReturn) },
             onLaunchPlayback = { streamUrl, headers, title, itemId, pos, fromFav, isVod ->
                 playStalkerStream(streamUrl, headers, title, itemId, pos, fromFav, isVod)
             }
@@ -1948,6 +1976,11 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun persistNavigationState(awaitingPlayer: Boolean) {
+        val stalkerState = if (::stalkerController.isInitialized) {
+            stalkerController.exportStateJson()
+        } else {
+            navPrefs.getString(KEY_STALKER_STATE, null)
+        }
         navPrefs.edit()
             .putInt(KEY_TAB, currentTab)
             .putInt(KEY_LEVEL, browseLevel)
@@ -1962,6 +1995,7 @@ class MainActivity : FragmentActivity() {
             .putBoolean(KEY_IN_STALKER_TAB, lastPlayedInStalker)
             .putInt(KEY_STALKER_POS, lastPlayedStalkerPos)
             .putString(KEY_STALKER_ID, lastPlayedStalkerId)
+            .putString(KEY_STALKER_STATE, stalkerState)
             .putBoolean(KEY_AWAITING_PLAYER_RETURN, awaitingPlayer)
             .apply()
     }
@@ -1988,6 +2022,8 @@ class MainActivity : FragmentActivity() {
             ?: navPrefs.getInt(KEY_STALKER_POS, RecyclerView.NO_POSITION)
         val stalkerId = savedInstanceState?.getString(KEY_STALKER_ID)
             ?: navPrefs.getString(KEY_STALKER_ID, null)
+        val stalkerStateJson = savedInstanceState?.getString(KEY_STALKER_STATE)
+            ?: navPrefs.getString(KEY_STALKER_STATE, null)
 
         awaitingPlayerReturn = false
         returnedFromPlayerElapsedMs = SystemClock.elapsedRealtime()
@@ -2022,7 +2058,21 @@ class MainActivity : FragmentActivity() {
         }
 
         if (tab == 2) {
-            selectTab(2, focusTarget = true)
+            val stalkerReturnToFav = stalkerStateJson?.let {
+                runCatching { org.json.JSONObject(it).optBoolean("returnToFavoritesOnBack", false) }.getOrDefault(false)
+            } ?: false
+            currentTab = 2
+            contentFlipper.displayedChild = 2
+            navTabPlaylists.isSelected = false
+            navTabFavorites.isSelected = stalkerReturnToFav
+            navTabStalker.isSelected = !stalkerReturnToFav
+            navTabSettings.isSelected = false
+            stalkerController.restoreStateFromJson(
+                jsonText = stalkerStateJson,
+                focusGrid = true,
+                fallbackPos = stalkerPos,
+                fallbackId = stalkerId
+            )
             return
         }
 

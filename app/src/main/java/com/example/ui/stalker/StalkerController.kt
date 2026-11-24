@@ -50,6 +50,7 @@ class StalkerController(
     private val onOpenFromFavorites: () -> Unit,
     private val onReturnToFavorites: () -> Unit,
     private val onFavoritesDirty: () -> Unit,
+    private val onStateChanged: (() -> Unit)? = null,
     private val onLaunchPlayback: (
         streamUrl: String,
         headers: Map<String, String>,
@@ -279,6 +280,7 @@ class StalkerController(
         loadingMore = false
         onBadgeUpdate(null)
         onTopBarUpdate()
+        onStateChanged?.invoke()
 
         val expectedGen = loadGeneration
         activity.lifecycleScope.launch {
@@ -333,6 +335,7 @@ class StalkerController(
             }
         }
         onTopBarUpdate()
+        onStateChanged?.invoke()
     }
 
     fun openSection(mediaType: StalkerMediaType) {
@@ -349,6 +352,7 @@ class StalkerController(
         loadingMore = false
         onBadgeUpdate(null)
         onTopBarUpdate()
+        onStateChanged?.invoke()
 
         val expectedGen = loadGeneration
         progressLoading.visibility = View.VISIBLE
@@ -434,6 +438,7 @@ class StalkerController(
         activeSeason = null
         level = 3
         onTopBarUpdate()
+        onStateChanged?.invoke()
         loadItemsPage(page = 1, append = false, focusGrid = focusGrid)
     }
 
@@ -486,7 +491,8 @@ class StalkerController(
         focusGrid: Boolean = false,
         movieIdOverride: String = "",
         seasonIdOverride: String = "",
-        restoreId: String? = null
+        restoreId: String? = null,
+        restoreScrollPos: Int = RecyclerView.NO_POSITION
     ) {
         val portal = activePortal ?: return
         val catId = activeCategory?.id ?: "*"
@@ -633,12 +639,16 @@ class StalkerController(
                             return@submitList
                         }
                         if (!append) {
-                            val targetPos = if (restoreId != null) {
-                                adapter.findPositionByItemId(restoreId).takeIf { it >= 0 } ?: 0
-                            } else {
-                                0
+                            val targetPos = when {
+                                restoreId != null -> {
+                                    adapter.findPositionByItemId(restoreId).takeIf { it >= 0 }
+                                        ?: restoreScrollPos.takeIf { it in 0 until rows.size }
+                                        ?: 0
+                                }
+                                restoreScrollPos in 0 until rows.size -> restoreScrollPos
+                                else -> 0
                             }
-                            if ((focusGrid || restoreId != null) && rvStalker.isAttachedToWindow) {
+                            if ((focusGrid || restoreId != null || restoreScrollPos >= 0) && rvStalker.isAttachedToWindow) {
                                 rvStalker.scrollToPosition(targetPos)
                                 rvStalker.post {
                                     if (expectedGen != loadGeneration ||
@@ -713,6 +723,7 @@ class StalkerController(
             loadingMore = false
             onBadgeUpdate("${episodes.size} EP")
             onTopBarUpdate()
+            onStateChanged?.invoke()
             layoutEmpty.visibility = View.GONE
             rvStalker.visibility = View.VISIBLE
             adapter.submitList(episodes.map { StalkerListItem.MediaRow(it) }) {
@@ -729,6 +740,7 @@ class StalkerController(
             activeShow = item
             activeSeason = null
             onTopBarUpdate()
+            onStateChanged?.invoke()
             loadItemsPage(
                 page = 1,
                 append = false,
@@ -740,6 +752,7 @@ class StalkerController(
             level = 5
             activeSeason = item
             onTopBarUpdate()
+            onStateChanged?.invoke()
             loadItemsPage(
                 page = 1,
                 append = false,
@@ -1035,7 +1048,263 @@ class StalkerController(
             }
             1 -> loadPortals(focusGrid = true)
         }
+        onStateChanged?.invoke()
         return true
+    }
+
+    fun exportStateJson(): String {
+        val obj = org.json.JSONObject()
+        obj.put("level", level)
+        obj.put("portalId", activePortal?.id ?: "")
+        obj.put("mediaType", activeMediaType.name)
+        obj.put("returnToFavoritesOnBack", returnToFavoritesOnBack)
+        obj.put("searchQuery", activeSearchQuery)
+
+        val lm = rvStalker.layoutManager as? GridLayoutManager
+        val focusedChild = rvStalker.focusedChild
+        val focusedPos = if (focusedChild != null) rvStalker.getChildAdapterPosition(focusedChild) else RecyclerView.NO_POSITION
+        val scrollPos = if (focusedPos >= 0) focusedPos else (lm?.findFirstVisibleItemPosition() ?: RecyclerView.NO_POSITION)
+        obj.put("scrollPos", scrollPos)
+
+        activeCategory?.let { cat ->
+            obj.put(
+                "category",
+                org.json.JSONObject().apply {
+                    put("id", cat.id)
+                    put("title", cat.title)
+                    put("alias", cat.alias)
+                    put("censored", cat.censored)
+                    put("mediaType", cat.mediaType.name)
+                    put("isAllCategory", cat.isAllCategory)
+                    put("isFavorite", cat.isFavorite)
+                }
+            )
+        }
+        activeShow?.let { obj.put("show", mediaItemToJson(it)) }
+        activeSeason?.let { obj.put("season", mediaItemToJson(it)) }
+        return obj.toString()
+    }
+
+    fun restoreStateFromJson(
+        jsonText: String?,
+        focusGrid: Boolean = true,
+        fallbackPos: Int = RecyclerView.NO_POSITION,
+        fallbackId: String? = null
+    ) {
+        if (jsonText.isNullOrBlank()) {
+            loadPortals(focusGrid = focusGrid)
+            return
+        }
+        val obj = runCatching { org.json.JSONObject(jsonText) }.getOrNull()
+        if (obj == null) {
+            loadPortals(focusGrid = focusGrid)
+            return
+        }
+
+        val targetLevel = obj.optInt("level", 0)
+        val portalId = obj.optString("portalId", "")
+        if (targetLevel <= 0 || portalId.isBlank()) {
+            loadPortals(focusGrid = focusGrid)
+            return
+        }
+
+        val mediaType = runCatching {
+            StalkerMediaType.valueOf(obj.optString("mediaType", StalkerMediaType.ITV.name))
+        }.getOrDefault(StalkerMediaType.ITV)
+        val returnFav = obj.optBoolean("returnToFavoritesOnBack", false)
+        val savedSearch = obj.optString("searchQuery", "")
+        val savedScrollPos = obj.optInt("scrollPos", RecyclerView.NO_POSITION)
+        val catObj = obj.optJSONObject("category")
+        val restoredCategory = catObj?.let {
+            StalkerCategory(
+                id = it.optString("id", "*"),
+                title = it.optString("title", activity.getString(R.string.category_all)),
+                alias = it.optString("alias", ""),
+                censored = it.optBoolean("censored", false),
+                mediaType = runCatching {
+                    StalkerMediaType.valueOf(it.optString("mediaType", mediaType.name))
+                }.getOrDefault(mediaType),
+                isAllCategory = it.optBoolean("isAllCategory", false),
+                isFavorite = it.optBoolean("isFavorite", false)
+            )
+        }
+        val restoredShow = obj.optJSONObject("show")?.let { jsonToMediaItem(it) }
+        val restoredSeason = obj.optJSONObject("season")?.let { jsonToMediaItem(it) }
+
+        val effectivePos = if (fallbackPos >= 0) fallbackPos else savedScrollPos
+        val expectedGen = ++loadGeneration
+        fetchJob?.cancel()
+        pageJob?.cancel()
+
+        activity.lifecycleScope.launch {
+            val portal = withContext(Dispatchers.IO) {
+                db.getStalkerPortals().firstOrNull { it.id == portalId }
+            }
+            if (expectedGen != loadGeneration) return@launch
+            if (portal == null) {
+                loadPortals(focusGrid = focusGrid)
+                return@launch
+            }
+
+            activePortal = portal
+            activeMediaType = mediaType
+            activeCategory = restoredCategory
+            activeShow = restoredShow
+            activeSeason = restoredSeason
+            returnToFavoritesOnBack = returnFav
+            activeSearchQuery = savedSearch
+            adapter.setImageHeaders(StalkerPortalClient.buildImageHeaders(portal))
+
+            when (targetLevel) {
+                1 -> openPortal(portal)
+                2 -> openSection(mediaType)
+                3 -> {
+                    level = 3
+                    onTopBarUpdate()
+                    loadItemsPage(
+                        page = 1,
+                        append = false,
+                        focusGrid = focusGrid,
+                        restoreId = fallbackId,
+                        restoreScrollPos = effectivePos
+                    )
+                }
+                4 -> {
+                    val show = restoredShow
+                    if (show == null) {
+                        level = 3
+                        onTopBarUpdate()
+                        loadItemsPage(page = 1, append = false, focusGrid = focusGrid)
+                    } else if (show.seriesNumbers.isNotEmpty() && show.cmd.isNotBlank() && !show.cmd.equals("null", ignoreCase = true)) {
+                        level = 4
+                        loadedItems.clear()
+                        loadedItemKeys.clear()
+                        val episodes = StalkerPortalClient.expandSeriesEpisodesFromNumbers(show, show.seriesNumbers)
+                        loadedItems.addAll(episodes)
+                        hasMore = false
+                        loadingMore = false
+                        onBadgeUpdate("${episodes.size} EP")
+                        onTopBarUpdate()
+                        layoutEmpty.visibility = View.GONE
+                        rvStalker.visibility = View.VISIBLE
+                        adapter.submitList(episodes.map { StalkerListItem.MediaRow(it) }) {
+                            restoreFocus(effectivePos, fallbackId)
+                        }
+                    } else {
+                        level = 4
+                        onTopBarUpdate()
+                        loadItemsPage(
+                            page = 1,
+                            append = false,
+                            focusGrid = focusGrid,
+                            movieIdOverride = show.movieId.ifBlank { show.id },
+                            seasonIdOverride = if (show.kind == StalkerItemKind.FOLDER) show.seasonId.ifBlank { show.id } else "0",
+                            restoreId = fallbackId,
+                            restoreScrollPos = effectivePos
+                        )
+                    }
+                }
+                else -> {
+                    val season = restoredSeason
+                    val show = restoredShow
+                    if (season == null) {
+                        level = 3
+                        onTopBarUpdate()
+                        loadItemsPage(page = 1, append = false, focusGrid = focusGrid)
+                    } else if (season.seriesNumbers.isNotEmpty() && season.cmd.isNotBlank() && !season.cmd.equals("null", ignoreCase = true)) {
+                        level = 5
+                        loadedItems.clear()
+                        loadedItemKeys.clear()
+                        val episodes = StalkerPortalClient.expandSeriesEpisodesFromNumbers(season, season.seriesNumbers)
+                        loadedItems.addAll(episodes)
+                        hasMore = false
+                        loadingMore = false
+                        onBadgeUpdate("${episodes.size} EP")
+                        onTopBarUpdate()
+                        layoutEmpty.visibility = View.GONE
+                        rvStalker.visibility = View.VISIBLE
+                        adapter.submitList(episodes.map { StalkerListItem.MediaRow(it) }) {
+                            restoreFocus(effectivePos, fallbackId)
+                        }
+                    } else {
+                        level = 5
+                        onTopBarUpdate()
+                        loadItemsPage(
+                            page = 1,
+                            append = false,
+                            focusGrid = focusGrid,
+                            movieIdOverride = season.movieId.ifBlank { show?.movieId ?: show?.id ?: "" },
+                            seasonIdOverride = season.seasonId.ifBlank { season.id },
+                            restoreId = fallbackId,
+                            restoreScrollPos = effectivePos
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun mediaItemToJson(item: StalkerMediaItem): org.json.JSONObject {
+        return org.json.JSONObject().apply {
+            put("id", item.id)
+            put("portalId", item.portalId)
+            put("mediaType", item.mediaType.name)
+            put("kind", item.kind.name)
+            put("name", item.name)
+            put("cmd", item.cmd)
+            put("parentCmd", item.parentCmd)
+            put("logoUrl", item.logoUrl ?: "")
+            put("categoryId", item.categoryId)
+            put("year", item.year)
+            put("rating", item.rating)
+            put("description", item.description)
+            put("movieId", item.movieId)
+            put("seasonId", item.seasonId)
+            put("seriesNumber", item.seriesNumber)
+            put("hasFiles", item.hasFiles)
+            put("streamId", item.streamId)
+            put("containerExtension", item.containerExtension)
+            put("isFavorite", item.isFavorite)
+            val arr = org.json.JSONArray()
+            item.seriesNumbers.forEach { arr.put(it) }
+            put("seriesNumbers", arr)
+        }
+    }
+
+    private fun jsonToMediaItem(obj: org.json.JSONObject): StalkerMediaItem {
+        val nums = ArrayList<Int>()
+        val arr = obj.optJSONArray("seriesNumbers")
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                nums.add(arr.optInt(i))
+            }
+        }
+        return StalkerMediaItem(
+            id = obj.optString("id", ""),
+            portalId = obj.optString("portalId", ""),
+            mediaType = runCatching {
+                StalkerMediaType.valueOf(obj.optString("mediaType", StalkerMediaType.VOD.name))
+            }.getOrDefault(StalkerMediaType.VOD),
+            kind = runCatching {
+                StalkerItemKind.valueOf(obj.optString("kind", StalkerItemKind.SHOW.name))
+            }.getOrDefault(StalkerItemKind.SHOW),
+            name = obj.optString("name", ""),
+            cmd = obj.optString("cmd", ""),
+            parentCmd = obj.optString("parentCmd", ""),
+            logoUrl = obj.optString("logoUrl", "").takeIf { it.isNotBlank() },
+            categoryId = obj.optString("categoryId", ""),
+            year = obj.optString("year", ""),
+            rating = obj.optString("rating", ""),
+            description = obj.optString("description", ""),
+            movieId = obj.optString("movieId", ""),
+            seasonId = obj.optString("seasonId", ""),
+            seriesNumbers = nums,
+            seriesNumber = obj.optInt("seriesNumber", 0),
+            hasFiles = obj.optBoolean("hasFiles", false),
+            streamId = obj.optString("streamId", ""),
+            containerExtension = obj.optString("containerExtension", ""),
+            isFavorite = obj.optBoolean("isFavorite", false)
+        )
     }
 
     fun restoreFocus(fallbackPos: Int, itemId: String?) {

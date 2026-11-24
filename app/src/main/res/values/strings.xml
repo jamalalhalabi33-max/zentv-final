@@ -31,6 +31,21 @@
     <string name="favorites_channels_header">Favorite Channels</string>
     <string name="error_playback">No video player found</string>
     <string name="vod_error_playback">Unable to play this video</string>
+    <string name="vod_soundtrack">Audio</string>
+    <string name="vod_subtitles">Subtitles</string>
+    <string name="vod_ai_translate">AI Translate</string>
+    <string name="vod_decoder_hw">Decoder: HW</string>
+    <string name="vod_decoder_sw">Decoder: Universal SW</string>
+    <string name="vod_ai_pick_language">AI Subtitle Translation</string>
+    <string name="vod_ai_translating">Translating subtitles…</string>
+    <string name="vod_ai_turn_off">Turn Off AI Subtitles</string>
+    <string name="vod_lang_english">English</string>
+    <string name="vod_lang_turkish">Turkish</string>
+    <string name="vod_lang_arabic">Arabic</string>
+    <string name="vod_retry_sw">Switch to Universal SW Decoder</string>
+    <string name="vod_retry_hw">Retry Hardware Decoder</string>
+    <string name="vod_open_external">Open in External Player</string>
+    <string name="vod_close_player">Back</string>
     <string name="error_url_download">Download failed</string>
     <string name="error_file_read">Read failed</string>
 </resources>
