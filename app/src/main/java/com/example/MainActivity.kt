@@ -61,6 +61,7 @@ import com.example.ui.adapter.PagedChannelAdapter
 import com.example.ui.adapter.PlayerAdapter
 import com.example.ui.adapter.PlaylistAdapter
 import com.example.ui.dialog.AddPlaylistDialog
+import com.example.ui.dialog.GeminiApiKeyDialog
 import com.example.ui.stalker.StalkerController
 import com.example.ui.util.FocusUtils
 import com.example.ui.util.MobileScreenHelper
@@ -922,6 +923,16 @@ class MainActivity : FragmentActivity() {
                 settingsManager.setLiveM3u8Enabled(enabled)
                 val msg = if (enabled) "Live TV HLS (.m3u8) enabled" else "Live TV HLS (.m3u8) disabled"
                 Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+            },
+            onGeminiApiKeyClick = {
+                GeminiApiKeyDialog(
+                    context = this,
+                    initialKey = settingsManager.getGeminiApiKey(),
+                    onSaveKey = { newKey ->
+                        settingsManager.setGeminiApiKey(newKey)
+                        playerAdapter.updateGeminiApiKey(newKey)
+                    }
+                ).show()
             }
         )
         rvPlayers.adapter = playerAdapter
@@ -1899,7 +1910,12 @@ class MainActivity : FragmentActivity() {
             cachedPlayersList = it
         }
         val currentPref = settingsManager.getPreferredPlayerPackage()
-        playerAdapter.submitData(players, currentPref, settingsManager.isLiveM3u8Enabled())
+        playerAdapter.submitData(
+            newList = players,
+            currentPrefPackage = currentPref,
+            liveM3u8Enabled = settingsManager.isLiveM3u8Enabled(),
+            geminiApiKey = settingsManager.getGeminiApiKey()
+        )
         if (focusGrid) {
             rvPlayers.requestFocus()
         }

@@ -1,25 +1,19 @@
 package com.example.player
 
-import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
-import android.util.TypedValue
 import android.view.KeyEvent
-import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
-import android.widget.Button
 import android.widget.ImageButton
-import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.annotation.OptIn
 import androidx.appcompat.app.AlertDialog
-import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleCoroutineScope
 import androidx.media3.common.C
 import androidx.media3.common.Player
@@ -36,6 +30,7 @@ import com.example.ai.AiSubtitleLanguage
 import com.example.ai.GeminiSubtitleTranslator
 import com.example.ai.SubtitleExtractor
 import com.example.ai.TimedSubtitleCue
+import com.example.data.settings.SettingsManager
 import com.example.ui.util.MobileScreenHelper
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -57,9 +52,6 @@ class VodPlayerUiController(
     private val streamUri: Uri,
     private val headers: Map<String, String>,
     private val externalSubtitleUrl: String?,
-    private val onToggleDecoderMode: () -> Unit,
-    private val onRetrySoftwareMode: () -> Unit,
-    private val onOpenExternalPlayer: () -> Unit,
     private val onClosePlayer: () -> Unit
 ) {
     private val handler = Handler(Looper.getMainLooper())
@@ -83,23 +75,17 @@ class VodPlayerUiController(
     private val btnAiTranslate: View = controllerRoot.findViewById(R.id.btn_vod_ai_translate)
     private val tvAiTranslateLabel: TextView = controllerRoot.findViewById(R.id.tv_vod_ai_translate_label)
     private val pbAiTranslate: ProgressBar = controllerRoot.findViewById(R.id.pb_vod_ai_translate)
+    private val legacyErrorOverlay: View = controllerRoot.findViewById(R.id.vod_error_overlay)
 
-    private val errorOverlay: View = controllerRoot.findViewById(R.id.vod_error_overlay)
-    private val tvErrorDetail: TextView = controllerRoot.findViewById(R.id.tv_vod_error_detail)
-    private val btnErrorRetrySw: Button = controllerRoot.findViewById(R.id.btn_vod_error_retry_sw)
-    private val btnErrorExternal: Button = controllerRoot.findViewById(R.id.btn_vod_error_external)
-    private val btnErrorClose: Button = controllerRoot.findViewById(R.id.btn_vod_error_close)
-
-    private var engine: ZeroStreamEngine? = null
+    private var engine: VodExoPlayerEngine? = null
     private var attachedPlayer: Player? = null
+    private var activeErrorDialog: AlertDialog? = null
     private var isScrubbing = false
     private var isDialogOpen = false
     private var isHudVisible = true
 
     private var activeAiLanguage: AiSubtitleLanguage? = null
     private var activeAiCues: List<TimedSubtitleCue> = emptyList()
-    private var extractedBaseCues: List<TimedSubtitleCue> = emptyList()
-    private var usedLiveCaptureMode = false
     private var lastLiveCueTranslatedCount = 0
     private var isTranslating = false
     private var aiJob: Job? = null
@@ -120,15 +106,13 @@ class VodPlayerUiController(
     }
 
     init {
+        legacyErrorOverlay.visibility = View.GONE
+        btnDecoder.visibility = View.GONE
         tvTitle.text = streamTitle.ifBlank { activity.getString(R.string.app_name) }
         configureSubtitleViewAppearance(aiSubtitleView)
         configureSubtitleViewAppearance(playerView.subtitleView)
 
         btnBack.setOnClickListener { onClosePlayer() }
-        btnDecoder.setOnClickListener {
-            resetHideTimer()
-            onToggleDecoderMode()
-        }
         btnRew.setOnClickListener {
             resetHideTimer()
             engine?.seekSafely(-10_000L)
@@ -142,13 +126,15 @@ class VodPlayerUiController(
         btnPlayPause.setOnClickListener {
             resetHideTimer()
             val p = attachedPlayer ?: return@setOnClickListener
-            if (p.isPlaying) {
-                p.pause()
-            } else {
-                if (p.playbackState == Player.STATE_ENDED) {
-                    p.seekTo(0L)
+            runCatching {
+                if (p.isPlaying) {
+                    p.pause()
+                } else {
+                    if (p.playbackState == Player.STATE_ENDED) {
+                        p.seekTo(0L)
+                    }
+                    p.play()
                 }
-                p.play()
             }
             updatePlayPauseIcon()
         }
@@ -167,7 +153,7 @@ class VodPlayerUiController(
             override fun onScrubStop(timeBar: TimeBar, position: Long, canceled: Boolean) {
                 isScrubbing = false
                 if (!canceled) {
-                    attachedPlayer?.seekTo(position)
+                    runCatching { attachedPlayer?.seekTo(position) }
                 }
                 resetHideTimer()
             }
@@ -186,23 +172,10 @@ class VodPlayerUiController(
             showAiLanguageDialog()
         }
 
-        btnErrorRetrySw.setOnClickListener {
-            hideErrorOverlay()
-            onRetrySoftwareMode()
-        }
-        btnErrorExternal.setOnClickListener {
-            onOpenExternalPlayer()
-        }
-        btnErrorClose.setOnClickListener {
-            onClosePlayer()
-        }
-
         playerView.setOnClickListener {
-            if (errorOverlay.visibility == View.VISIBLE) return@setOnClickListener
             if (isHudVisible) hideController() else showController(focusPlayPause = false)
         }
         controllerRoot.setOnClickListener {
-            if (errorOverlay.visibility == View.VISIBLE) return@setOnClickListener
             if (isHudVisible) hideController() else showController(focusPlayPause = false)
         }
 
@@ -226,12 +199,10 @@ class VodPlayerUiController(
         subView.setApplyEmbeddedStyles(false)
     }
 
-    fun attachEngine(newEngine: ZeroStreamEngine, isSoftwareMode: Boolean) {
+    fun attachEngine(newEngine: VodExoPlayerEngine) {
         this.engine = newEngine
         val p = newEngine.player
         this.attachedPlayer = p
-        updateDecoderBadge(isSoftwareMode)
-        hideErrorOverlay()
 
         p?.addListener(object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -254,21 +225,12 @@ class VodPlayerUiController(
         updateProgressAndTime()
     }
 
-    fun updateDecoderBadge(isSoftwareMode: Boolean) {
-        btnDecoder.text = activity.getString(
-            if (isSoftwareMode) R.string.vod_decoder_sw else R.string.vod_decoder_hw
-        )
-    }
-
     fun isControllerVisible(): Boolean = isHudVisible && hudGroup.visibility == View.VISIBLE
 
     fun showController(focusPlayPause: Boolean = true) {
-        if (errorOverlay.visibility == View.VISIBLE) return
         isHudVisible = true
         hudGroup.visibility = View.VISIBLE
-        if (focusPlayPause && !MobileScreenHelper.isPortrait(activity)) {
-            btnPlayPause.requestFocus()
-        } else if (focusPlayPause && MobileScreenHelper.isTelevisionDevice(activity)) {
+        if (focusPlayPause && (!MobileScreenHelper.isPortrait(activity) || MobileScreenHelper.isTelevisionDevice(activity))) {
             btnPlayPause.requestFocus()
         }
         resetHideTimer()
@@ -289,9 +251,6 @@ class VodPlayerUiController(
     }
 
     fun handleKeyEvent(event: KeyEvent): Boolean {
-        if (errorOverlay.visibility == View.VISIBLE) {
-            return false
-        }
         val keyCode = event.keyCode
         if (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_ESCAPE) {
             if (event.action == KeyEvent.ACTION_UP) {
@@ -313,12 +272,12 @@ class VodPlayerUiController(
                     return true
                 }
                 KeyEvent.KEYCODE_MEDIA_PLAY -> {
-                    attachedPlayer?.play()
+                    runCatching { attachedPlayer?.play() }
                     showController(focusPlayPause = false)
                     return true
                 }
                 KeyEvent.KEYCODE_MEDIA_PAUSE -> {
-                    attachedPlayer?.pause()
+                    runCatching { attachedPlayer?.pause() }
                     showController(focusPlayPause = true)
                     return true
                 }
@@ -367,18 +326,45 @@ class VodPlayerUiController(
         return false
     }
 
-    fun showErrorOverlay(message: String) {
+    /**
+     * Shows a clean native Obsidian Gold error dialog with a single Dismiss button
+     * without ever crashing or closing PlayerActivity.
+     */
+    fun showErrorDialog(message: String) {
+        if (activity.isFinishing || activity.isDestroyed) return
         handler.removeCallbacks(hideHudRunnable)
-        hudGroup.visibility = View.GONE
-        isHudVisible = false
-        tvErrorDetail.text = message
-        errorOverlay.visibility = View.VISIBLE
-        btnErrorRetrySw.requestFocus()
+        isDialogOpen = true
+        runCatching { activeErrorDialog?.dismiss() }
+
+        val dialog = AlertDialog.Builder(activity, R.style.Theme_ZenTV_Dialog)
+            .setTitle(activity.getString(R.string.vod_error_playback))
+            .setMessage(message.ifBlank { activity.getString(R.string.vod_error_playback) })
+            .setPositiveButton(activity.getString(R.string.vod_dismiss)) { d, _ ->
+                d.dismiss()
+            }
+            .setOnDismissListener {
+                isDialogOpen = false
+                activeErrorDialog = null
+                MobileScreenHelper.applyImmersiveFullscreen(activity.window, activity)
+                resetHideTimer()
+            }
+            .create()
+
+        activeErrorDialog = dialog
+        dialog.show()
+        dialog.window?.let { win ->
+            win.setBackgroundDrawableResource(R.drawable.bg_dialog)
+            MobileScreenHelper.applyImmersiveFullscreen(win, activity)
+            val dm = activity.resources.displayMetrics
+            val targetW = minOf((440 * dm.density).toInt(), (dm.widthPixels * 0.88f).toInt())
+            win.setLayout(targetW, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setTextColor(
+            androidx.core.content.ContextCompat.getColor(activity, R.color.zen_gold)
+        )
     }
 
-    fun hideErrorOverlay() {
-        errorOverlay.visibility = View.GONE
-    }
+    fun getCurrentErrorDialog(): AlertDialog? = activeErrorDialog
 
     private fun updatePlayPauseIcon() {
         val playing = attachedPlayer?.isPlaying == true
@@ -387,9 +373,9 @@ class VodPlayerUiController(
 
     private fun updateProgressAndTime() {
         val p = attachedPlayer ?: return
-        val duration = p.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
-        val pos = p.currentPosition.coerceAtLeast(0L)
-        val buffered = p.bufferedPosition.coerceAtLeast(0L)
+        val duration = runCatching { p.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L }.getOrDefault(0L)
+        val pos = runCatching { p.currentPosition.coerceAtLeast(0L) }.getOrDefault(0L)
+        val buffered = runCatching { p.bufferedPosition.coerceAtLeast(0L) }.getOrDefault(0L)
 
         if (!isScrubbing) {
             tvPosition.text = formatTimeMs(pos)
@@ -432,7 +418,7 @@ class VodPlayerUiController(
 
         val items = tracks.mapIndexed { idx, track ->
             val details = track.subtitle.ifBlank { "Track ${idx + 1}" }
-            val compatTag = if (!track.isSupported) " [SW]" else ""
+            val compatTag = if (!track.isSupported) " [Unsupported]" else ""
             "${track.displayTitle} ($details$compatTag)"
         }.toTypedArray()
 
@@ -508,15 +494,19 @@ class VodPlayerUiController(
 
     private fun startAiTranslation(language: AiSubtitleLanguage) {
         val currentEngine = engine ?: return
-        val cacheKey = "${streamUri}|${language.isoCode}"
+        val apiKey = SettingsManager(activity).getGeminiApiKey()
+        if (apiKey.isEmpty()) {
+            showErrorDialog(activity.getString(R.string.gemini_missing_key_toast))
+            return
+        }
+
         val cached = GeminiSubtitleTranslator.getCachedTranslation(streamUri.toString(), language)
         if (cached != null && cached.isNotEmpty()) {
-            applyTranslatedCues(language, cached, isLiveStreamFallback = false)
+            applyTranslatedCues(apiKey, language, cached, isLiveStreamFallback = false)
             Toast.makeText(activity, "AI Subtitles: ${language.displayName}", Toast.LENGTH_SHORT).show()
             return
         }
 
-        // Ensure text track demuxing stays active if subtitle track wasn't enabled yet
         val subTracks = currentEngine.getSubtitleTracks()
         val activeOrFirstTextTrack = subTracks.firstOrNull { it.isSelected && !it.isBitmapBased }
             ?: subTracks.firstOrNull { !it.isBitmapBased }
@@ -541,10 +531,9 @@ class VodPlayerUiController(
         isTranslating = true
         updateAiButtonUi()
 
-        val okHttp = currentEngine.httpClient ?: OkHttpClient()
+        val okHttp = currentEngine.subtitleHttpClient
         aiJob = lifecycleScope.launch {
             try {
-                // Give ExoPlayer a brief window if it just enabled a text track so liveCueBuffer populates
                 if (currentEngine.liveCueBuffer.count() == 0) {
                     delay(900L)
                 }
@@ -579,8 +568,8 @@ class VodPlayerUiController(
                     return@launch
                 }
 
-                extractedBaseCues = rawCues
                 val translated = GeminiSubtitleTranslator.translateAllInOneRequest(
+                    apiKey = apiKey,
                     streamKey = streamUri.toString(),
                     movieOrShowTitle = streamTitle,
                     targetLanguage = language,
@@ -588,9 +577,8 @@ class VodPlayerUiController(
                 )
 
                 isTranslating = false
-                usedLiveCaptureMode = usedLive
                 lastLiveCueTranslatedCount = rawCues.size
-                applyTranslatedCues(language, translated, isLiveStreamFallback = usedLive)
+                applyTranslatedCues(apiKey, language, translated, isLiveStreamFallback = usedLive)
                 Toast.makeText(
                     activity,
                     "AI ${language.displayName} subtitles ready (${translated.size} lines)",
@@ -602,7 +590,7 @@ class VodPlayerUiController(
                 updateAiButtonUi()
                 Toast.makeText(
                     activity,
-                    "AI translation failed (${cacheKey.takeLast(2)}): ${e.message ?: "Error"}",
+                    "AI translation failed: ${e.message ?: "Error"}",
                     Toast.LENGTH_LONG
                 ).show()
             }
@@ -610,6 +598,7 @@ class VodPlayerUiController(
     }
 
     private fun applyTranslatedCues(
+        apiKey: String,
         language: AiSubtitleLanguage,
         translated: List<TimedSubtitleCue>,
         isLiveStreamFallback: Boolean
@@ -622,11 +611,11 @@ class VodPlayerUiController(
         updateAiSubtitleCueForCurrentPos()
 
         if (isLiveStreamFallback) {
-            startLiveIncrementalTranslationLoop(language)
+            startLiveIncrementalTranslationLoop(apiKey, language)
         }
     }
 
-    private fun startLiveIncrementalTranslationLoop(language: AiSubtitleLanguage) {
+    private fun startLiveIncrementalTranslationLoop(apiKey: String, language: AiSubtitleLanguage) {
         liveIncrementalJob?.cancel()
         val currentEngine = engine ?: return
         liveIncrementalJob = lifecycleScope.launch {
@@ -638,6 +627,7 @@ class VodPlayerUiController(
                     val reindexedSlice = SubtitleExtractor.reindexCues(newSlice)
                     val translatedSlice = runCatching {
                         GeminiSubtitleTranslator.translateAllInOneRequest(
+                            apiKey = apiKey,
                             streamKey = "${streamUri}_chunk_${lastLiveCueTranslatedCount}",
                             movieOrShowTitle = streamTitle,
                             targetLanguage = language,
@@ -671,7 +661,7 @@ class VodPlayerUiController(
         val p = attachedPlayer
         if (lang == null || cues.isEmpty() || p == null) return
 
-        val posUs = p.currentPosition.coerceAtLeast(0L) * 1000L
+        val posUs = runCatching { p.currentPosition.coerceAtLeast(0L) * 1000L }.getOrDefault(0L)
         val activeTexts = findCuesAtTime(cues, posUs)
         if (activeTexts.isEmpty()) {
             aiSubtitleView.setCues(emptyList())
@@ -698,7 +688,6 @@ class VodPlayerUiController(
         if (candidate < 0) return emptyList()
 
         val matched = ArrayList<String>(2)
-        // Scan backwards slightly in case overlapping cues share timestamps
         var idx = candidate
         while (idx >= 0 && candidate - idx <= 6) {
             val c = cues[idx]
@@ -746,11 +735,15 @@ class VodPlayerUiController(
 
         dialog.show()
         dialog.window?.let { win ->
+            win.setBackgroundDrawableResource(R.drawable.bg_dialog)
             MobileScreenHelper.applyImmersiveFullscreen(win, activity)
             val dm = activity.resources.displayMetrics
             val targetW = minOf((440 * dm.density).toInt(), (dm.widthPixels * 0.88f).toInt())
             win.setLayout(targetW, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
+        dialog.getButton(AlertDialog.BUTTON_NEGATIVE)?.setTextColor(
+            androidx.core.content.ContextCompat.getColor(activity, R.color.zen_text_secondary)
+        )
     }
 
     private fun formatTimeMs(timeMs: Long): String {
@@ -769,6 +762,8 @@ class VodPlayerUiController(
     fun release() {
         aiJob?.cancel()
         liveIncrementalJob?.cancel()
+        runCatching { activeErrorDialog?.dismiss() }
+        activeErrorDialog = null
         handler.removeCallbacksAndMessages(null)
     }
 

@@ -73,6 +73,21 @@ class LiveCueCaptureBuffer {
         }
     }
 
+    fun onSimpleCue(startUs: Long, text: String) {
+        val clean = text.trim()
+        if (startUs < 0L || clean.isEmpty()) return
+        synchronized(lock) {
+            val pendingText = openCueText
+            if (openCueStartUs in 0L until startUs && !pendingText.isNullOrEmpty() && pendingText != clean) {
+                val cappedEnd = minOf(startUs, openCueStartUs + 6_000_000L)
+                putCueLocked(openCueStartUs, cappedEnd, pendingText)
+            }
+            putCueLocked(startUs, startUs + 4_500_000L, clean)
+            openCueStartUs = -1L
+            openCueText = null
+        }
+    }
+
     private fun putCueLocked(startUs: Long, endUs: Long, text: String) {
         if (endUs <= startUs || text.isBlank()) return
         val bucket = cueMap.getOrPut(startUs) { ArrayList(1) }

@@ -1244,4 +1244,233 @@ class ExampleRobolectricTest {
         assertTrue(ZenTvApplication.hasActiveNavigationSession)
         recreated.stop().destroy()
     }
+
+    @Test
+    fun `VOD uses raw ExoPlayer with 8-bit SDR color and shows non-crashing Dismiss error dialog`() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val vodIntent = android.content.Intent(context, com.example.player.PlayerActivity::class.java).apply {
+            data = android.net.Uri.parse("http://cdn.example.com/movie_10bit.mkv")
+            putExtra(com.example.player.PlayerActivity.EXTRA_IS_VOD, true)
+            putExtra(com.example.player.PlayerActivity.EXTRA_TITLE, "Blade Runner 2049")
+        }
+        val controller = org.robolectric.Robolectric.buildActivity(
+            com.example.player.PlayerActivity::class.java,
+            vodIntent
+        ).setup()
+        val activity = controller.get()
+
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+            assertEquals(
+                "VOD must force universal 8-bit SDR window colorMode",
+                android.content.pm.ActivityInfo.COLOR_MODE_DEFAULT,
+                activity.window.colorMode
+            )
+        }
+
+        val vodEngine = activity.getVodEngine()
+        assertNotNull(vodEngine)
+        val trackSelector = vodEngine!!.player?.trackSelector as? androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+        assertNotNull(trackSelector)
+        assertEquals(
+            "Raw VOD track selector must match stock DefaultTrackSelector defaults",
+            androidx.media3.exoplayer.trackselection.DefaultTrackSelector(context).parameters,
+            trackSelector!!.parameters
+        )
+
+        val vodUi = activity.getVodUiController()!!
+        vodUi.showErrorDialog("Decoder init failed: c2.mtk.hevc.decoder")
+        org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+
+        val errorDialog = vodUi.getCurrentErrorDialog()
+        assertNotNull("Playback failure must display an AlertDialog", errorDialog)
+        assertTrue("Error dialog must be showing", errorDialog!!.isShowing)
+        val dismissBtn = errorDialog.getButton(androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE)
+        assertEquals(context.getString(R.string.vod_dismiss), dismissBtn.text.toString())
+
+        dismissBtn.performClick()
+        org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+
+        assertFalse("Dialog must close cleanly on Dismiss", errorDialog.isShowing)
+        assertFalse("PlayerActivity must stay alive instead of crashing/kicking user", activity.isFinishing)
+        controller.pause().stop().destroy()
+    }
+
+    @Test
+    fun `Settings Gemini API key persists and PlayerAdapter updates badge between SET KEY and CONFIGURED`() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val settingsManager = com.example.data.settings.SettingsManager(context)
+        settingsManager.setGeminiApiKey("")
+        assertEquals("", settingsManager.getGeminiApiKey())
+
+        val adapter = com.example.ui.adapter.PlayerAdapter(onPlayerSelected = {})
+        adapter.submitData(
+            newList = settingsManager.getInstalledVideoPlayers(),
+            currentPrefPackage = com.example.data.settings.SettingsManager.PACKAGE_BUILT_IN,
+            liveM3u8Enabled = false,
+            geminiApiKey = ""
+        )
+
+        val parent = android.widget.FrameLayout(context)
+        val geminiPos = adapter.itemCount - 1
+        val holder = adapter.onCreateViewHolder(parent, adapter.getItemViewType(geminiPos))
+        adapter.onBindViewHolder(holder, geminiPos)
+        val tvTitle = holder.itemView.findViewById<android.widget.TextView>(R.id.tv_player_name)
+        val tvBadge = holder.itemView.findViewById<android.widget.TextView>(R.id.tv_player_selected)
+        val tvDesc = holder.itemView.findViewById<android.widget.TextView>(R.id.tv_player_pkg)
+        assertEquals("SET KEY", tvBadge.text.toString())
+        assertTrue(tvTitle.text.toString().contains("3.1 Flash Lite"))
+        assertTrue(tvDesc.text.toString().contains("Google AI Studio"))
+
+        settingsManager.setGeminiApiKey("  AIzaSyDemoTestKey9876  ")
+        assertEquals("AIzaSyDemoTestKey9876", settingsManager.getGeminiApiKey())
+
+        adapter.updateGeminiApiKey(settingsManager.getGeminiApiKey())
+        adapter.onBindViewHolder(holder, geminiPos)
+        assertEquals("CONFIGURED", tvBadge.text.toString())
+        assertTrue(tvDesc.text.toString().contains("••••9876"))
+    }
+
+    @Test
+    fun `GeminiApiKeyDialog Test and Save buttons and gemini-3-1-flash-lite REST translator work end-to-end`() {
+        val context = androidx.appcompat.view.ContextThemeWrapper(
+            ApplicationProvider.getApplicationContext(),
+            R.style.Theme_ZenTV
+        )
+        var capturedTestHeader = ""
+        var capturedTranslateBody = ""
+        var requestCount = 0
+
+        val serverSocket = java.net.ServerSocket(0)
+        val port = serverSocket.localPort
+        val serverThread = Thread {
+            while (!serverSocket.isClosed) {
+                try {
+                    val sock = serverSocket.accept()
+                    val reader = java.io.BufferedReader(java.io.InputStreamReader(sock.getInputStream()))
+                    var contentLength = 0
+                    val headers = mutableListOf<String>()
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.isEmpty()) break
+                        headers.add(line)
+                        if (line.startsWith("Content-Length:", ignoreCase = true)) {
+                            contentLength = line.substringAfter(":").trim().toIntOrNull() ?: 0
+                        }
+                        if (line.startsWith("x-goog-api-key:", ignoreCase = true)) {
+                            capturedTestHeader = line.substringAfter(":").trim()
+                        }
+                    }
+                    val bodyChars = CharArray(contentLength)
+                    var readTotal = 0
+                    while (readTotal < contentLength) {
+                        val r = reader.read(bodyChars, readTotal, contentLength - readTotal)
+                        if (r < 0) break
+                        readTotal += r
+                    }
+                    val reqBody = String(bodyChars, 0, readTotal)
+                    requestCount++
+
+                    val respJson = if (reqBody.contains("Reply with OK")) {
+                        if (capturedTestHeader == "INVALID_KEY") {
+                            """{"error":{"code":400,"message":"API key not valid."}}"""
+                        } else {
+                            """{"candidates":[{"content":{"parts":[{"text":"OK"}]}}]}"""
+                        }
+                    } else {
+                        capturedTranslateBody = reqBody
+                        """{"candidates":[{"content":{"parts":[{"text":"{\"translations\":[{\"id\":0,\"text\":\"Merhaba, Neo.\"},{\"id\":1,\"text\":\"Beyaz tavşanı takip et.\"}]}"}]}}]}"""
+                    }
+
+                    val statusLine = if (capturedTestHeader == "INVALID_KEY" && reqBody.contains("Reply with OK")) {
+                        "HTTP/1.1 400 Bad Request"
+                    } else {
+                        "HTTP/1.1 200 OK"
+                    }
+                    val bytes = respJson.toByteArray(Charsets.UTF_8)
+                    val out = sock.getOutputStream()
+                    out.write(
+                        ("$statusLine\r\nContent-Type: application/json\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n")
+                            .toByteArray(Charsets.UTF_8)
+                    )
+                    out.write(bytes)
+                    out.flush()
+                    sock.close()
+                } catch (_: Throwable) {
+                    break
+                }
+            }
+        }
+        serverThread.isDaemon = true
+        serverThread.start()
+
+        try {
+            val mockUrl = "http://127.0.0.1:$port/v1beta/models/gemini-3.1-flash-lite:generateContent"
+            var savedKey = ""
+            val dialog = com.example.ui.dialog.GeminiApiKeyDialog(
+                context = context,
+                initialKey = "",
+                testEndpointOverride = mockUrl,
+                onSaveKey = { savedKey = it }
+            )
+            dialog.show()
+
+            // 1. Test invalid key -> shows real error status
+            dialog.etApiKey.setText("INVALID_KEY")
+            dialog.btnTest.performClick()
+            val deadlineFail = System.currentTimeMillis() + 3000L
+            while (System.currentTimeMillis() < deadlineFail &&
+                !dialog.tvStatus.text.toString().contains("API key not valid")
+            ) {
+                org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+                Thread.sleep(25L)
+            }
+            assertTrue(dialog.tvStatus.text.toString().contains("API key not valid"))
+
+            // 2. Test valid key -> shows Connected (gemini-3.1-flash-lite)
+            dialog.etApiKey.setText("VALID_AI_KEY_123")
+            dialog.btnTest.performClick()
+            val deadlineOk = System.currentTimeMillis() + 3000L
+            while (System.currentTimeMillis() < deadlineOk &&
+                !dialog.tvStatus.text.toString().contains("Connected (gemini-3.1-flash-lite)")
+            ) {
+                org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+                Thread.sleep(25L)
+            }
+            assertTrue(dialog.tvStatus.text.toString().contains("Connected (gemini-3.1-flash-lite)"))
+            assertEquals("VALID_AI_KEY_123", capturedTestHeader)
+
+            // 3. Save button invokes callback with trimmed key
+            dialog.etApiKey.setText("  VALID_AI_KEY_123  ")
+            dialog.btnSave.performClick()
+            assertEquals("VALID_AI_KEY_123", savedKey)
+
+            // 4. Live REST translateAllInOneRequest sends full title & preserves exact timings
+            com.example.ai.GeminiSubtitleTranslator.clearCache()
+            val cues = listOf(
+                com.example.ai.TimedSubtitleCue(0, 1_100_000L, 3_200_000L, "Hello, Neo."),
+                com.example.ai.TimedSubtitleCue(1, 4_000_000L, 6_500_000L, "Follow the white rabbit.")
+            )
+            val translated = kotlinx.coroutines.runBlocking {
+                com.example.ai.GeminiSubtitleTranslator.translateAllInOneRequest(
+                    apiKey = savedKey,
+                    streamKey = "matrix_test_stream",
+                    movieOrShowTitle = "The Matrix (1999)",
+                    targetLanguage = com.example.ai.AiSubtitleLanguage.TURKISH,
+                    cues = cues,
+                    endpointOverride = mockUrl
+                )
+            }
+            assertTrue(capturedTranslateBody.contains("The Matrix (1999)"))
+            assertTrue(capturedTranslateBody.contains("Turkish"))
+            assertEquals(2, translated.size)
+            assertEquals(1_100_000L, translated[0].startUs)
+            assertEquals(3_200_000L, translated[0].endUs)
+            assertEquals("Merhaba, Neo.", translated[0].text)
+            assertEquals(4_000_000L, translated[1].startUs)
+            assertEquals(6_500_000L, translated[1].endUs)
+            assertEquals("Beyaz tavşanı takip et.", translated[1].text)
+        } finally {
+            runCatching { serverSocket.close() }
+        }
+    }
 }

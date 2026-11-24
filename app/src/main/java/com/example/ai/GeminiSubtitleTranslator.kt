@@ -1,28 +1,41 @@
 package com.example.ai
 
 import android.util.Log
-import com.google.firebase.Firebase
-import com.google.firebase.ai.ai
-import com.google.firebase.ai.type.GenerativeBackend
-import com.google.firebase.ai.type.Schema
-import com.google.firebase.ai.type.content
-import com.google.firebase.ai.type.generationConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.TimeUnit
 
 /**
- * Translates an entire list of TimedSubtitleCue items in ONE Gemini request via Firebase AI Logic.
- * Only translates into English, Turkish, or Arabic, while passing the full movie/show title for
- * accurate contextual translation and strictly preserving every original microsecond timestamp.
+ * Translates an entire list of TimedSubtitleCue items in ONE Google AI Studio Gemini request
+ * using the `gemini-3.1-flash-lite` model and the user's saved Gemini API key from Settings.
+ *
+ * - Supports ONLY English, Turkish, or Arabic.
+ * - Passes the full movie/series title so Gemini understands context, character names, and tone.
+ * - Never sends or alters timestamps; maps translated lines back 1-to-1 by cue `id` onto exact original `startUs`/`endUs`.
  */
 object GeminiSubtitleTranslator {
     private const val TAG = "GeminiSubTranslator"
-    private const val PRIMARY_MODEL = "gemini-3.5-flash-lite"
-    private const val FALLBACK_MODEL = "gemini-3.8-flash"
+    const val MODEL_ID = "gemini-3.1-flash-lite"
+    const val DEFAULT_GENERATE_URL =
+        "https://generativelanguage.googleapis.com/v1beta/models/$MODEL_ID:generateContent"
     private const val REQUEST_TIMEOUT_MS = 60_000L
+    private const val TEST_TIMEOUT_MS = 20_000L
+    private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+
+    private val sharedHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .writeTimeout(20, TimeUnit.SECONDS)
+            .build()
+    }
 
     private val translationCache = object : LinkedHashMap<String, List<TimedSubtitleCue>>(16, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<TimedSubtitleCue>>?): Boolean {
@@ -30,24 +43,83 @@ object GeminiSubtitleTranslator {
         }
     }
 
+    fun clearCache() {
+        synchronized(translationCache) {
+            translationCache.clear()
+        }
+    }
+
     fun getCachedTranslation(streamKey: String, language: AiSubtitleLanguage): List<TimedSubtitleCue>? {
         synchronized(translationCache) {
-            return translationCache["$streamKey|${language.isoCode}"]
+            return translationCache["$streamKey|$MODEL_ID|${language.isoCode}"]
         }
     }
 
     fun cacheTranslation(streamKey: String, language: AiSubtitleLanguage, cues: List<TimedSubtitleCue>) {
         synchronized(translationCache) {
-            translationCache["$streamKey|${language.isoCode}"] = cues
+            translationCache["$streamKey|$MODEL_ID|${language.isoCode}"] = cues
+        }
+    }
+
+    /**
+     * Real live connectivity & key validation against Google AI Studio `gemini-3.1-flash-lite`.
+     */
+    suspend fun testApiKey(
+        apiKey: String,
+        endpointOverride: String? = null
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isEmpty()) {
+            return@withContext Result.failure(IllegalArgumentException("Please enter a Gemini API key first."))
+        }
+
+        try {
+            val payload = JSONObject().apply {
+                put(
+                    "contents",
+                    JSONArray().put(
+                        JSONObject().apply {
+                            put("role", "user")
+                            put("parts", JSONArray().put(JSONObject().put("text", "Reply with OK")))
+                        }
+                    )
+                )
+                put(
+                    "generationConfig",
+                    JSONObject().apply {
+                        put("temperature", 0.0)
+                        put("maxOutputTokens", 12)
+                    }
+                )
+            }
+
+            val endpoint = endpointOverride ?: DEFAULT_GENERATE_URL
+            val text = withTimeout(TEST_TIMEOUT_MS) {
+                executeRestRequest(
+                    endpoint = endpoint,
+                    apiKey = cleanKey,
+                    bodyJson = payload.toString()
+                )
+            }
+            Result.success("Connected ($MODEL_ID): ${text.take(40)}")
+        } catch (t: Throwable) {
+            Log.w(TAG, "Gemini API key test failed: ${t.message}")
+            Result.failure(t)
         }
     }
 
     suspend fun translateAllInOneRequest(
+        apiKey: String,
         streamKey: String,
         movieOrShowTitle: String,
         targetLanguage: AiSubtitleLanguage,
-        cues: List<TimedSubtitleCue>
+        cues: List<TimedSubtitleCue>,
+        endpointOverride: String? = null
     ): List<TimedSubtitleCue> = withContext(Dispatchers.IO) {
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isEmpty()) {
+            throw IllegalStateException("Please add and save your Gemini API key in Settings first.")
+        }
         if (cues.isEmpty()) return@withContext emptyList()
 
         val reindexed = SubtitleExtractor.reindexCues(cues)
@@ -61,12 +133,15 @@ object GeminiSubtitleTranslator {
             targetLanguage = targetLanguage,
             cues = reindexed
         )
+        val requestBodyJson = buildGenerateRequestBody(promptText)
+        val endpoint = endpointOverride ?: DEFAULT_GENERATE_URL
 
-        val rawResponse = try {
-            executeGeminiCall(PRIMARY_MODEL, promptText)
-        } catch (primaryErr: Throwable) {
-            Log.w(TAG, "Primary model ($PRIMARY_MODEL) failed (${primaryErr.message}), trying fallback ($FALLBACK_MODEL)")
-            executeGeminiCall(FALLBACK_MODEL, promptText)
+        val rawResponse = withTimeout(REQUEST_TIMEOUT_MS) {
+            executeRestRequest(
+                endpoint = endpoint,
+                apiKey = cleanKey,
+                bodyJson = requestBodyJson
+            )
         }
 
         val translated = applyTranslatedPayload(reindexed, rawResponse)
@@ -74,46 +149,122 @@ object GeminiSubtitleTranslator {
         translated
     }
 
-    private suspend fun executeGeminiCall(modelName: String, promptText: String): String {
-        val responseSchema = Schema.obj(
-            mapOf(
-                "translations" to Schema.array(
-                    Schema.obj(
-                        mapOf(
-                            "id" to Schema.integer("Exact cue id matching the input array"),
-                            "text" to Schema.string("Natural translated subtitle text preserving line breaks")
-                        )
-                    ),
-                    description = "All translated cues in exact 1-to-1 id correspondence"
+    internal fun buildGenerateRequestBody(promptText: String): String {
+        val systemInstruction = JSONObject().put(
+            "parts",
+            JSONArray().put(
+                JSONObject().put(
+                    "text",
+                    "You are an expert audiovisual subtitle translator for films and TV series. " +
+                        "You translate ONLY into English, Turkish, or Arabic. " +
+                        "Use your knowledge of the given movie or series title to keep character names, idioms, " +
+                        "and tone accurate. Preserve exact cue IDs 1-to-1, never merge, skip, or reorder cues, " +
+                        "and preserve natural line breaks."
                 )
             )
         )
 
-        val model = Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel(
-            modelName = modelName,
-            generationConfig = generationConfig {
-                temperature = 0.2f
-                responseMimeType = "application/json"
-                this.responseSchema = responseSchema
-            },
-            systemInstruction = content {
-                text(
-                    "You are an expert audiovisual subtitle translator for films and TV series. " +
-                        "You translate only into English, Turkish, or Arabic. " +
-                        "Preserve exact cue IDs 1-to-1, never merge, skip, or reorder cues, " +
-                        "and keep natural dialogue flow, character names, and line breaks."
-                )
+        val contents = JSONArray().put(
+            JSONObject().apply {
+                put("role", "user")
+                put("parts", JSONArray().put(JSONObject().put("text", promptText)))
             }
         )
 
-        val response = withTimeout(REQUEST_TIMEOUT_MS) {
-            model.generateContent(promptText)
+        val responseSchema = JSONObject().apply {
+            put("type", "OBJECT")
+            put(
+                "properties",
+                JSONObject().put(
+                    "translations",
+                    JSONObject().apply {
+                        put("type", "ARRAY")
+                        put(
+                            "items",
+                            JSONObject().apply {
+                                put("type", "OBJECT")
+                                put(
+                                    "properties",
+                                    JSONObject().apply {
+                                        put("id", JSONObject().put("type", "INTEGER"))
+                                        put("text", JSONObject().put("type", "STRING"))
+                                    }
+                                )
+                                put("required", JSONArray().put("id").put("text"))
+                            }
+                        )
+                    }
+                )
+            )
+            put("required", JSONArray().put("translations"))
         }
-        val text = response.text?.trim()
-        if (text.isNullOrEmpty()) {
-            throw IllegalStateException("Empty translation response from Gemini")
+
+        val generationConfig = JSONObject().apply {
+            put("temperature", 0.2)
+            put("responseMimeType", "application/json")
+            put("responseSchema", responseSchema)
         }
-        return text
+
+        return JSONObject().apply {
+            put("systemInstruction", systemInstruction)
+            put("contents", contents)
+            put("generationConfig", generationConfig)
+        }.toString()
+    }
+
+    private fun executeRestRequest(
+        endpoint: String,
+        apiKey: String,
+        bodyJson: String
+    ): String {
+        val request = Request.Builder()
+            .url(endpoint)
+            .addHeader("Content-Type", "application/json")
+            .addHeader("x-goog-api-key", apiKey)
+            .post(bodyJson.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+
+        sharedHttpClient.newCall(request).execute().use { resp ->
+            val rawBody = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                val apiError = parseApiErrorMessage(rawBody, resp.code)
+                throw IllegalStateException(apiError)
+            }
+            return extractCandidateText(rawBody)
+        }
+    }
+
+    internal fun extractCandidateText(rawBody: String): String {
+        val root = JSONObject(rawBody)
+        val candidates = root.optJSONArray("candidates")
+            ?: throw IllegalStateException("Gemini returned no candidates.")
+        if (candidates.length() == 0) {
+            throw IllegalStateException("Gemini returned an empty candidate list.")
+        }
+        val first = candidates.getJSONObject(0)
+        val content = first.optJSONObject("content")
+        val parts = content?.optJSONArray("parts")
+        val sb = StringBuilder()
+        if (parts != null) {
+            for (i in 0 until parts.length()) {
+                val t = parts.optJSONObject(i)?.optString("text", "").orEmpty()
+                if (t.isNotEmpty()) sb.append(t)
+            }
+        }
+        val result = sb.toString().trim()
+        if (result.isEmpty()) {
+            val finishReason = first.optString("finishReason", "EMPTY")
+            throw IllegalStateException("Gemini returned no text ($finishReason).")
+        }
+        return result
+    }
+
+    internal fun parseApiErrorMessage(rawBody: String, httpCode: Int): String {
+        val parsedMsg = runCatching {
+            val errObj = JSONObject(rawBody).optJSONObject("error")
+            errObj?.optString("message", "")?.takeIf { it.isNotBlank() }
+        }.getOrNull()
+        return parsedMsg ?: "Gemini API error (HTTP $httpCode)"
     }
 
     fun buildSingleRequestPrompt(

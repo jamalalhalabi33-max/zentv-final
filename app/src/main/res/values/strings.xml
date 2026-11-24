@@ -46,6 +46,19 @@
     <string name="vod_retry_hw">Retry Hardware Decoder</string>
     <string name="vod_open_external">Open in External Player</string>
     <string name="vod_close_player">Back</string>
+    <string name="vod_dismiss">Dismiss</string>
+    <string name="setting_gemini_title">Gemini AI Subtitles (3.1 Flash Lite)</string>
+    <string name="setting_gemini_desc_unset">Tap to enter your Google AI Studio API key for AI translation</string>
+    <string name="setting_gemini_desc_set">API key saved (%1$s) • Tap to edit or test</string>
+    <string name="gemini_dialog_title">Gemini API Key</string>
+    <string name="gemini_dialog_subtitle">Powered by gemini-3.1-flash-lite for English, Turkish &amp; Arabic subtitle translation.</string>
+    <string name="gemini_api_key_label">Google AI Studio API Key</string>
+    <string name="gemini_api_key_hint">AIza...</string>
+    <string name="gemini_test_btn">Test</string>
+    <string name="gemini_save_btn">Save</string>
+    <string name="gemini_cancel_btn">Cancel</string>
+    <string name="gemini_testing">Testing connection to gemini-3.1-flash-lite…</string>
+    <string name="gemini_missing_key_toast">Please add and save your Gemini API key in Settings first.</string>
     <string name="error_url_download">Download failed</string>
     <string name="error_file_read">Read failed</string>
 </resources>

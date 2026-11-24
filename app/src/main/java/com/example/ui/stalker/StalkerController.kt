@@ -791,7 +791,16 @@ class StalkerController(
                 val isVod = item.kind == StalkerItemKind.MOVIE ||
                     item.kind == StalkerItemKind.EPISODE ||
                     item.mediaType != StalkerMediaType.ITV
-                onLaunchPlayback(streamUrl, headers, item.name, item.id, position, fromFavorites, isVod)
+                val showTitle = activeShow?.name?.trim().orEmpty()
+                val displayTitle = if (item.kind == StalkerItemKind.EPISODE &&
+                    showTitle.isNotEmpty() &&
+                    !item.name.contains(showTitle, ignoreCase = true)
+                ) {
+                    "$showTitle - ${item.name}"
+                } else {
+                    item.name
+                }
+                onLaunchPlayback(streamUrl, headers, displayTitle, item.id, position, fromFavorites, isVod)
             } catch (e: Throwable) {
                 if (e is CancellationException) throw e
                 progressLoading.visibility = View.GONE

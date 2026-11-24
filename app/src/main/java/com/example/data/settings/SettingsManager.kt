@@ -19,6 +19,7 @@ class SettingsManager(private val context: Context) {
         private const val KEY_PLAYER_ACTIVITY = "preferred_player_activity"
         private const val KEY_PLAYER_LABEL = "preferred_player_label"
         private const val KEY_LIVE_M3U8_ENABLED = "live_tv_use_m3u8"
+        private const val KEY_GEMINI_API_KEY = "gemini_api_key"
         const val PACKAGE_BUILT_IN = "zentv_built_in_player"
 
         private val EXT_TS_REGEX = Regex("""([?&])extension=ts(?=&|$|#)""", RegexOption.IGNORE_CASE)
@@ -42,6 +43,19 @@ class SettingsManager(private val context: Context) {
 
     fun setLiveM3u8Enabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_LIVE_M3U8_ENABLED, enabled).apply()
+    }
+
+    fun getGeminiApiKey(): String = prefs.getString(KEY_GEMINI_API_KEY, "")?.trim().orEmpty()
+
+    fun setGeminiApiKey(apiKey: String) {
+        val clean = apiKey.trim()
+        val editor = prefs.edit()
+        if (clean.isEmpty()) {
+            editor.remove(KEY_GEMINI_API_KEY)
+        } else {
+            editor.putString(KEY_GEMINI_API_KEY, clean)
+        }
+        editor.commit()
     }
 
     fun applyLiveM3u8Preference(url: String, isVod: Boolean): String {
