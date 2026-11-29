@@ -650,6 +650,31 @@ class PlaylistCacheHelper(context: Context) : SQLiteOpenHelper(
         return list
     }
 
+    fun getChannelsWithLogos(
+        playlistId: String,
+        category: String? = null,
+        limit: Int = 2000
+    ): List<Channel> {
+        val list = ArrayList<Channel>(limit.coerceAtMost(256))
+        val db = readableDatabase
+        val (selection, args) = buildFilterClause(playlistId, category, searchQuery = null)
+
+        val cursor = db.query(
+            TABLE_CHANNELS,
+            CHANNEL_FULL_COLUMNS,
+            selection.toString(),
+            args.toTypedArray(),
+            null,
+            null,
+            "$COL_C_CHANNEL_NUMBER ASC",
+            limit.coerceAtLeast(1).toString()
+        )
+        cursor.use { c ->
+            readChannelsFromCursor(c, list, includeLogos = true)
+        }
+        return list
+    }
+
     fun getChannels(
         playlistId: String,
         category: String? = null,

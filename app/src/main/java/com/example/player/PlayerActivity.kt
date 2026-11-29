@@ -58,6 +58,9 @@ class PlayerActivity : AppCompatActivity() {
     @androidx.annotation.VisibleForTesting
     internal fun getVodEngine(): VodExoPlayerEngine? = vodEngine
 
+    @androidx.annotation.VisibleForTesting
+    internal fun getStreamEngine(): ZeroStreamEngine? = streamEngine
+
     private var rawSurfaceView: SurfaceView? = null
     private var rawTextureView: TextureView? = null
     private var vodPlayerView: PlayerView? = null
@@ -169,6 +172,7 @@ class PlayerActivity : AppCompatActivity() {
         startPositionMs: Long = 0L,
         forceSoftwareVideo: Boolean = false,
         forceSoftwareAudio: Boolean = false,
+        forceStereoPcm: Boolean = false,
         useTextureView: Boolean = false,
         recoveryTier: Int = 0
     ) {
@@ -242,17 +246,19 @@ class PlayerActivity : AppCompatActivity() {
                 extraHeaders = headers,
                 forceSoftwareVideo = forceSoftwareVideo,
                 forceSoftwareAudio = forceSoftwareAudio,
+                forceStereoPcm = forceStereoPcm,
                 recoveryTier = recoveryTier,
                 liveCueBuffer = sharedLiveCueBuffer,
                 onCodecRecoveryNeeded = { req ->
                     if (!isFinishing && !isDestroyed) {
-                        Log.i(tag, "Recovering VOD playback (tier=${req.nextTier}, swVideo=${req.forceSoftwareVideo}, texture=${req.useTextureView}) at ${req.resumePosMs}ms")
+                        Log.i(tag, "Recovering VOD playback (tier=${req.nextTier}, swVideo=${req.forceSoftwareVideo}, swAudio=${req.forceSoftwareAudio}, stereo=${req.forceStereoPcm}, texture=${req.useTextureView}) at ${req.resumePosMs}ms")
                         startVodPlayback(
                             streamUri = streamUri,
                             headers = headers,
                             startPositionMs = req.resumePosMs,
                             forceSoftwareVideo = req.forceSoftwareVideo,
                             forceSoftwareAudio = req.forceSoftwareAudio,
+                            forceStereoPcm = req.forceStereoPcm,
                             useTextureView = req.useTextureView,
                             recoveryTier = req.nextTier
                         )
@@ -321,7 +327,13 @@ class PlayerActivity : AppCompatActivity() {
      * Live TV: Preserves ZeroStreamEngine 0ms refresh engine, FastDns, watchdog,
      * AFR, and zero-UI raw SurfaceView/TextureView completely unchanged.
      */
-    private fun startLiveTvPlayback(streamUri: Uri, headers: Map<String, String>) {
+    private fun startLiveTvPlayback(
+        streamUri: Uri,
+        headers: Map<String, String>,
+        forceSoftwareAudio: Boolean = false,
+        forceStereoPcm: Boolean = false,
+        recoveryTier: Int = 0
+    ) {
         val container = rootContainer ?: return
         try {
             releaseActiveEngines(container)
@@ -339,7 +351,22 @@ class PlayerActivity : AppCompatActivity() {
                 settings = settings,
                 extraHeaders = headers,
                 isVodContent = false,
-                liveCueBuffer = sharedLiveCueBuffer
+                forceSoftwareAudio = forceSoftwareAudio,
+                forceStereoPcm = forceStereoPcm,
+                recoveryTier = recoveryTier,
+                liveCueBuffer = sharedLiveCueBuffer,
+                onEngineRecoveryNeeded = { req ->
+                    if (!isFinishing && !isDestroyed && recoveryTier < 2) {
+                        Log.i(tag, "Live TV audio software fallback (${req.reason}) -> swAudio=${req.forceSoftwareAudio}, stereo=${req.forceStereoPcm}")
+                        startLiveTvPlayback(
+                            streamUri = streamUri,
+                            headers = headers,
+                            forceSoftwareAudio = req.forceSoftwareAudio,
+                            forceStereoPcm = req.forceStereoPcm,
+                            recoveryTier = recoveryTier + 1
+                        )
+                    }
+                }
             )
             streamEngine = engine
             val exoPlayer = engine.initPlayer()

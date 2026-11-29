@@ -2005,7 +2005,7 @@ object SubtitleExtractor {
     }
 
     fun reindexCues(cues: List<TimedSubtitleCue>): List<TimedSubtitleCue> {
-        return cues.mapIndexed { idx, cue -> cue.copy(index = idx) }
+        return SubtitleCueNormalizer.normalizeNonOverlapping(cues)
     }
 
     private fun buildRequest(url: String, headers: Map<String, String>): Request {

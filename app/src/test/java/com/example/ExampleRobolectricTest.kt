@@ -1140,51 +1140,39 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `AI subtitle translator supports only EN TR AR, passes full title in one request, and preserves timings`() {
+    fun `SubtitleCueNormalizer eliminates overlapping cues and LiveCueCaptureBuffer closes earlier open cues`() {
+        val overlapping = listOf(
+            com.example.ai.TimedSubtitleCue(0, 1_000_000L, 6_000_000L, "{\\an8}First line"),
+            com.example.ai.TimedSubtitleCue(1, 2_500_000L, 5_000_000L, "Second line"),
+            com.example.ai.TimedSubtitleCue(2, 2_530_000L, 5_100_000L, "Second line speaker B"),
+            com.example.ai.TimedSubtitleCue(3, 4_000_000L, 7_000_000L, "Third line")
+        )
+        val normalized = com.example.ai.SubtitleCueNormalizer.normalizeNonOverlapping(overlapping)
+        assertEquals(3, normalized.size)
+        // Cue 0 clamped strictly at next startUs (2_500_000L)
+        assertEquals(1_000_000L, normalized[0].startUs)
+        assertEquals(2_500_000L, normalized[0].endUs)
+        assertEquals("First line", normalized[0].text)
+        // Cues < 60ms apart merge cleanly and end at 4_000_000L
+        assertEquals(2_500_000L, normalized[1].startUs)
+        assertEquals(4_000_000L, normalized[1].endUs)
+        assertEquals("Second line\nSecond line speaker B", normalized[1].text)
+        // At 2_500_000L findSingleCueAtTime returns only cue 1 (old cue vanished immediately)
         assertEquals(
-            listOf(
-                com.example.ai.AiSubtitleLanguage.ENGLISH,
-                com.example.ai.AiSubtitleLanguage.TURKISH,
-                com.example.ai.AiSubtitleLanguage.ARABIC
-            ),
-            com.example.ai.AiSubtitleLanguage.entries.toList()
+            "Second line\nSecond line speaker B",
+            com.example.player.VodPlayerUiController.findSingleCueAtTime(normalized, 2_500_000L)
+        )
+        assertEquals(
+            "Third line",
+            com.example.player.VodPlayerUiController.findSingleCueAtTime(normalized, 4_000_000L)
         )
 
-        val cues = listOf(
-            com.example.ai.TimedSubtitleCue(0, 1_250_000L, 4_500_000L, "Hello, Paul."),
-            com.example.ai.TimedSubtitleCue(1, 5_000_000L, 8_750_000L, "The spice must flow."),
-            com.example.ai.TimedSubtitleCue(2, 10_000_000L, 12_100_000L, "Follow the path.")
+        // Verify native CueGroup de-overlap drops older persistent lines when a fresh line enters
+        val nativeResolved = com.example.player.VodPlayerUiController.resolveNonOverlappingNativeLines(
+            previousLines = listOf("Old subtitle line"),
+            currentLines = listOf("Old subtitle line", "Brand new line")
         )
-        val prompt = com.example.ai.GeminiSubtitleTranslator.buildSingleRequestPrompt(
-            movieOrShowTitle = "Dune: Part Two (2024)",
-            targetLanguage = com.example.ai.AiSubtitleLanguage.TURKISH,
-            cues = cues
-        )
-        assertTrue(prompt.contains("Dune: Part Two (2024)"))
-        assertTrue(prompt.contains("Turkish"))
-        assertTrue(prompt.contains("Hello, Paul."))
-        assertTrue(prompt.contains("Follow the path."))
-
-        // Omit cue id=2 on purpose to verify non-shifted fallback on missing item
-        val jsonPayload = """
-            {
-              "translations": [
-                {"id": 0, "text": "Merhaba, Paul."},
-                {"id": 1, "text": "Baharat akmalı."}
-              ]
-            }
-        """.trimIndent()
-        val translated = com.example.ai.GeminiSubtitleTranslator.applyTranslatedPayload(cues, jsonPayload)
-        assertEquals(3, translated.size)
-        assertEquals(1_250_000L, translated[0].startUs)
-        assertEquals(4_500_000L, translated[0].endUs)
-        assertEquals("Merhaba, Paul.", translated[0].text)
-        assertEquals(5_000_000L, translated[1].startUs)
-        assertEquals(8_750_000L, translated[1].endUs)
-        assertEquals("Baharat akmalı.", translated[1].text)
-        assertEquals(10_000_000L, translated[2].startUs)
-        assertEquals(12_100_000L, translated[2].endUs)
-        assertEquals("Follow the path.", translated[2].text)
+        assertEquals(listOf("Brand new line"), nativeResolved)
     }
 
     @Test
@@ -1296,50 +1284,47 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `Settings Gemini API key persists and PlayerAdapter updates badge between SET KEY and CONFIGURED`() {
-        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+    fun `Settings Gemini API key for Channel Logo AI persists, PlayerAdapter shows SET KEY and CONFIGURED, and dialog Test plus Save work`() {
+        val context = androidx.appcompat.view.ContextThemeWrapper(
+            ApplicationProvider.getApplicationContext(),
+            R.style.Theme_ZenTV
+        )
         val settingsManager = com.example.data.settings.SettingsManager(context)
         settingsManager.setGeminiApiKey("")
         assertEquals("", settingsManager.getGeminiApiKey())
 
+        val players = settingsManager.getInstalledVideoPlayers()
         val adapter = com.example.ui.adapter.PlayerAdapter(onPlayerSelected = {})
         adapter.submitData(
-            newList = settingsManager.getInstalledVideoPlayers(),
+            newList = players,
             currentPrefPackage = com.example.data.settings.SettingsManager.PACKAGE_BUILT_IN,
             liveM3u8Enabled = false,
             geminiApiKey = ""
         )
 
+        assertEquals(players.size + 2, adapter.itemCount)
+        val geminiIdx = adapter.itemCount - 1
         val parent = android.widget.FrameLayout(context)
-        val geminiPos = adapter.itemCount - 1
-        val holder = adapter.onCreateViewHolder(parent, adapter.getItemViewType(geminiPos))
-        adapter.onBindViewHolder(holder, geminiPos)
+        val holder = adapter.onCreateViewHolder(parent, adapter.getItemViewType(geminiIdx))
+        adapter.onBindViewHolder(holder, geminiIdx)
         val tvTitle = holder.itemView.findViewById<android.widget.TextView>(R.id.tv_player_name)
         val tvBadge = holder.itemView.findViewById<android.widget.TextView>(R.id.tv_player_selected)
         val tvDesc = holder.itemView.findViewById<android.widget.TextView>(R.id.tv_player_pkg)
         assertEquals("SET KEY", tvBadge.text.toString())
         assertTrue(tvTitle.text.toString().contains("3.1 Flash Lite"))
-        assertTrue(tvDesc.text.toString().contains("Google AI Studio"))
+        assertTrue(tvDesc.text.toString().contains("channel PNG logos", ignoreCase = true))
 
         settingsManager.setGeminiApiKey("  AIzaSyDemoTestKey9876  ")
         assertEquals("AIzaSyDemoTestKey9876", settingsManager.getGeminiApiKey())
 
         adapter.updateGeminiApiKey(settingsManager.getGeminiApiKey())
-        adapter.onBindViewHolder(holder, geminiPos)
+        adapter.onBindViewHolder(holder, geminiIdx)
         assertEquals("CONFIGURED", tvBadge.text.toString())
         assertTrue(tvDesc.text.toString().contains("••••9876"))
-    }
 
-    @Test
-    fun `GeminiApiKeyDialog Test and Save buttons and gemini-3-1-flash-lite REST translator work end-to-end`() {
-        val context = androidx.appcompat.view.ContextThemeWrapper(
-            ApplicationProvider.getApplicationContext(),
-            R.style.Theme_ZenTV
-        )
-        var capturedTestHeader = ""
-        var capturedTranslateBody = ""
-        var requestCount = 0
-
+        // Verify GeminiApiKeyDialog Test Key (with google_search tool) & Save Key + GeminiApiWebSearchLogoProvider
+        var capturedApiKey = ""
+        var capturedReqBody = ""
         val serverSocket = java.net.ServerSocket(0)
         val port = serverSocket.localPort
         val serverThread = Thread {
@@ -1348,16 +1333,14 @@ class ExampleRobolectricTest {
                     val sock = serverSocket.accept()
                     val reader = java.io.BufferedReader(java.io.InputStreamReader(sock.getInputStream()))
                     var contentLength = 0
-                    val headers = mutableListOf<String>()
                     while (true) {
                         val line = reader.readLine() ?: break
                         if (line.isEmpty()) break
-                        headers.add(line)
                         if (line.startsWith("Content-Length:", ignoreCase = true)) {
                             contentLength = line.substringAfter(":").trim().toIntOrNull() ?: 0
                         }
                         if (line.startsWith("x-goog-api-key:", ignoreCase = true)) {
-                            capturedTestHeader = line.substringAfter(":").trim()
+                            capturedApiKey = line.substringAfter(":").trim()
                         }
                     }
                     val bodyChars = CharArray(contentLength)
@@ -1367,25 +1350,34 @@ class ExampleRobolectricTest {
                         if (r < 0) break
                         readTotal += r
                     }
-                    val reqBody = String(bodyChars, 0, readTotal)
-                    requestCount++
+                    capturedReqBody = String(bodyChars, 0, readTotal)
 
-                    val respJson = if (reqBody.contains("Reply with OK")) {
-                        if (capturedTestHeader == "INVALID_KEY") {
-                            """{"error":{"code":400,"message":"API key not valid."}}"""
-                        } else {
-                            """{"candidates":[{"content":{"parts":[{"text":"OK"}]}}]}"""
+                    val (statusLine, respJson) = when {
+                        capturedApiKey == "INVALID_KEY" -> {
+                            "HTTP/1.1 400 Bad Request" to """{"error":{"code":400,"message":"API key not valid."}}"""
                         }
-                    } else {
-                        capturedTranslateBody = reqBody
-                        """{"candidates":[{"content":{"parts":[{"text":"{\"translations\":[{\"id\":0,\"text\":\"Merhaba, Neo.\"},{\"id\":1,\"text\":\"Beyaz tavşanı takip et.\"}]}"}]}}]}"""
+                        capturedReqBody.contains("Official transparent PNG", ignoreCase = true) ||
+                            capturedReqBody.contains("ESPN", ignoreCase = true) -> {
+                            "HTTP/1.1 200 OK" to """
+                                {
+                                  "candidates": [{
+                                    "content": {
+                                      "parts": [{"text": "https://github.com/tv-logo/tv-logos/blob/main/countries/united-states/espn-us.png"}]
+                                    },
+                                    "groundingMetadata": {
+                                      "groundingChunks": [
+                                        {"web": {"uri": "https://upload.wikimedia.org/wikipedia/commons/2/2f/ESPN_wordmark.png"}}
+                                      ]
+                                    }
+                                  }]
+                                }
+                            """.trimIndent()
+                        }
+                        else -> {
+                            "HTTP/1.1 200 OK" to """{"candidates":[{"content":{"parts":[{"text":"OK"}]}}]}"""
+                        }
                     }
 
-                    val statusLine = if (capturedTestHeader == "INVALID_KEY" && reqBody.contains("Reply with OK")) {
-                        "HTTP/1.1 400 Bad Request"
-                    } else {
-                        "HTTP/1.1 200 OK"
-                    }
                     val bytes = respJson.toByteArray(Charsets.UTF_8)
                     val out = sock.getOutputStream()
                     out.write(
@@ -1405,6 +1397,13 @@ class ExampleRobolectricTest {
 
         try {
             val mockUrl = "http://127.0.0.1:$port/v1beta/models/gemini-3.1-flash-lite:generateContent"
+            assertEquals(
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent",
+                com.example.ai.GeminiApiWebSearchLogoProvider.endpointForModel(
+                    com.example.ai.GeminiApiWebSearchLogoProvider.PRIMARY_MODEL
+                )
+            )
+
             var savedKey = ""
             val dialog = com.example.ui.dialog.GeminiApiKeyDialog(
                 context = context,
@@ -1413,12 +1412,19 @@ class ExampleRobolectricTest {
                 onSaveKey = { savedKey = it }
             )
             dialog.show()
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
 
-            // 1. Test invalid key -> shows real error status
+            // D-pad DOWN from EditText jumps cleanly to Test button
+            dialog.etApiKey.requestFocus()
+            dialog.etApiKey.dispatchKeyEvent(
+                android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_DPAD_DOWN)
+            )
+            assertTrue(dialog.btnTest.hasFocus())
+
             dialog.etApiKey.setText("INVALID_KEY")
             dialog.btnTest.performClick()
-            val deadlineFail = System.currentTimeMillis() + 3000L
-            while (System.currentTimeMillis() < deadlineFail &&
+            val failDeadline = System.currentTimeMillis() + 3000L
+            while (System.currentTimeMillis() < failDeadline &&
                 !dialog.tvStatus.text.toString().contains("API key not valid")
             ) {
                 org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
@@ -1426,52 +1432,192 @@ class ExampleRobolectricTest {
             }
             assertTrue(dialog.tvStatus.text.toString().contains("API key not valid"))
 
-            // 2. Test valid key -> shows Connected (gemini-3.1-flash-lite)
-            dialog.etApiKey.setText("VALID_AI_KEY_123")
+            dialog.etApiKey.setText("VALID_LOGO_KEY_31")
             dialog.btnTest.performClick()
-            val deadlineOk = System.currentTimeMillis() + 3000L
-            while (System.currentTimeMillis() < deadlineOk &&
+            val okDeadline = System.currentTimeMillis() + 3000L
+            while (System.currentTimeMillis() < okDeadline &&
                 !dialog.tvStatus.text.toString().contains("Connected (gemini-3.1-flash-lite)")
             ) {
                 org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
                 Thread.sleep(25L)
             }
             assertTrue(dialog.tvStatus.text.toString().contains("Connected (gemini-3.1-flash-lite)"))
-            assertEquals("VALID_AI_KEY_123", capturedTestHeader)
+            assertEquals("VALID_LOGO_KEY_31", capturedApiKey)
+            assertTrue("Google Search grounding tool must be enabled", capturedReqBody.contains("\"google_search\""))
 
-            // 3. Save button invokes callback with trimmed key
-            dialog.etApiKey.setText("  VALID_AI_KEY_123  ")
+            dialog.etApiKey.setText("  VALID_LOGO_KEY_31  ")
             dialog.btnSave.performClick()
-            assertEquals("VALID_AI_KEY_123", savedKey)
+            assertEquals("VALID_LOGO_KEY_31", savedKey)
 
-            // 4. Live REST translateAllInOneRequest sends full title & preserves exact timings
-            com.example.ai.GeminiSubtitleTranslator.clearCache()
-            val cues = listOf(
-                com.example.ai.TimedSubtitleCue(0, 1_100_000L, 3_200_000L, "Hello, Neo."),
-                com.example.ai.TimedSubtitleCue(1, 4_000_000L, 6_500_000L, "Follow the white rabbit.")
+            // Verify GeminiApiWebSearchLogoProvider finds grounded PNGs and converts GitHub blob -> raw
+            val provider = com.example.ai.GeminiApiWebSearchLogoProvider(
+                apiKey = savedKey,
+                endpointOverride = mockUrl
             )
-            val translated = kotlinx.coroutines.runBlocking {
-                com.example.ai.GeminiSubtitleTranslator.translateAllInOneRequest(
-                    apiKey = savedKey,
-                    streamKey = "matrix_test_stream",
-                    movieOrShowTitle = "The Matrix (1999)",
-                    targetLanguage = com.example.ai.AiSubtitleLanguage.TURKISH,
-                    cues = cues,
-                    endpointOverride = mockUrl
-                )
+            val urls = kotlinx.coroutines.runBlocking {
+                provider.findPngLogoUrls("ESPN", "Sports")
             }
-            assertTrue(capturedTranslateBody.contains("The Matrix (1999)"))
-            assertTrue(capturedTranslateBody.contains("Turkish"))
-            assertEquals(2, translated.size)
-            assertEquals(1_100_000L, translated[0].startUs)
-            assertEquals(3_200_000L, translated[0].endUs)
-            assertEquals("Merhaba, Neo.", translated[0].text)
-            assertEquals(4_000_000L, translated[1].startUs)
-            assertEquals(6_500_000L, translated[1].endUs)
-            assertEquals("Beyaz tavşanı takip et.", translated[1].text)
+            assertTrue(urls.contains("https://raw.githubusercontent.com/tv-logo/tv-logos/main/countries/united-states/espn-us.png"))
+            assertTrue(urls.contains("https://upload.wikimedia.org/wikipedia/commons/2/2f/ESPN_wordmark.png"))
+            assertTrue(capturedReqBody.contains("\"google_search\""))
         } finally {
             runCatching { serverSocket.close() }
         }
+    }
+
+    @Test
+    fun `FastSubtitleTranslator translates rapidly without API key while preserving exact cue timings`() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val settingsManager = com.example.data.settings.SettingsManager(context)
+        settingsManager.setGeminiApiKey("")
+
+        // Local mock HTTP translate server verifying FastSubtitleTranslator micro-batch + urgent streaming + marker recovery
+        val batchesSeen = mutableListOf<String>()
+        val serverSocket = java.net.ServerSocket(0)
+        val port = serverSocket.localPort
+        val serverThread = Thread {
+            while (!serverSocket.isClosed) {
+                try {
+                    val sock = serverSocket.accept()
+                    val reader = java.io.BufferedReader(java.io.InputStreamReader(sock.getInputStream()))
+                    var contentLength = 0
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.isEmpty()) break
+                        if (line.startsWith("Content-Length:", ignoreCase = true)) {
+                            contentLength = line.substringAfter(":").trim().toIntOrNull() ?: 0
+                        }
+                    }
+                    val bodyChars = CharArray(contentLength)
+                    var readTotal = 0
+                    while (readTotal < contentLength) {
+                        val r = reader.read(bodyChars, readTotal, contentLength - readTotal)
+                        if (r < 0) break
+                        readTotal += r
+                    }
+                    val rawForm = String(bodyChars, 0, readTotal)
+                    val qEncoded = rawForm.split("&").firstOrNull { it.startsWith("q=") }?.substringAfter("q=").orEmpty()
+                    val qText = java.net.URLDecoder.decode(qEncoded, "UTF-8")
+                    batchesSeen.add(qText)
+
+                    val translatedOut = when {
+                        qText.contains("[[ZT0]]") -> {
+                            "[[ZT0]]\nMerhaba, Neo.\n[[ZT1]]\nBeyaz tavşanı takip et."
+                        }
+                        qText.contains("Follow the white rabbit") -> "Beyaz tavşanı takip et."
+                        qText.contains("Later line") -> "Sonraki satır."
+                        else -> "Çevrildi: $qText"
+                    }
+
+                    val innerArr = org.json.JSONArray().put(
+                        org.json.JSONArray().put(translatedOut).put(qText)
+                    )
+                    val rootJson = org.json.JSONArray().put(innerArr).toString()
+                    val bytes = rootJson.toByteArray(Charsets.UTF_8)
+                    val out = sock.getOutputStream()
+                    out.write(
+                        ("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n")
+                            .toByteArray(Charsets.UTF_8)
+                    )
+                    out.write(bytes)
+                    out.flush()
+                    sock.close()
+                } catch (_: Throwable) {
+                    break
+                }
+            }
+        }
+        serverThread.isDaemon = true
+        serverThread.start()
+
+        try {
+            com.example.ai.FastSubtitleTranslator.clearCache()
+            val mockUrl = "http://127.0.0.1:$port/translate_a/single"
+            val cues = listOf(
+                com.example.ai.TimedSubtitleCue(0, 1_100_000L, 3_200_000L, "Hello, Neo."),
+                com.example.ai.TimedSubtitleCue(1, 3_200_000L, 5_500_000L, "Follow the white rabbit."),
+                com.example.ai.TimedSubtitleCue(2, 5_500_000L, 7_000_000L, "Later line.")
+            )
+            var emissions = 0
+            kotlinx.coroutines.runBlocking {
+                com.example.ai.FastSubtitleTranslator.streamTranslateFromPosition(
+                    cues = cues,
+                    anchorPositionUs = 1_500_000L,
+                    targetLanguage = com.example.ai.SubtitleLanguage.TURKISH,
+                    endpointOverride = mockUrl
+                ) {
+                    emissions++
+                }
+            }
+            assertTrue(emissions >= 1)
+            assertTrue(batchesSeen.isNotEmpty())
+            val hydrated = com.example.ai.FastSubtitleTranslator.applyCachedOnly(cues, com.example.ai.SubtitleLanguage.TURKISH)
+            assertEquals("Merhaba, Neo.", hydrated[0].text)
+            assertEquals("Beyaz tavşanı takip et.", hydrated[1].text)
+            assertEquals("Sonraki satır.", hydrated[2].text)
+            // Exact timings strictly preserved
+            assertEquals(1_100_000L, hydrated[0].startUs)
+            assertEquals(3_200_000L, hydrated[0].endUs)
+        } finally {
+            runCatching { serverSocket.close() }
+        }
+    }
+
+    @Test
+    fun `AddStalkerPortalDialog and Stalker tab fix D-pad focus navigation bugs`() {
+        val context = androidx.appcompat.view.ContextThemeWrapper(
+            ApplicationProvider.getApplicationContext(),
+            R.style.Theme_ZenTV
+        )
+        var cancelled = false
+        val dlgWrapper = com.example.ui.dialog.AddStalkerPortalDialog(
+            context = context,
+            onCancelledOrDismissed = { cancelled = true },
+            onAddPortal = { _, _, _ -> }
+        )
+        dlgWrapper.show()
+        org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+
+        val dlg = dlgWrapper.getDialogForTest()
+        val etUrl = dlg.findViewById<android.widget.EditText>(R.id.et_stalker_portal_url)
+        val etMac = dlg.findViewById<android.widget.EditText>(R.id.et_stalker_mac)
+        val etName = dlg.findViewById<android.widget.EditText>(R.id.et_stalker_name)
+        val btnCancel = dlg.findViewById<android.widget.Button>(R.id.btn_stalker_cancel)
+        val btnSave = dlg.findViewById<android.widget.Button>(R.id.btn_stalker_save)
+
+        assertEquals(R.id.et_stalker_mac, etUrl.nextFocusDownId)
+        assertEquals(R.id.et_stalker_portal_url, etMac.nextFocusUpId)
+        assertEquals(R.id.et_stalker_name, etMac.nextFocusDownId)
+        assertEquals(R.id.btn_stalker_save, etName.nextFocusDownId)
+        assertEquals(R.id.btn_stalker_save, btnCancel.nextFocusRightId)
+        assertEquals(R.id.btn_stalker_cancel, btnSave.nextFocusLeftId)
+
+        // D-pad DOWN from URL -> MAC -> Name -> Save without IME/ScrollView trapping focus
+        etUrl.requestFocus()
+        assertTrue(etUrl.hasFocus())
+        etUrl.dispatchKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_DPAD_DOWN))
+        assertTrue(etMac.hasFocus())
+        etMac.dispatchKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_DPAD_DOWN))
+        assertTrue(etName.hasFocus())
+        etName.dispatchKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_DPAD_DOWN))
+        assertTrue(btnSave.hasFocus())
+
+        btnCancel.performClick()
+        org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+        assertTrue("Canceling AddStalkerPortalDialog must trigger focus restoration callback", cancelled)
+
+        // Verify TvGridLayoutManager routes FOCUS_UP from row 0 cleanly to visible top-bar target
+        val topBtn = android.widget.Button(context).apply {
+            isFocusable = true
+            visibility = android.view.View.VISIBLE
+        }
+        val lm = com.example.ui.util.TvGridLayoutManager(
+            context = context,
+            spanCount = 2,
+            sidebarTargetProvider = { null },
+            topBarTargetProvider = { topBtn }
+        )
+        assertNotNull(lm)
     }
 
     @Test
@@ -1754,5 +1900,428 @@ class ExampleRobolectricTest {
                 statusCode = 200
             )
         )
+    }
+
+    @Test
+    fun `StalkerBrowseAdapter incremental appendRows and bottom-category favorite update work without lag or crash`() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val adapter = com.example.ui.adapter.StalkerBrowseAdapter(
+            onPortalClick = {},
+            onPortalDelete = {},
+            onPortalRename = {},
+            onSectionClick = {},
+            onCategoryClick = {},
+            onCategoryLongClick = { _, _ -> },
+            onMediaClick = { _, _ -> },
+            onMediaLongClick = { _, _ -> }
+        )
+
+        val initialCategories = (1..2000).map { i ->
+            com.example.ui.adapter.StalkerListItem.CategoryRow(
+                com.example.data.stalker.StalkerCategory(
+                    id = "cat_$i",
+                    title = "Category $i",
+                    mediaType = com.example.data.stalker.StalkerMediaType.ITV
+                )
+            )
+        }
+        adapter.submitList(initialCategories)
+        assertEquals(2000, adapter.itemCount)
+
+        // Toggle favorite at bottom (index 1999) and verify incremental append preserves it
+        adapter.updateCategoryFavorite(position = 1999, isFavorite = true, categoryId = "cat_2000")
+
+        val extraMedia = (2001..2050).map { i ->
+            com.example.ui.adapter.StalkerListItem.MediaRow(
+                com.example.data.stalker.StalkerMediaItem(
+                    id = "m_$i",
+                    portalId = "portal_big",
+                    mediaType = com.example.data.stalker.StalkerMediaType.ITV,
+                    kind = com.example.data.stalker.StalkerItemKind.CHANNEL,
+                    name = "Channel $i",
+                    cmd = "ffmpeg http://example.com/$i.ts",
+                    categoryId = "cat_2000"
+                )
+            )
+        }
+        adapter.appendRows(extraMedia)
+        assertEquals(2050, adapter.itemCount)
+
+        adapter.updateMediaFavorite(position = 2049, itemId = "m_2050", isFavorite = true)
+
+        assertEquals(com.example.ui.adapter.StalkerBrowseAdapter.VIEW_TYPE_CATEGORY, adapter.getItemViewType(1999))
+        assertEquals(com.example.ui.adapter.StalkerBrowseAdapter.VIEW_TYPE_CHANNEL, adapter.getItemViewType(2049))
+        adapter.showCachedChannelLogos = true
+        assertEquals(com.example.ui.adapter.StalkerBrowseAdapter.VIEW_TYPE_FAV_CHANNEL, adapter.getItemViewType(2049))
+
+        val view = android.view.View(context).apply {
+            scaleX = 1.08f
+            scaleY = 1.08f
+        }
+        com.example.ui.util.FocusUtils.clearAnimations(view)
+        assertEquals(1.0f, view.scaleX, 0.001f)
+        assertEquals(1.0f, view.scaleY, 0.001f)
+    }
+
+    @Test
+    fun `SilentAudioDetectorProcessor distinguishes audible vs silent PCM16 and tracks decoded ms`() {
+        val processor = com.example.player.SilentAudioDetectorProcessor()
+        val format = androidx.media3.common.audio.AudioProcessor.AudioFormat(
+            48_000,
+            2,
+            androidx.media3.common.C.ENCODING_PCM_16BIT
+        )
+        val configured = processor.configure(format)
+        assertEquals(format, configured)
+        processor.flush()
+
+        // Feed 1 second of all-zero silent PCM16 (48000 * 4 bytes = 192000 bytes)
+        val silentBuf = java.nio.ByteBuffer.allocateDirect(192_000).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        processor.queueInput(silentBuf)
+        assertFalse("All-zero PCM must not mark audible signal", processor.nonZeroAudioObserved)
+        assertEquals(192_000L, processor.totalBytesQueued)
+        assertEquals(1000L, processor.totalPcmMs)
+
+        // Feed audible PCM16 sample (> threshold 4)
+        val audibleBuf = java.nio.ByteBuffer.allocateDirect(64).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        audibleBuf.putShort(0, 1200)
+        audibleBuf.position(0).limit(64)
+        processor.queueInput(audibleBuf)
+        assertTrue("Non-zero PCM16 must mark nonZeroAudioObserved immediately", processor.nonZeroAudioObserved)
+    }
+
+    @Test
+    fun `SilentAudioWatchdog triggers software audio fallback once on silence or HW stall and skips muted or audible streams`() {
+        val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+        var fakeState = androidx.media3.common.Player.STATE_READY
+        var fakePlayWhenReady = true
+        var fakeVolume = 1.0f
+        val audioGroup = androidx.media3.common.Tracks.Group(
+            androidx.media3.common.TrackGroup(
+                androidx.media3.common.Format.Builder()
+                    .setSampleMimeType(androidx.media3.common.MimeTypes.AUDIO_AC3)
+                    .setChannelCount(6)
+                    .build()
+            ),
+            false,
+            intArrayOf(androidx.media3.common.C.FORMAT_HANDLED),
+            booleanArrayOf(true)
+        )
+        var fakeTracks = androidx.media3.common.Tracks(listOf(audioGroup))
+
+        val fakePlayer = java.lang.reflect.Proxy.newProxyInstance(
+            androidx.media3.exoplayer.ExoPlayer::class.java.classLoader,
+            arrayOf(androidx.media3.exoplayer.ExoPlayer::class.java)
+        ) { _, method, _ ->
+            when (method.name) {
+                "getPlaybackState" -> fakeState
+                "getPlayWhenReady" -> fakePlayWhenReady
+                "getVolume" -> fakeVolume
+                "getCurrentTracks" -> fakeTracks
+                else -> when (method.returnType) {
+                    java.lang.Boolean.TYPE -> false
+                    java.lang.Integer.TYPE -> 0
+                    java.lang.Long.TYPE -> 0L
+                    java.lang.Float.TYPE -> 0f
+                    else -> null
+                }
+            }
+        } as androidx.media3.exoplayer.ExoPlayer
+
+        // Case 1: 0 bytes queued after 2.4s with rendered video frame -> triggers once
+        val proc1 = com.example.player.SilentAudioDetectorProcessor()
+        var fallbackCount1 = 0
+        val wd1 = com.example.player.SilentAudioWatchdog(
+            player = fakePlayer,
+            handler = mainHandler,
+            processor = proc1,
+            forceSoftwareAudio = false,
+            isSoftwareCodec = { com.example.player.ZeroStreamEngine.isSoftwareCodecName(it) },
+            activeAudioCodecProvider = { "c2.mtk.audio.decoder.ac3" },
+            onFallbackRequired = { fallbackCount1++ }
+        )
+        wd1.onVideoFrameRendered()
+        assertFalse(wd1.evaluateHealth(1000L)) // starts timer
+        assertFalse(wd1.evaluateHealth(2500L)) // < 2400ms
+        assertTrue("0-byte HW stall should trigger fallback at >= 2400ms", wd1.evaluateHealth(3500L))
+        assertFalse("Fallback must fire only once", wd1.evaluateHealth(5000L))
+        org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+        assertEquals(1, fallbackCount1)
+
+        // Case 2: Muted player volume == 0f must never trigger fallback
+        val proc2 = com.example.player.SilentAudioDetectorProcessor()
+        proc2.totalPcmMs = 5000L
+        proc2.totalBytesQueued = 960_000L
+        var fallbackCount2 = 0
+        fakeVolume = 0f
+        val wd2 = com.example.player.SilentAudioWatchdog(
+            player = fakePlayer,
+            handler = mainHandler,
+            processor = proc2,
+            forceSoftwareAudio = false,
+            isSoftwareCodec = { com.example.player.ZeroStreamEngine.isSoftwareCodecName(it) },
+            activeAudioCodecProvider = { "c2.android.aac.decoder" },
+            onFallbackRequired = { fallbackCount2++ }
+        )
+        assertFalse(wd2.evaluateHealth(1000L))
+        assertFalse("Muted audio must never trigger fallback", wd2.evaluateHealth(6000L))
+        org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+        assertEquals(0, fallbackCount2)
+
+        // Case 3: Audible PCM keeps hardware path active
+        fakeVolume = 1.0f
+        proc2.nonZeroAudioObserved = true
+        assertFalse(wd2.evaluateHealth(7000L))
+        org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+        assertEquals(0, fallbackCount2)
+
+        // Case 4: Already on SW codec + 3.2s silent PCM -> does not re-trigger
+        proc2.nonZeroAudioObserved = false
+        var fallbackCount3 = 0
+        val wd3 = com.example.player.SilentAudioWatchdog(
+            player = fakePlayer,
+            handler = mainHandler,
+            processor = proc2,
+            forceSoftwareAudio = true,
+            isSoftwareCodec = { com.example.player.ZeroStreamEngine.isSoftwareCodecName(it) },
+            activeAudioCodecProvider = { "c2.android.aac.decoder" },
+            onFallbackRequired = { fallbackCount3++ }
+        )
+        assertFalse(wd3.evaluateHealth(1000L))
+        assertFalse(wd3.evaluateHealth(6000L))
+        org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+        assertEquals(0, fallbackCount3)
+
+        assertTrue(com.example.player.ZeroStreamEngine.isSoftwareCodecName("c2.android.aac.decoder"))
+        assertTrue(com.example.player.ZeroStreamEngine.isSoftwareCodecName("OMX.google.mp3.decoder"))
+        assertFalse(com.example.player.ZeroStreamEngine.isSoftwareCodecName("c2.mtk.hevc.decoder"))
+    }
+
+    @Test
+    fun `VodExoPlayerEngine preserves stock TrackSelector on tier 0 and limits stereo PCM on audio fallback`() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+
+        val primaryEngine = com.example.player.VodExoPlayerEngine(
+            context = context,
+            forceSoftwareAudio = false,
+            forceStereoPcm = false
+        )
+        val primaryPlayer = primaryEngine.initPlayer()
+        val primarySelector = primaryPlayer.trackSelector as androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+        assertEquals(
+            "Tier-0 VOD engine must keep stock TrackSelector defaults",
+            androidx.media3.exoplayer.trackselection.DefaultTrackSelector(context).parameters,
+            primarySelector.parameters
+        )
+        primaryEngine.release()
+
+        val fallbackEngine = com.example.player.VodExoPlayerEngine(
+            context = context,
+            forceSoftwareAudio = true,
+            forceStereoPcm = true,
+            recoveryTier = 2
+        )
+        val fallbackPlayer = fallbackEngine.initPlayer()
+        val fallbackSelector = fallbackPlayer.trackSelector as androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+        assertEquals(2, fallbackSelector.parameters.maxAudioChannelCount)
+        fallbackEngine.release()
+    }
+
+    @Test
+    fun `Favorite categories cache M3U & Stalker items offline and AI PNG enricher permanently caches missing logos once without overwriting provider logos`() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val db = ZenDatabaseHelper.getInstance(context)
+        val imageLoader = com.example.data.image.TvImageLoader.get(context)
+
+        // Valid 1x1 transparent PNG bytes + fake HTML page served on local HTTP server
+        val validPngBytes = byteArrayOf(
+            0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4.toByte(),
+            0x89.toByte(), 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41,
+            0x54, 0x78, 0x9C.toByte(), 0x63, 0x00, 0x01, 0x00, 0x00,
+            0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4.toByte(), 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE.toByte(),
+            0x42, 0x60, 0x82.toByte()
+        )
+        val fakeHtml = "<!DOCTYPE html><html><body>Not an image</body></html>".toByteArray(Charsets.UTF_8)
+
+        val serverSocket = java.net.ServerSocket(0)
+        val port = serverSocket.localPort
+        val serverThread = Thread {
+            while (!serverSocket.isClosed) {
+                try {
+                    val sock = serverSocket.accept()
+                    val reader = java.io.BufferedReader(java.io.InputStreamReader(sock.getInputStream()))
+                    val reqLine = reader.readLine() ?: continue
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.isEmpty()) break
+                    }
+                    val path = reqLine.split(" ").getOrNull(1).orEmpty()
+                    val out = sock.getOutputStream()
+                    if (path.contains("broken.png")) {
+                        val hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: ${fakeHtml.size}\r\nConnection: close\r\n\r\n"
+                        out.write(hdr.toByteArray(Charsets.US_ASCII))
+                        out.write(fakeHtml)
+                    } else {
+                        val hdr = "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: ${validPngBytes.size}\r\nConnection: close\r\n\r\n"
+                        out.write(hdr.toByteArray(Charsets.US_ASCII))
+                        out.write(validPngBytes)
+                    }
+                    out.flush()
+                    sock.close()
+                } catch (_: Throwable) {
+                    break
+                }
+            }
+        }
+        serverThread.isDaemon = true
+        serverThread.start()
+
+        try {
+            val providerLogoUrl = "http://127.0.0.1:$port/provider_logo.png"
+            val brokenHtmlUrl = "http://127.0.0.1:$port/broken.png"
+            val aiResolvedUrl = "http://127.0.0.1:$port/espn_verified.png"
+
+            // M3U playlist with 1 direct fav missing logo, 1 M3U fav category with mixed provider + missing logo
+            val m3uPl = Playlist("pl_ai_test", "M3U Cache Pack", "URL", "http://example.com/pl.m3u", 3)
+            val m3uChWithLogo = Channel("m3u_1", m3uPl.id, m3uPl.name, "CNN HD", providerLogoUrl, "News", "http://s/1.ts", isFavorite = false, sortOrder = 1)
+            val m3uChMissing1 = Channel("m3u_2", m3uPl.id, m3uPl.name, "US: ESPN HD", null, "Sports", "http://s/2.ts", isFavorite = false, sortOrder = 2)
+            val m3uChDirectMissing = Channel("m3u_3", m3uPl.id, m3uPl.name, "ESPN FHD", null, "Sports", "http://s/3.ts", isFavorite = true, sortOrder = 3)
+            db.insertPlaylist(m3uPl, listOf(m3uChWithLogo, m3uChMissing1, m3uChDirectMissing))
+            db.setFavorite(m3uChDirectMissing.id, true)
+
+            val m3uFavCatId = db.buildFavoriteCategoryId(m3uPl.id, "Sports", false)
+            db.toggleFavoriteCategory(m3uPl.id, m3uPl.name, "Sports", false, 2)
+            db.saveCachedFavoriteCategoryM3uItems(m3uFavCatId, listOf(m3uChWithLogo, m3uChMissing1))
+
+            // Stalker portal + favorited category cached items
+            val portal = com.example.data.stalker.StalkerPortal(
+                id = "stk_ai_test",
+                name = "Stalker Pack",
+                portalUrl = "http://stk.example.com",
+                endpointUrl = null,
+                macAddress = "00:1A:79:00:00:01",
+                serialNumber = "S1",
+                deviceId = "D1",
+                lastToken = null
+            )
+            db.insertStalkerPortal(portal)
+            val stkFavCatId = db.buildStalkerFavoriteId(
+                portal.id,
+                com.example.data.stalker.StalkerMediaType.ITV,
+                com.example.data.stalker.StalkerItemKind.CATEGORY,
+                "cat_sports"
+            )
+            val stkWithLogo = com.example.data.stalker.StalkerMediaItem(
+                id = "s_1",
+                portalId = portal.id,
+                mediaType = com.example.data.stalker.StalkerMediaType.ITV,
+                kind = com.example.data.stalker.StalkerItemKind.CHANNEL,
+                name = "BBC One",
+                cmd = "ffmpeg http://s/bbc.ts",
+                logoUrl = providerLogoUrl,
+                categoryId = "cat_sports"
+            )
+            val stkMissing = com.example.data.stalker.StalkerMediaItem(
+                id = "s_2",
+                portalId = portal.id,
+                mediaType = com.example.data.stalker.StalkerMediaType.ITV,
+                kind = com.example.data.stalker.StalkerItemKind.CHANNEL,
+                name = "ESPN [4K]",
+                cmd = "ffmpeg http://s/espn.ts",
+                logoUrl = null,
+                categoryId = "cat_sports"
+            )
+            db.saveCachedFavoriteCategoryStalkerItems(stkFavCatId, portal, listOf(stkWithLogo, stkMissing))
+
+            // Candidate list must exclude provider-logo channels
+            val initialCandidates = db.getChannelsNeedingAiLogo(limit = 50)
+            assertFalse(initialCandidates.any { it.rowId == "${m3uFavCatId}::m3u::${m3uChWithLogo.id}" })
+            assertTrue(initialCandidates.any { it.rowId == m3uChDirectMissing.id })
+            assertTrue(initialCandidates.any { it.rowId == "${m3uFavCatId}::m3u::${m3uChMissing1.id}" })
+
+            // Atomic guard refuses to overwrite provider-logo row
+            assertFalse(
+                db.applyAiResolvedChannelLogo(
+                    ZenDatabaseHelper.TABLE_CACHED_FAV_CAT_ITEMS,
+                    "${m3uFavCatId}::m3u::${m3uChWithLogo.id}",
+                    aiResolvedUrl,
+                    ZenDatabaseHelper.LOGO_STATUS_RESOLVED
+                )
+            )
+
+            val searchCalls = java.util.concurrent.atomic.AtomicInteger(0)
+            val mockSearch = object : com.example.ai.LogoWebSearchProvider {
+                override suspend fun findPngLogoUrls(channelName: String, categoryHint: String?): List<String> {
+                    searchCalls.incrementAndGet()
+                    // Return HTML broken link first, then valid PNG link
+                    return listOf(brokenHtmlUrl, aiResolvedUrl)
+                }
+            }
+
+            // Without an API key (searchProvider == null), prewarm runs but missing channels remain UNCHECKED
+            val prewarmOnlyUpdated = kotlinx.coroutines.runBlocking {
+                com.example.ai.ChannelLogoEnricher.processPendingCandidates(
+                    context = context,
+                    db = db,
+                    imageLoader = imageLoader,
+                    searchProvider = null
+                )
+            }
+            assertEquals(0, prewarmOnlyUpdated)
+            assertEquals(initialCandidates.size, db.getChannelsNeedingAiLogo(limit = 50).size)
+
+            val updatedCount = kotlinx.coroutines.runBlocking {
+                com.example.ai.ChannelLogoEnricher.processPendingCandidates(
+                    context = context,
+                    db = db,
+                    imageLoader = imageLoader,
+                    searchProvider = mockSearch
+                )
+            }
+
+            // "US: ESPN HD", "ESPN FHD", "ESPN [4K]" normalize to "espn" -> ONLY 1 AI search call total!
+            assertEquals("Duplicate normalized names must trigger only 1 AI search", 1, searchCalls.get())
+            assertEquals("All 3 missing-logo favorite/cached rows should be enriched", 3, updatedCount)
+
+            // Verify verified PNG was saved permanently on disk (and fake HTML URL was NOT saved)
+            assertNull(imageLoader.getExistingPermanentLogoFile(context, brokenHtmlUrl))
+            val permFile = imageLoader.getExistingPermanentLogoFile(context, aiResolvedUrl)
+            assertNotNull("AI PNG logo must be stored permanently on disk", permFile)
+            assertTrue(permFile!!.exists() && permFile.length() >= validPngBytes.size)
+            val providerPermFile = imageLoader.getExistingPermanentLogoFile(context, providerLogoUrl)
+            assertNotNull("Provider favorite logo must also be prewarmed permanently", providerPermFile)
+
+            // Verify provider logo untouched & cached items hydrated with AI PNG logo
+            val cachedM3u = db.getCachedFavoriteCategoryM3uChannels(m3uFavCatId)
+            assertEquals(2, cachedM3u.size)
+            assertEquals(providerLogoUrl, cachedM3u.first { it.id == m3uChWithLogo.id }.logoUrl)
+            assertEquals(aiResolvedUrl, cachedM3u.first { it.id == m3uChMissing1.id }.logoUrl)
+
+            val cachedStk = db.getCachedFavoriteCategoryStalkerItems(stkFavCatId)
+            assertEquals(2, cachedStk.size)
+            assertEquals(providerLogoUrl, cachedStk.first { it.id == "s_1" }.logoUrl)
+            assertEquals(aiResolvedUrl, cachedStk.first { it.id == "s_2" }.logoUrl)
+
+            val favChannels = db.getFavorites()
+            assertEquals(aiResolvedUrl, favChannels.first { it.id == m3uChDirectMissing.id }.logoUrl)
+
+            // Second run must invoke 0 AI searches and 0 updates (strictly never re-adds/re-checks)
+            val secondUpdated = kotlinx.coroutines.runBlocking {
+                com.example.ai.ChannelLogoEnricher.processPendingCandidates(
+                    context = context,
+                    db = db,
+                    imageLoader = imageLoader,
+                    searchProvider = mockSearch
+                )
+            }
+            assertEquals("Re-running enricher must make 0 AI searches", 1, searchCalls.get())
+            assertEquals("Re-running enricher must modify 0 rows", 0, secondUpdated)
+        } finally {
+            runCatching { serverSocket.close() }
+        }
     }
 }

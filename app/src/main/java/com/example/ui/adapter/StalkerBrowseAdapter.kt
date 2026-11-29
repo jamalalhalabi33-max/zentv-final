@@ -8,8 +8,6 @@ import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.TextView
 import androidx.core.content.ContextCompat
-import androidx.recyclerview.widget.DiffUtil
-import androidx.recyclerview.widget.ListAdapter
 import androidx.recyclerview.widget.RecyclerView
 import com.example.R
 import com.example.data.image.TvImageLoader
@@ -44,6 +42,13 @@ sealed class StalkerListItem {
     }
 }
 
+/**
+ * High-speed, zero-churn adapter for Stalker portals, categories (10k+), live channels, and VOD/Series:
+ * - O(1) favorite toggles via override maps + targeted `PAYLOAD_FAV` notification (no full-list copy or DiffUtil crash)
+ * - O(Delta) incremental page append via `appendRows()` + `notifyItemRangeInserted`
+ * - Lookahead preloading pauses automatically during fast flings (`setScrolling(true)`)
+ * - Optional cached channel logo card view (`VIEW_TYPE_FAV_CHANNEL`) when displaying cached favorite Stalker categories
+ */
 class StalkerBrowseAdapter(
     private val onPortalClick: (StalkerPortal) -> Unit,
     private val onPortalDelete: (StalkerPortal) -> Unit,
@@ -53,9 +58,22 @@ class StalkerBrowseAdapter(
     private val onCategoryLongClick: (StalkerCategory, Int) -> Unit,
     private val onMediaClick: (StalkerMediaItem, Int) -> Unit,
     private val onMediaLongClick: (StalkerMediaItem, Int) -> Unit
-) : ListAdapter<StalkerListItem, RecyclerView.ViewHolder>(DIFF) {
+) : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
 
+    private val items = ArrayList<StalkerListItem>()
+    val currentList: List<StalkerListItem>
+        get() = items
+
+    private val categoryFavoriteOverrides = HashMap<String, Boolean>()
+    private val mediaFavoriteOverrides = HashMap<String, Boolean>()
+    private var attachedRv: RecyclerView? = null
     private var imageHeaders: Map<String, String> = emptyMap()
+
+    @Volatile
+    private var isFastScrolling: Boolean = false
+
+    @Volatile
+    var showCachedChannelLogos: Boolean = false
 
     companion object {
         const val VIEW_TYPE_PORTAL = 0
@@ -63,41 +81,72 @@ class StalkerBrowseAdapter(
         const val VIEW_TYPE_CATEGORY = 2
         const val VIEW_TYPE_CHANNEL = 3
         const val VIEW_TYPE_MEDIA_POSTER = 4
+        const val VIEW_TYPE_FAV_CHANNEL = 5
 
         private const val PAYLOAD_FAV = "payload_stalker_fav"
+    }
 
-        private val DIFF = object : DiffUtil.ItemCallback<StalkerListItem>() {
-            override fun areItemsTheSame(oldItem: StalkerListItem, newItem: StalkerListItem): Boolean =
-                oldItem.stableId == newItem.stableId
+    private fun catKey(cat: StalkerCategory): String = "${cat.mediaType.name}:${cat.id}"
+    private fun mediaKey(item: StalkerMediaItem): String =
+        "${item.mediaType.name}:${item.kind.name}:${item.id}:${item.seriesNumber}"
 
-            override fun areContentsTheSame(oldItem: StalkerListItem, newItem: StalkerListItem): Boolean =
-                oldItem == newItem
+    fun getItem(position: Int): StalkerListItem = items[position]
 
-            override fun getChangePayload(oldItem: StalkerListItem, newItem: StalkerListItem): Any? {
-                if (oldItem is StalkerListItem.CategoryRow &&
-                    newItem is StalkerListItem.CategoryRow &&
-                    oldItem.category.copy(isFavorite = newItem.category.isFavorite) == newItem.category
-                ) {
-                    return PAYLOAD_FAV
-                }
-                if (oldItem is StalkerListItem.MediaRow &&
-                    newItem is StalkerListItem.MediaRow &&
-                    oldItem.item.copy(isFavorite = newItem.item.isFavorite) == newItem.item
-                ) {
-                    return PAYLOAD_FAV
-                }
-                return super.getChangePayload(oldItem, newItem)
-            }
-        }
+    override fun getItemCount(): Int = items.size
+
+    override fun onAttachedToRecyclerView(recyclerView: RecyclerView) {
+        super.onAttachedToRecyclerView(recyclerView)
+        attachedRv = recyclerView
+    }
+
+    override fun onDetachedFromRecyclerView(recyclerView: RecyclerView) {
+        if (attachedRv === recyclerView) attachedRv = null
+        super.onDetachedFromRecyclerView(recyclerView)
     }
 
     fun setImageHeaders(headers: Map<String, String>) {
         imageHeaders = headers
     }
 
+    fun setScrolling(fastFling: Boolean) {
+        isFastScrolling = fastFling
+    }
+
+    fun submitList(newList: List<StalkerListItem>, commitCallback: (() -> Unit)? = null) {
+        categoryFavoriteOverrides.clear()
+        mediaFavoriteOverrides.clear()
+        items.clear()
+        items.addAll(newList)
+        notifyDataSetChanged()
+        if (commitCallback != null) {
+            val rv = attachedRv
+            if (rv != null) {
+                rv.post { commitCallback() }
+            } else {
+                commitCallback()
+            }
+        }
+    }
+
+    fun appendRows(newRows: List<StalkerListItem>) {
+        if (newRows.isEmpty()) return
+        val start = items.size
+        items.addAll(newRows)
+        val rv = attachedRv
+        if (rv != null && rv.isComputingLayout) {
+            rv.post {
+                if (start < items.size) {
+                    notifyItemRangeInserted(start, items.size - start)
+                }
+            }
+        } else {
+            notifyItemRangeInserted(start, newRows.size)
+        }
+    }
+
     fun findPositionByItemId(id: String): Int {
-        for (i in 0 until itemCount) {
-            when (val row = getItem(i)) {
+        for (i in items.indices) {
+            when (val row = items[i]) {
                 is StalkerListItem.MediaRow -> if (row.item.id == id) return i
                 is StalkerListItem.PortalRow -> if (row.portal.id == id) return i
                 is StalkerListItem.CategoryRow -> if (row.category.id == id) return i
@@ -107,44 +156,75 @@ class StalkerBrowseAdapter(
         return RecyclerView.NO_POSITION
     }
 
-    fun updateCategoryFavorite(position: Int, isFavorite: Boolean) {
-        if (position !in 0 until itemCount) return
-        val row = getItem(position) as? StalkerListItem.CategoryRow ?: return
-        val updated = currentList.toMutableList()
-        updated[position] = StalkerListItem.CategoryRow(row.category.copy(isFavorite = isFavorite))
-        submitList(updated)
+    fun updateCategoryFavorite(position: Int, isFavorite: Boolean, categoryId: String? = null) {
+        var resolvedPos = if (position in items.indices) {
+            val atPos = items[position] as? StalkerListItem.CategoryRow
+            if (atPos != null && (categoryId == null || atPos.category.id == categoryId)) position else -1
+        } else {
+            -1
+        }
+        if (resolvedPos < 0 && categoryId != null) {
+            resolvedPos = items.indexOfFirst { it is StalkerListItem.CategoryRow && it.category.id == categoryId }
+        }
+        if (resolvedPos !in items.indices) return
+        val row = items[resolvedPos] as? StalkerListItem.CategoryRow ?: return
+        categoryFavoriteOverrides[catKey(row.category)] = isFavorite
+        safeNotifyItemChanged(resolvedPos, PAYLOAD_FAV)
     }
 
     fun updateMediaFavorite(position: Int, itemId: String, isFavorite: Boolean) {
-        if (position in 0 until itemCount) {
-            val row = getItem(position) as? StalkerListItem.MediaRow
-            if (row != null && row.item.id == itemId) {
-                val updated = currentList.toMutableList()
-                updated[position] = StalkerListItem.MediaRow(row.item.copy(isFavorite = isFavorite))
-                submitList(updated)
-                return
-            }
+        var resolvedPos = if (position in items.indices) {
+            val atPos = items[position] as? StalkerListItem.MediaRow
+            if (atPos != null && atPos.item.id == itemId) position else -1
+        } else {
+            -1
         }
-        for (i in 0 until itemCount) {
-            val row = getItem(i) as? StalkerListItem.MediaRow ?: continue
-            if (row.item.id == itemId) {
-                val updated = currentList.toMutableList()
-                updated[i] = StalkerListItem.MediaRow(row.item.copy(isFavorite = isFavorite))
-                submitList(updated)
-                return
+        if (resolvedPos < 0) {
+            resolvedPos = items.indexOfFirst { it is StalkerListItem.MediaRow && it.item.id == itemId }
+        }
+        if (resolvedPos !in items.indices) return
+        val row = items[resolvedPos] as? StalkerListItem.MediaRow ?: return
+        row.item.isFavorite = isFavorite
+        mediaFavoriteOverrides[mediaKey(row.item)] = isFavorite
+        safeNotifyItemChanged(resolvedPos, PAYLOAD_FAV)
+    }
+
+    private fun safeNotifyItemChanged(position: Int, payload: Any) {
+        if (position !in items.indices) return
+        val rv = attachedRv
+        if (rv != null && rv.isComputingLayout) {
+            rv.post {
+                if (position in items.indices) {
+                    notifyItemChanged(position, payload)
+                }
             }
+        } else {
+            notifyItemChanged(position, payload)
         }
     }
 
+    private fun effectiveCategory(raw: StalkerCategory): StalkerCategory {
+        val ov = categoryFavoriteOverrides[catKey(raw)] ?: return raw
+        return if (ov == raw.isFavorite) raw else raw.copy(isFavorite = ov)
+    }
+
+    private fun effectiveMedia(raw: StalkerMediaItem): StalkerMediaItem {
+        val ov = mediaFavoriteOverrides[mediaKey(raw)]
+        if (ov != null && ov != raw.isFavorite) {
+            raw.isFavorite = ov
+        }
+        return raw
+    }
+
     override fun getItemViewType(position: Int): Int {
-        if (position !in 0 until itemCount) return VIEW_TYPE_CHANNEL
-        return when (val row = getItem(position)) {
+        if (position !in items.indices) return VIEW_TYPE_CHANNEL
+        return when (val row = items[position]) {
             is StalkerListItem.PortalRow -> VIEW_TYPE_PORTAL
             is StalkerListItem.SectionRow -> VIEW_TYPE_SECTION
             is StalkerListItem.CategoryRow -> VIEW_TYPE_CATEGORY
             is StalkerListItem.MediaRow -> {
                 if (row.item.mediaType == StalkerMediaType.ITV && row.item.kind == StalkerItemKind.CHANNEL) {
-                    VIEW_TYPE_CHANNEL
+                    if (showCachedChannelLogos) VIEW_TYPE_FAV_CHANNEL else VIEW_TYPE_CHANNEL
                 } else {
                     VIEW_TYPE_MEDIA_POSTER
                 }
@@ -164,6 +244,9 @@ class StalkerBrowseAdapter(
             VIEW_TYPE_CATEGORY -> CategoryViewHolder(
                 inflater.inflate(R.layout.item_category_card, parent, false)
             )
+            VIEW_TYPE_FAV_CHANNEL -> FavLogoChannelViewHolder(
+                inflater.inflate(R.layout.item_favorite_channel_card, parent, false)
+            )
             VIEW_TYPE_CHANNEL -> LiveChannelViewHolder(
                 inflater.inflate(R.layout.item_channel_row, parent, false)
             )
@@ -174,28 +257,34 @@ class StalkerBrowseAdapter(
     }
 
     override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
-        when (val row = getItem(position)) {
+        if (position !in items.indices) return
+        when (val row = items[position]) {
             is StalkerListItem.PortalRow -> (holder as PortalViewHolder).bind(row.portal)
             is StalkerListItem.SectionRow -> (holder as SectionViewHolder).bind(row)
-            is StalkerListItem.CategoryRow -> (holder as CategoryViewHolder).bind(row.category)
+            is StalkerListItem.CategoryRow -> (holder as CategoryViewHolder).bind(effectiveCategory(row.category))
             is StalkerListItem.MediaRow -> {
-                if (holder is LiveChannelViewHolder) {
-                    holder.bind(row.item)
-                } else if (holder is MediaPosterViewHolder) {
-                    holder.bind(row.item)
-                    val maxLookahead = minOf(itemCount - 1, position + 6)
-                    if (position + 1 <= maxLookahead) {
-                        val loader = TvImageLoader.get(holder.itemView.context)
-                        for (idx in (position + 1)..maxLookahead) {
-                            val nextRow = getItem(idx)
-                            if (nextRow is StalkerListItem.MediaRow &&
-                                nextRow.item.kind != StalkerItemKind.CHANNEL
-                            ) {
-                                loader.preloadPoster(
-                                    holder.itemView.context,
-                                    nextRow.item.logoUrl,
-                                    imageHeaders
-                                )
+                val eff = effectiveMedia(row.item)
+                when (holder) {
+                    is FavLogoChannelViewHolder -> holder.bind(eff)
+                    is LiveChannelViewHolder -> holder.bind(eff)
+                    is MediaPosterViewHolder -> {
+                        holder.bind(eff)
+                        if (!isFastScrolling) {
+                            val maxLookahead = minOf(items.size - 1, position + 6)
+                            if (position + 1 <= maxLookahead) {
+                                val loader = TvImageLoader.get(holder.itemView.context)
+                                for (idx in (position + 1)..maxLookahead) {
+                                    val nextRow = items[idx]
+                                    if (nextRow is StalkerListItem.MediaRow &&
+                                        nextRow.item.kind != StalkerItemKind.CHANNEL
+                                    ) {
+                                        loader.preloadPoster(
+                                            holder.itemView.context,
+                                            nextRow.item.logoUrl,
+                                            imageHeaders
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -209,13 +298,18 @@ class StalkerBrowseAdapter(
         position: Int,
         payloads: MutableList<Any>
     ) {
-        if (payloads.contains(PAYLOAD_FAV)) {
-            when (val row = getItem(position)) {
-                is StalkerListItem.CategoryRow -> (holder as? CategoryViewHolder)?.bindFavorite(row.category, animate = row.category.isFavorite)
+        if (payloads.contains(PAYLOAD_FAV) && position in items.indices) {
+            when (val row = items[position]) {
+                is StalkerListItem.CategoryRow -> {
+                    val eff = effectiveCategory(row.category)
+                    (holder as? CategoryViewHolder)?.bindFavorite(eff, animate = eff.isFavorite)
+                }
                 is StalkerListItem.MediaRow -> {
+                    val eff = effectiveMedia(row.item)
                     when (holder) {
-                        is LiveChannelViewHolder -> holder.bindFavorite(row.item, animate = row.item.isFavorite)
-                        is MediaPosterViewHolder -> holder.bindFavorite(row.item, animate = row.item.isFavorite)
+                        is FavLogoChannelViewHolder -> holder.bindFavorite(eff, animate = eff.isFavorite)
+                        is LiveChannelViewHolder -> holder.bindFavorite(eff, animate = eff.isFavorite)
+                        is MediaPosterViewHolder -> holder.bindFavorite(eff, animate = eff.isFavorite)
                     }
                 }
                 else -> super.onBindViewHolder(holder, position, payloads)
@@ -227,8 +321,10 @@ class StalkerBrowseAdapter(
 
     override fun onViewRecycled(holder: RecyclerView.ViewHolder) {
         super.onViewRecycled(holder)
-        if (holder is MediaPosterViewHolder) {
-            holder.recycle()
+        FocusUtils.clearAnimations(holder.itemView)
+        when (holder) {
+            is MediaPosterViewHolder -> holder.recycle()
+            is FavLogoChannelViewHolder -> holder.recycle()
         }
     }
 
@@ -439,6 +535,78 @@ class StalkerBrowseAdapter(
                 cardRoot.setBackgroundResource(R.drawable.bg_card_channel)
                 ivFavStar.visibility = View.GONE
             }
+        }
+    }
+
+    inner class FavLogoChannelViewHolder(itemView: View) : RecyclerView.ViewHolder(itemView) {
+        private val cardRoot: View = itemView.findViewById(R.id.channel_card_root)
+        private val ivLogo: ImageView = itemView.findViewById(R.id.iv_channel_logo)
+        private val tvName: TextView = itemView.findViewById(R.id.tv_channel_name)
+        private val ivFavStar: ImageView = itemView.findViewById(R.id.iv_fav_star)
+        private var boundItem: StalkerMediaItem? = null
+
+        init {
+            FocusUtils.applyFocusHighlight(cardRoot, scale = 1.0f, elevationDp = 0f)
+            FocusUtils.applyPressFeedback(cardRoot)
+            cardRoot.isFocusable = true
+            cardRoot.isClickable = true
+            cardRoot.isLongClickable = true
+
+            cardRoot.setOnClickListener {
+                val item = boundItem ?: return@setOnClickListener
+                val pos = bindingAdapterPosition
+                if (pos != RecyclerView.NO_POSITION) onMediaClick(item, pos)
+            }
+            ivFavStar.setOnClickListener { toggleFav() }
+            cardRoot.setOnLongClickListener {
+                toggleFav()
+                true
+            }
+            cardRoot.setOnKeyListener { _, keyCode, event ->
+                if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER) {
+                    if (event.action == KeyEvent.ACTION_DOWN) {
+                        if (event.repeatCount == 0) event.startTracking()
+                    } else if (event.action == KeyEvent.ACTION_UP && event.isLongPress) {
+                        toggleFav()
+                        return@setOnKeyListener true
+                    }
+                }
+                false
+            }
+        }
+
+        private fun toggleFav() {
+            val item = boundItem ?: return
+            val pos = bindingAdapterPosition
+            if (pos != RecyclerView.NO_POSITION) {
+                onMediaLongClick(item, pos)
+            }
+        }
+
+        fun bind(item: StalkerMediaItem) {
+            boundItem = item
+            tvName.text = item.name
+            TvImageLoader.get(itemView.context).loadPoster(ivLogo, item.logoUrl, imageHeaders)
+            bindFavorite(item, animate = false)
+        }
+
+        fun bindFavorite(item: StalkerMediaItem, animate: Boolean) {
+            boundItem = item
+            if (item.isFavorite) {
+                cardRoot.setBackgroundResource(R.drawable.bg_card_channel_fav)
+                ivFavStar.setImageResource(R.drawable.ic_star_filled)
+                ivFavStar.visibility = View.VISIBLE
+                if (animate) FocusUtils.animateFavoriteStar(ivFavStar)
+            } else {
+                cardRoot.setBackgroundResource(R.drawable.bg_card_channel)
+                ivFavStar.setImageResource(R.drawable.ic_star_outline)
+                ivFavStar.visibility = View.GONE
+            }
+        }
+
+        fun recycle() {
+            boundItem = null
+            TvImageLoader.get(itemView.context).clear(ivLogo)
         }
     }
 

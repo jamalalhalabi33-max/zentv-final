@@ -28,6 +28,8 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.mediacodec.MediaCodecAdapter
 import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
 import androidx.media3.exoplayer.mediacodec.MediaCodecRenderer
@@ -135,6 +137,8 @@ class ZeroStreamEngine(
     private var lastErrorTimestamp = 0L
     private var lastStaticResumePosMs: Long = 0L
     private var recoveryTriggered = false
+    private val silentAudioProcessor = SilentAudioDetectorProcessor()
+    private var silentAudioWatchdog: SilentAudioWatchdog? = null
 
     private val watchdogRunnable = object : Runnable {
         override fun run() {
@@ -239,7 +243,8 @@ class ZeroStreamEngine(
 
         val renderersFactory = UniversalRenderersFactory(
             context = context,
-            preferUniversal8Bit = preferUniversal8Bit || forceSoftwareVideo
+            preferUniversal8Bit = preferUniversal8Bit || forceSoftwareVideo,
+            silentAudioProcessor = silentAudioProcessor
         ).apply {
             setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF)
             setAllowedVideoJoiningTimeMs(5000L)
@@ -276,9 +281,50 @@ class ZeroStreamEngine(
             .setSeekForwardIncrementMs(10_000L)
             .build()
 
+        silentAudioWatchdog = SilentAudioWatchdog(
+            player = exo,
+            handler = handler,
+            processor = silentAudioProcessor,
+            forceSoftwareAudio = forceSoftwareAudio || !settings.hardwareAudioDecoding,
+            isSoftwareCodec = { isSoftwareCodecName(it) },
+            activeAudioCodecProvider = { activeAudioDecoderName },
+            onFallbackRequired = { reason ->
+                triggerAudioSoftwareFallback(exo, reason)
+            }
+        ).also { it.start() }
+
         setupPlayerListeners(exo)
         player = exo
         return exo
+    }
+
+    private fun triggerAudioSoftwareFallback(exo: ExoPlayer, reason: String) {
+        if (recoveryTriggered || forceSoftwareAudio || recoveryTier >= MAX_RECOVERY_TIERS) return
+        val callback = onEngineRecoveryNeeded ?: return
+        recoveryTriggered = true
+        activeAudioDecoderName?.takeIf { it.isNotBlank() }?.let {
+            sessionBlacklistedCodecs.add(it)
+            Log.w(tag, "Blacklisted silent/failing audio codec: $it")
+        }
+        val resumeAt = if (isVodContent || isStaticLongVod(exo)) {
+            runCatching { exo.currentPosition.takeIf { it > 0L } ?: lastStaticResumePosMs }
+                .getOrDefault(lastStaticResumePosMs)
+                .coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        Log.w(tag, "Triggering software audio fallback ($reason)")
+        callback.invoke(
+            DecoderRecoveryRequest(
+                resumePosMs = resumeAt,
+                forceSoftwareVideo = forceSoftwareVideo,
+                forceSoftwareAudio = true,
+                forceStereoPcm = true,
+                useTextureView = false,
+                preferUniversal8Bit = preferUniversal8Bit,
+                reason = reason
+            )
+        )
     }
 
     private fun isLowRamDevice(): Boolean {
@@ -566,6 +612,30 @@ class ZeroStreamEngine(
                 activeAudioDecoderName = decoderName
                 Log.d(tag, "Audio decoder initialized: $decoderName")
             }
+
+            override fun onRenderedFirstFrame(
+                eventTime: AnalyticsListener.EventTime,
+                output: Any,
+                renderTimeMs: Long
+            ) {
+                silentAudioWatchdog?.onVideoFrameRendered()
+            }
+
+            override fun onAudioSinkError(
+                eventTime: AnalyticsListener.EventTime,
+                audioSinkError: Exception
+            ) {
+                Log.w(tag, "AudioSink error observed: ${audioSinkError.message}", audioSinkError)
+                silentAudioWatchdog?.onAudioSinkError()
+            }
+
+            override fun onAudioCodecError(
+                eventTime: AnalyticsListener.EventTime,
+                audioCodecError: Exception
+            ) {
+                Log.w(tag, "AudioCodec error observed: ${audioCodecError.message}", audioCodecError)
+                silentAudioWatchdog?.onAudioSinkError()
+            }
         })
 
         exo.addListener(object : Player.Listener {
@@ -628,6 +698,15 @@ class ZeroStreamEngine(
 
                 if (isVodContent || isStaticLongVod(exo)) {
                     handleVodPlaybackError(exo, error)
+                    return
+                }
+
+                val isLiveAudioFailure = error.errorCode in 5000..5999 ||
+                    (error.cause?.message?.contains("audio", ignoreCase = true) == true)
+                if (isLiveAudioFailure && !forceSoftwareAudio && !recoveryTriggered &&
+                    recoveryTier < MAX_RECOVERY_TIERS && onEngineRecoveryNeeded != null
+                ) {
+                    triggerAudioSoftwareFallback(exo, "Live audio error ${error.errorCodeName}")
                     return
                 }
 
@@ -809,6 +888,8 @@ class ZeroStreamEngine(
     }
 
     fun release() {
+        silentAudioWatchdog?.stop()
+        silentAudioWatchdog = null
         stopWatchdog()
         handler.removeCallbacksAndMessages(null)
         runCatching { player?.release() }
@@ -852,8 +933,20 @@ class ZeroStreamEngine(
 
     private class UniversalRenderersFactory(
         context: Context,
-        private val preferUniversal8Bit: Boolean
+        private val preferUniversal8Bit: Boolean,
+        private val silentAudioProcessor: SilentAudioDetectorProcessor
     ) : DefaultRenderersFactory(context) {
+        override fun buildAudioSink(
+            context: Context,
+            enableFloatOutput: Boolean,
+            enableAudioTrackPlaybackParams: Boolean
+        ): AudioSink {
+            return DefaultAudioSink.Builder(context)
+                .setEnableFloatOutput(enableFloatOutput)
+                .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                .setAudioProcessors(arrayOf(silentAudioProcessor))
+                .build()
+        }
         override fun buildVideoRenderers(
             context: Context,
             extensionRendererMode: Int,
@@ -918,11 +1011,16 @@ class ZeroStreamEngine(
             sessionBlacklistedCodecs.clear()
         }
 
+        fun isSoftwareCodecName(name: String?): Boolean {
+            if (name.isNullOrBlank()) return false
+            return name.startsWith("OMX.google.", ignoreCase = true) ||
+                name.startsWith("c2.android.", ignoreCase = true) ||
+                name.startsWith("OMX.ffmpeg.", ignoreCase = true) ||
+                name.contains(".sw.", ignoreCase = true)
+        }
+
         fun isSoftwareCodec(info: MediaCodecInfo): Boolean {
-            return info.softwareOnly ||
-                info.name.startsWith("OMX.google.", ignoreCase = true) ||
-                info.name.startsWith("c2.android.", ignoreCase = true) ||
-                info.name.startsWith("OMX.ffmpeg.", ignoreCase = true)
+            return info.softwareOnly || isSoftwareCodecName(info.name)
         }
 
         fun rankDecoderInfos(

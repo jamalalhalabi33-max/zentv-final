@@ -3,6 +3,9 @@ package com.example.data.image
 import android.app.ActivityManager
 import android.content.ComponentCallbacks2
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
 import android.util.Base64
 import android.util.LruCache
 import android.widget.ImageView
@@ -24,34 +27,46 @@ import coil.size.Precision
 import coil.size.Scale
 import com.example.R
 import com.example.player.FastDns
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
+import okhttp3.Request
 import okio.Buffer
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileOutputStream
+import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Low-RAM, high-speed Coil image loader tuned for both Android TV boxes and mobile:
  * - FastDns (0ms IPv4-first cached DNS) + HTTP/2 + generous ConnectionPool avoids slow poster stalls
  * - Preserves caller headers (e.g., MAG200 User-Agent) instead of overwriting them
  * - RGB_565 decoding (50% lower bitmap RAM & faster decode, with automatic ARGB upgrade for alpha PNGs)
- * - Negative failed-URL cache (5-minute TTL) stops broken image URLs from re-stalling scrolling
- * - Lookahead poster prefetching via preloadPoster()
+ * - Bounded negative failed-URL cache (5-minute TTL) stops broken image URLs from re-stalling scrolling
+ * - Fast-fling pause & bounded preload concurrency prevents progressive scroll delay
+ * - Permanent `filesDir/zentv_fav_logos_perm` storage for favorited channels, cached category items, and AI PNG logos
  */
 class TvImageLoader private constructor(context: Context) {
 
+    private val appContext: Context = context.applicationContext
     private val imageLoader: ImageLoader
     private val okHttpClient: OkHttpClient
     private val isLowRamDevice: Boolean
 
-    // Small bounded negative cache so dead/404 IPTV image hosts never re-stall fast scrolling
-    private val failedUrlTimestamps = LruCache<String, Long>(256)
-    private val recentPreloadUrls = LruCache<String, Boolean>(256)
+    // Bounded caches so dead/404 or repeated IPTV image hosts never re-stall fast scrolling
+    private val failedUrlTimestamps = LruCache<String, Long>(1024)
+    private val recentPreloadUrls = LruCache<String, Boolean>(1024)
+    private val activePreloads = AtomicInteger(0)
+
+    @Volatile
+    private var preloadsPaused: Boolean = false
 
     init {
-        val appContext = context.applicationContext
         val am = appContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         isLowRamDevice = am?.isLowRamDevice == true || (am?.memoryClass ?: 128) <= 128
         val memoryPercent = if (isLowRamDevice) 0.10 else 0.16
@@ -130,6 +145,10 @@ class TvImageLoader private constructor(context: Context) {
         private const val POSTER_DECODE_W = 280
         private const val POSTER_DECODE_H = 380
         private const val FAILED_TTL_MS = 5 * 60 * 1000L
+        private const val MAX_CONCURRENT_PRELOADS = 4
+        private const val MAX_PERM_LOGO_BYTES = 4 * 1024 * 1024
+        private const val PRELOAD_TAG = "poster_preload"
+        private const val PERM_LOGO_DIR_NAME = "zentv_fav_logos_perm"
 
         @Volatile
         private var instance: TvImageLoader? = null
@@ -138,6 +157,44 @@ class TvImageLoader private constructor(context: Context) {
             return instance ?: synchronized(this) {
                 instance ?: TvImageLoader(context).also { instance = it }
             }
+        }
+
+        internal fun sha256Hex(input: String): String {
+            val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
+            val sb = StringBuilder(digest.size * 2)
+            for (b in digest) {
+                val hex = (b.toInt() and 0xFF)
+                if (hex < 16) sb.append('0')
+                sb.append(hex.toString(16))
+            }
+            return sb.toString()
+        }
+
+        internal fun isPngBytes(bytes: ByteArray): Boolean {
+            return bytes.size >= 8 &&
+                bytes[0] == 0x89.toByte() &&
+                bytes[1] == 0x50.toByte() &&
+                bytes[2] == 0x4E.toByte() &&
+                bytes[3] == 0x47.toByte() &&
+                bytes[4] == 0x0D.toByte() &&
+                bytes[5] == 0x0A.toByte() &&
+                bytes[6] == 0x1A.toByte() &&
+                bytes[7] == 0x0A.toByte()
+        }
+
+        internal fun isSvgBytes(bytes: ByteArray): Boolean {
+            if (bytes.size < 12) return false
+            val head = String(bytes, 0, minOf(bytes.size, 256), Charsets.UTF_8).trimStart().lowercase()
+            return head.startsWith("<svg") || (head.startsWith("<?xml") && head.contains("<svg"))
+        }
+
+        internal fun isHtmlOrInvalidText(bytes: ByteArray): Boolean {
+            if (bytes.isEmpty()) return true
+            val head = String(bytes, 0, minOf(bytes.size, 200), Charsets.UTF_8).trimStart().lowercase()
+            return head.startsWith("<!doctype") ||
+                head.startsWith("<html") ||
+                head.startsWith("<head") ||
+                head.startsWith("{")
         }
     }
 
@@ -153,12 +210,52 @@ class TvImageLoader private constructor(context: Context) {
     fun getFavoriteLogoCacheDir(context: Context): File =
         File(context.applicationContext.cacheDir, "zentv_fav_logos_cache")
 
+    fun getPermanentLogoDir(context: Context): File =
+        File(context.applicationContext.filesDir, PERM_LOGO_DIR_NAME).apply {
+            if (!exists()) mkdirs()
+        }
+
+    fun getExistingPermanentLogoFile(context: Context, url: String?): File? {
+        val clean = url?.trim() ?: return null
+        if (clean.isEmpty()) return null
+        if (clean.startsWith("file://", ignoreCase = true)) {
+            val f = runCatching { Uri.parse(clean).path?.let { File(it) } }.getOrNull()
+            return if (f != null && f.exists() && f.length() > 16L) f else null
+        }
+        val dir = File(context.applicationContext.filesDir, PERM_LOGO_DIR_NAME)
+        if (!dir.exists()) return null
+        val key = sha256Hex(clean)
+        val pngFile = File(dir, "$key.png")
+        if (pngFile.exists() && pngFile.length() > 16L) return pngFile
+        val imgFile = File(dir, "$key.img")
+        if (imgFile.exists() && imgFile.length() > 16L) return imgFile
+        return null
+    }
+
+    fun setPreloadsPaused(paused: Boolean) {
+        preloadsPaused = paused
+        if (paused) {
+            cancelPendingPreloads()
+        }
+    }
+
+    fun cancelPendingPreloads() {
+        runCatching {
+            for (call in okHttpClient.dispatcher.queuedCalls()) {
+                if (call.request().tag() == PRELOAD_TAG) {
+                    call.cancel()
+                }
+            }
+        }
+    }
+
     private fun isSupportedImageUrl(url: String?): Boolean {
         if (url.isNullOrBlank()) return false
         val trimmed = url.trim()
         return trimmed.startsWith("http://", ignoreCase = true) ||
             trimmed.startsWith("https://", ignoreCase = true) ||
-            trimmed.startsWith("data:image/", ignoreCase = true)
+            trimmed.startsWith("data:image/", ignoreCase = true) ||
+            trimmed.startsWith("file://", ignoreCase = true)
     }
 
     private fun sanitizeHeaderKey(raw: String): String {
@@ -207,12 +304,13 @@ class TvImageLoader private constructor(context: Context) {
         }
         val validUrl = requireNotNull(cleanUrl)
 
+        val permFile = getExistingPermanentLogoFile(appContext, validUrl)
         val currentTag = imageView.getTag(R.id.iv_channel_logo) as? String
         if (currentTag == validUrl && imageView.drawable != null) {
             return
         }
 
-        if (isRecentlyFailed(validUrl)) {
+        if (permFile == null && isRecentlyFailed(validUrl)) {
             imageView.setTag(R.id.iv_channel_logo, null)
             imageView.dispose()
             imageView.setImageResource(R.drawable.ic_tv_placeholder)
@@ -220,9 +318,10 @@ class TvImageLoader private constructor(context: Context) {
         }
 
         imageView.setTag(R.id.iv_channel_logo, validUrl)
+        val coilData: Any = permFile ?: validUrl
 
         try {
-            imageView.load(validUrl, imageLoader) {
+            imageView.load(coilData, imageLoader) {
                 memoryCacheKey(validUrl)
                 diskCacheKey(validUrl)
                 placeholder(R.drawable.ic_tv_placeholder)
@@ -235,7 +334,9 @@ class TvImageLoader private constructor(context: Context) {
                 crossfade(false)
                 listener(
                     onError = { _, _ ->
-                        failedUrlTimestamps.put(validUrl, System.currentTimeMillis())
+                        if (permFile == null) {
+                            failedUrlTimestamps.put(validUrl, System.currentTimeMillis())
+                        }
                     },
                     onSuccess = { _, _ ->
                         failedUrlTimestamps.remove(validUrl)
@@ -262,12 +363,13 @@ class TvImageLoader private constructor(context: Context) {
         }
         val validUrl = requireNotNull(cleanUrl)
 
+        val permFile = getExistingPermanentLogoFile(appContext, validUrl)
         val currentTag = imageView.getTag(R.id.iv_channel_logo) as? String
         if (currentTag == validUrl && imageView.drawable != null) {
             return
         }
 
-        if (isRecentlyFailed(validUrl)) {
+        if (permFile == null && isRecentlyFailed(validUrl)) {
             imageView.setTag(R.id.iv_channel_logo, null)
             imageView.dispose()
             imageView.setImageResource(R.drawable.ic_tv_placeholder)
@@ -275,11 +377,12 @@ class TvImageLoader private constructor(context: Context) {
         }
 
         imageView.setTag(R.id.iv_channel_logo, validUrl)
+        val coilData: Any = permFile ?: validUrl
 
         try {
-            val builtHeaders = buildOkHttpHeaders(headers, validUrl)
+            val builtHeaders = if (permFile == null) buildOkHttpHeaders(headers, validUrl) else null
 
-            imageView.load(validUrl, imageLoader) {
+            imageView.load(coilData, imageLoader) {
                 memoryCacheKey(validUrl)
                 diskCacheKey(validUrl)
                 placeholder(R.drawable.ic_tv_placeholder)
@@ -295,7 +398,9 @@ class TvImageLoader private constructor(context: Context) {
                 }
                 listener(
                     onError = { _, _ ->
-                        failedUrlTimestamps.put(validUrl, System.currentTimeMillis())
+                        if (permFile == null) {
+                            failedUrlTimestamps.put(validUrl, System.currentTimeMillis())
+                        }
                     },
                     onSuccess = { _, _ ->
                         failedUrlTimestamps.remove(validUrl)
@@ -313,18 +418,23 @@ class TvImageLoader private constructor(context: Context) {
         url: String?,
         headers: Map<String, String> = emptyMap()
     ) {
+        if (preloadsPaused) return
         val cleanUrl = url?.trim()
         if (!isSupportedImageUrl(cleanUrl)) return
         val validUrl = requireNotNull(cleanUrl)
         if (isRecentlyFailed(validUrl)) return
         if (imageLoader.memoryCache?.get(MemoryCache.Key(validUrl)) != null) return
         if (recentPreloadUrls.get(validUrl) != null) return
+        if (activePreloads.get() >= MAX_CONCURRENT_PRELOADS) return
         recentPreloadUrls.put(validUrl, true)
 
         try {
-            val builtHeaders = buildOkHttpHeaders(headers, validUrl)
+            val permFile = getExistingPermanentLogoFile(appContext, validUrl)
+            val builtHeaders = if (permFile == null) buildOkHttpHeaders(headers, validUrl) else null
+            activePreloads.incrementAndGet()
             val request = ImageRequest.Builder(context.applicationContext)
-                .data(validUrl)
+                .data(permFile ?: validUrl)
+                .tag(PRELOAD_TAG)
                 .memoryCacheKey(validUrl)
                 .diskCacheKey(validUrl)
                 .size(POSTER_DECODE_W, POSTER_DECODE_H)
@@ -338,16 +448,22 @@ class TvImageLoader private constructor(context: Context) {
                     }
                 }
                 .listener(
+                    onCancel = {
+                        activePreloads.decrementAndGet().coerceAtLeast(0)
+                    },
                     onError = { _, _ ->
+                        activePreloads.decrementAndGet().coerceAtLeast(0)
                         failedUrlTimestamps.put(validUrl, System.currentTimeMillis())
                     },
                     onSuccess = { _, _ ->
+                        activePreloads.decrementAndGet().coerceAtLeast(0)
                         failedUrlTimestamps.remove(validUrl)
                     }
                 )
                 .build()
             imageLoader.enqueue(request)
         } catch (_: Throwable) {
+            activePreloads.decrementAndGet().coerceAtLeast(0)
             failedUrlTimestamps.put(validUrl, System.currentTimeMillis())
         }
     }
@@ -365,14 +481,15 @@ class TvImageLoader private constructor(context: Context) {
         val cleanUrl = url?.trim()
         if (!isSupportedImageUrl(cleanUrl)) return
         val validUrl = requireNotNull(cleanUrl)
-        if (isRecentlyFailed(validUrl)) return
+        val permFile = getExistingPermanentLogoFile(appContext, validUrl)
+        if (permFile == null && isRecentlyFailed(validUrl)) return
         if (imageLoader.memoryCache?.get(MemoryCache.Key(validUrl)) != null) return
         if (recentPreloadUrls.get(validUrl) != null) return
         recentPreloadUrls.put(validUrl, true)
 
         try {
             val request = ImageRequest.Builder(context.applicationContext)
-                .data(validUrl)
+                .data(permFile ?: validUrl)
                 .memoryCacheKey(validUrl)
                 .diskCacheKey(validUrl)
                 .size(LOGO_DECODE_PX, LOGO_DECODE_PX)
@@ -382,7 +499,9 @@ class TvImageLoader private constructor(context: Context) {
                 .allowRgb565(true)
                 .listener(
                     onError = { _, _ ->
-                        failedUrlTimestamps.put(validUrl, System.currentTimeMillis())
+                        if (permFile == null) {
+                            failedUrlTimestamps.put(validUrl, System.currentTimeMillis())
+                        }
                     }
                 )
                 .build()
@@ -393,17 +512,162 @@ class TvImageLoader private constructor(context: Context) {
     }
 
     /**
+     * Downloads and saves a favorite channel or favorite-category channel's logo permanently
+     * into `filesDir/zentv_fav_logos_perm` so OS cache eviction never removes it.
+     */
+    suspend fun cacheFavoriteLogoPermanently(
+        context: Context,
+        url: String?,
+        headers: Map<String, String> = emptyMap()
+    ): File? = withContext(Dispatchers.IO) {
+        val cleanUrl = url?.trim()
+        if (!isSupportedImageUrl(cleanUrl)) return@withContext null
+        val validUrl = requireNotNull(cleanUrl)
+        getExistingPermanentLogoFile(context, validUrl)?.let { return@withContext it }
+
+        if (validUrl.startsWith("data:image/", ignoreCase = true)) {
+            val bytes = decodeDataUriBytes(validUrl) ?: return@withContext null
+            return@withContext writePermanentLogoBytes(context, validUrl, bytes, requirePng = false)
+        }
+
+        if (!validUrl.startsWith("http://", ignoreCase = true) &&
+            !validUrl.startsWith("https://", ignoreCase = true)
+        ) {
+            return@withContext null
+        }
+
+        val reqBuilder = Request.Builder().url(validUrl)
+        buildOkHttpHeaders(headers, validUrl)?.let { reqBuilder.headers(it) }
+        val bytes = runCatching {
+            okHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val body = resp.body ?: return@use null
+                val len = body.contentLength()
+                if (len > MAX_PERM_LOGO_BYTES) return@use null
+                val raw = body.bytes()
+                if (raw.isEmpty() || raw.size > MAX_PERM_LOGO_BYTES) null else raw
+            }
+        }.getOrNull() ?: return@withContext null
+
+        writePermanentLogoBytes(context, validUrl, bytes, requirePng = false)
+    }
+
+    /**
+     * Verifies and permanently saves downloaded PNG (or decodable raster logo converted to PNG) bytes
+     * into `filesDir/zentv_fav_logos_perm/<sha256>.png`.
+     */
+    fun savePermanentPngBytes(context: Context, keyUrl: String, rawBytes: ByteArray): File? {
+        return writePermanentLogoBytes(context, keyUrl.trim(), rawBytes, requirePng = true)
+    }
+
+    private fun writePermanentLogoBytes(
+        context: Context,
+        keyUrl: String,
+        rawBytes: ByteArray,
+        requirePng: Boolean
+    ): File? {
+        if (keyUrl.isEmpty() || rawBytes.size < 16 || rawBytes.size > MAX_PERM_LOGO_BYTES) return null
+        if (isHtmlOrInvalidText(rawBytes)) return null
+
+        val isPng = isPngBytes(rawBytes)
+        val isSvg = isSvgBytes(rawBytes)
+
+        var bytesToWrite: ByteArray? = null
+        var ext = "img"
+
+        if (isPng) {
+            bytesToWrite = rawBytes
+            ext = "png"
+        } else if (!requirePng && isSvg) {
+            bytesToWrite = rawBytes
+            ext = "img"
+        } else if (!isSvg) {
+            // Decode raster bytes safely (JPEG / WebP / GIF / BMP) and normalize to PNG when requirePng=true
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
+            if (bounds.outWidth > 1 && bounds.outHeight > 1) {
+                if (requirePng) {
+                    val bmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size)
+                    if (bmp != null) {
+                        val baos = ByteArrayOutputStream()
+                        bmp.compress(Bitmap.CompressFormat.PNG, 100, baos)
+                        bmp.recycle()
+                        bytesToWrite = baos.toByteArray()
+                        ext = "png"
+                    }
+                } else {
+                    bytesToWrite = rawBytes
+                    ext = "img"
+                }
+            }
+        }
+
+        val finalBytes = bytesToWrite ?: return null
+        if (finalBytes.size < 16) return null
+
+        val dir = getPermanentLogoDir(context)
+        val hash = sha256Hex(keyUrl)
+        val targetFile = File(dir, "$hash.$ext")
+        val tmpFile = File(dir, "$hash.$ext.tmp")
+
+        return runCatching {
+            FileOutputStream(tmpFile).use { fos ->
+                fos.write(finalBytes)
+                fos.flush()
+            }
+            if (targetFile.exists()) targetFile.delete()
+            if (!tmpFile.renameTo(targetFile)) {
+                tmpFile.copyTo(targetFile, overwrite = true)
+                tmpFile.delete()
+            }
+            failedUrlTimestamps.remove(keyUrl)
+            targetFile
+        }.getOrElse {
+            runCatching { tmpFile.delete() }
+            null
+        }
+    }
+
+    private fun decodeDataUriBytes(dataUri: String): ByteArray? {
+        return runCatching {
+            val commaIdx = dataUri.indexOf(',')
+            if (commaIdx <= 5 || commaIdx + 1 >= dataUri.length) return null
+            val header = dataUri.substring(5, commaIdx)
+            val isBase64 = header.contains(";base64", ignoreCase = true)
+            val payload = dataUri.substring(commaIdx + 1)
+            val bytes = if (isBase64) {
+                Base64.decode(payload, Base64.DEFAULT)
+            } else {
+                payload.toByteArray(Charsets.UTF_8)
+            }
+            bytes.takeIf { it.isNotEmpty() }
+        }.getOrNull()
+    }
+
+    /**
      * Evicts a channel logo from both memory and disk app cache when removed from Favorites.
+     * When `deletePermanent = true` and `context != null`, also removes the permanent logo file.
      */
     @OptIn(coil.annotation.ExperimentalCoilApi::class)
-    fun evictLogo(url: String?) {
+    fun evictLogo(url: String?, deletePermanent: Boolean = false, context: Context? = null) {
         if (url.isNullOrBlank()) return
-        recentPreloadUrls.remove(url)
-        failedUrlTimestamps.remove(url)
-        imageLoader.memoryCache?.remove(MemoryCache.Key(url))
+        val clean = url.trim()
+        recentPreloadUrls.remove(clean)
+        failedUrlTimestamps.remove(clean)
+        imageLoader.memoryCache?.remove(MemoryCache.Key(clean))
         try {
-            imageLoader.diskCache?.remove(url)
+            imageLoader.diskCache?.remove(clean)
         } catch (_: Exception) {}
+        if (deletePermanent && context != null) {
+            runCatching {
+                val dir = File(context.applicationContext.filesDir, PERM_LOGO_DIR_NAME)
+                if (dir.exists()) {
+                    val key = sha256Hex(clean)
+                    File(dir, "$key.png").delete()
+                    File(dir, "$key.img").delete()
+                }
+            }
+        }
     }
 
     private fun evictNetworkIdleAsync(cancelPending: Boolean) {
@@ -421,7 +685,7 @@ class TvImageLoader private constructor(context: Context) {
 
     /**
      * Proactively frees bitmap memory cache & sockets right before/when switching to video player,
-     * dramatically reducing LMK process kills on 1GB RAM TV sticks while keeping Favorites disk cache intact.
+     * dramatically reducing LMK process kills on 1GB RAM TV sticks while keeping permanent Favorites logos intact.
      */
     fun releaseForPlayback() {
         recentPreloadUrls.evictAll()

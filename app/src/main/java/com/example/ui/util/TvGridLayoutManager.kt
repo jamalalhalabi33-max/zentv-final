@@ -17,7 +17,8 @@ import androidx.recyclerview.widget.RecyclerView
 class TvGridLayoutManager(
     context: Context,
     spanCount: Int,
-    private val sidebarTargetProvider: () -> View?
+    private val sidebarTargetProvider: () -> View?,
+    private val topBarTargetProvider: (() -> View?)? = null
 ) : GridLayoutManager(context, spanCount) {
 
     private val edgePaddingPx = (8 * context.resources.displayMetrics.density).toInt()
@@ -51,6 +52,17 @@ class TvGridLayoutManager(
         val spanIndex = spanSizeLookup.getSpanIndex(pos, spanCount)
 
         when (direction) {
+            View.FOCUS_UP -> {
+                val currentGroup = spanSizeLookup.getSpanGroupIndex(pos, spanCount)
+                if (currentGroup == 0) {
+                    val topTarget = topBarTargetProvider?.invoke()
+                    if (topTarget != null && topTarget.visibility == View.VISIBLE && topTarget.isFocusable) {
+                        return topTarget
+                    }
+                }
+                return null
+            }
+
             View.FOCUS_LEFT -> {
                 // If an inner child button (like Delete on a Playlist card) is focused, return to the card first.
                 if (focused !== itemView) {
@@ -99,6 +111,16 @@ class TvGridLayoutManager(
             return focused
         }
 
+        if (focusDirection == View.FOCUS_UP &&
+            (pos == RecyclerView.NO_POSITION || spanSizeLookup.getSpanGroupIndex(pos, spanCount) == 0)
+        ) {
+            val topTarget = topBarTargetProvider?.invoke()
+            if (topTarget != null && topTarget.visibility == View.VISIBLE && topTarget.isFocusable) {
+                return topTarget
+            }
+            return focused
+        }
+
         val next = super.onFocusSearchFailed(focused, focusDirection, recycler, state)
         if (next != null && findContainingItemView(next) != null) {
             return next
@@ -108,10 +130,14 @@ class TvGridLayoutManager(
         if (focusDirection == View.FOCUS_DOWN && pos != RecyclerView.NO_POSITION) {
             val currentGroup = spanSizeLookup.getSpanGroupIndex(pos, spanCount)
             var scan = pos + 1
+            val maxScan = minOf(itemCount, pos + spanCount * 2 + 2)
             var lastFocusableInNextGroup: View? = null
-            while (scan < itemCount) {
+            while (scan < maxScan) {
                 val g = spanSizeLookup.getSpanGroupIndex(scan, spanCount)
-                if (g > currentGroup) {
+                if (g > currentGroup + 1) {
+                    break
+                }
+                if (g == currentGroup + 1) {
                     val candidate = findViewByPosition(scan)
                     if (candidate != null && candidate.isFocusable) {
                         lastFocusableInNextGroup = candidate

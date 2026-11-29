@@ -40,22 +40,19 @@ class SettingsManager(private val context: Context) {
     fun getPreferredPlayerLabel(): String? = prefs.getString(KEY_PLAYER_LABEL, null)
     fun isBuiltInPlayerSelected(): Boolean = getPreferredPlayerPackage() == PACKAGE_BUILT_IN
     fun isLiveM3u8Enabled(): Boolean = prefs.getBoolean(KEY_LIVE_M3U8_ENABLED, false)
+    fun getGeminiApiKey(): String = prefs.getString(KEY_GEMINI_API_KEY, "")?.trim().orEmpty()
+
+    fun setGeminiApiKey(key: String) {
+        val clean = key.trim()
+        if (clean.isEmpty()) {
+            prefs.edit().remove(KEY_GEMINI_API_KEY).apply()
+        } else {
+            prefs.edit().putString(KEY_GEMINI_API_KEY, clean).apply()
+        }
+    }
 
     fun setLiveM3u8Enabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_LIVE_M3U8_ENABLED, enabled).apply()
-    }
-
-    fun getGeminiApiKey(): String = prefs.getString(KEY_GEMINI_API_KEY, "")?.trim().orEmpty()
-
-    fun setGeminiApiKey(apiKey: String) {
-        val clean = apiKey.trim()
-        val editor = prefs.edit()
-        if (clean.isEmpty()) {
-            editor.remove(KEY_GEMINI_API_KEY)
-        } else {
-            editor.putString(KEY_GEMINI_API_KEY, clean)
-        }
-        editor.commit()
     }
 
     fun applyLiveM3u8Preference(url: String, isVod: Boolean): String {

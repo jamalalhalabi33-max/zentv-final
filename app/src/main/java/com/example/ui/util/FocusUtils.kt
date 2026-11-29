@@ -2,8 +2,10 @@ package com.example.ui.util
 
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.animation.DecelerateInterpolator
 import android.view.animation.OvershootInterpolator
+import androidx.recyclerview.widget.RecyclerView
 
 object FocusUtils {
 
@@ -47,36 +49,77 @@ object FocusUtils {
     }
 
     /**
-     * Tactile touch/click squish effect for buttons and cards.
+     * Tactile touch/click squish effect that cancels cleanly during fast touch scrolling/flings.
      */
     fun applyPressFeedback(view: View) {
+        val touchSlop = ViewConfiguration.get(view.context).scaledTouchSlop.toFloat()
+        var downX = 0f
+        var downY = 0f
+        var pressedScaled = false
+
         view.setOnTouchListener { v, event ->
-            when (event.action) {
+            when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    val parentRv = v.parent as? RecyclerView
+                    if (parentRv != null && parentRv.scrollState != RecyclerView.SCROLL_STATE_IDLE) {
+                        pressedScaled = false
+                        return@setOnTouchListener false
+                    }
+                    downX = event.x
+                    downY = event.y
+                    pressedScaled = true
                     v.animate()
                         .scaleX(0.98f)
                         .scaleY(0.98f)
-                        .setDuration(70L)
+                        .setDuration(60L)
                         .setInterpolator(DecelerateInterpolator())
                         .start()
                 }
+                MotionEvent.ACTION_MOVE -> {
+                    if (pressedScaled) {
+                        val dx = kotlin.math.abs(event.x - downX)
+                        val dy = kotlin.math.abs(event.y - downY)
+                        if (dx > touchSlop || dy > touchSlop) {
+                            pressedScaled = false
+                            v.animate().cancel()
+                            v.scaleX = 1.0f
+                            v.scaleY = 1.0f
+                        }
+                    }
+                }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    v.animate()
-                        .scaleX(1.0f)
-                        .scaleY(1.0f)
-                        .setDuration(100L)
-                        .setInterpolator(DecelerateInterpolator())
-                        .start()
+                    if (pressedScaled) {
+                        pressedScaled = false
+                        v.animate()
+                            .scaleX(1.0f)
+                            .scaleY(1.0f)
+                            .setDuration(90L)
+                            .setInterpolator(DecelerateInterpolator())
+                            .start()
+                    } else if (v.scaleX != 1.0f || v.scaleY != 1.0f) {
+                        v.animate().cancel()
+                        v.scaleX = 1.0f
+                        v.scaleY = 1.0f
+                    }
                 }
             }
             false
         }
     }
 
+    fun clearAnimations(view: View?) {
+        if (view == null) return
+        view.animate().cancel()
+        if (view.scaleX != 1.0f) view.scaleX = 1.0f
+        if (view.scaleY != 1.0f) view.scaleY = 1.0f
+        if (view.rotation != 0f) view.rotation = 0f
+    }
+
     /**
      * Joyful spring burst animation when a channel or category is starred/favorited.
      */
     fun animateFavoriteStar(view: View) {
+        view.animate().cancel()
         view.scaleX = 0.4f
         view.scaleY = 0.4f
         view.rotation = -30f
@@ -84,14 +127,14 @@ object FocusUtils {
             .scaleX(1.4f)
             .scaleY(1.4f)
             .rotation(12f)
-            .setDuration(160L)
+            .setDuration(150L)
             .setInterpolator(DecelerateInterpolator())
             .withEndAction {
                 view.animate()
                     .scaleX(1.0f)
                     .scaleY(1.0f)
                     .rotation(0f)
-                    .setDuration(180L)
+                    .setDuration(160L)
                     .setInterpolator(OvershootInterpolator(2.2f))
                     .start()
             }

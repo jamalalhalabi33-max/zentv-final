@@ -19,6 +19,7 @@ import androidx.media3.common.C
 import androidx.media3.common.Player
 import androidx.media3.common.Tracks
 import androidx.media3.common.text.Cue
+import androidx.media3.common.text.CueGroup
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.DefaultTimeBar
@@ -26,19 +27,17 @@ import androidx.media3.ui.PlayerView
 import androidx.media3.ui.SubtitleView
 import androidx.media3.ui.TimeBar
 import com.example.R
-import com.example.ai.AiSubtitleLanguage
-import com.example.ai.ExtractionSource
-import com.example.ai.GeminiSubtitleTranslator
+import com.example.ai.FastSubtitleTranslator
+import com.example.ai.SubtitleCueNormalizer
 import com.example.ai.SubtitleExtractor
+import com.example.ai.SubtitleLanguage
 import com.example.ai.TimedSubtitleCue
-import com.example.data.settings.SettingsManager
 import com.example.ui.util.MobileScreenHelper
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import okhttp3.OkHttpClient
 import java.util.Formatter
 import java.util.Locale
 
@@ -73,9 +72,9 @@ class VodPlayerUiController(
     private val tvSoundtrackLabel: TextView = controllerRoot.findViewById(R.id.tv_vod_soundtrack_label)
     private val btnSubtitles: View = controllerRoot.findViewById(R.id.btn_vod_subtitles)
     private val tvSubtitlesLabel: TextView = controllerRoot.findViewById(R.id.tv_vod_subtitles_label)
-    private val btnAiTranslate: View = controllerRoot.findViewById(R.id.btn_vod_ai_translate)
-    private val tvAiTranslateLabel: TextView = controllerRoot.findViewById(R.id.tv_vod_ai_translate_label)
-    private val pbAiTranslate: ProgressBar = controllerRoot.findViewById(R.id.pb_vod_ai_translate)
+    private val btnTranslate: View = controllerRoot.findViewById(R.id.btn_vod_ai_translate)
+    private val tvTranslateLabel: TextView = controllerRoot.findViewById(R.id.tv_vod_ai_translate_label)
+    private val pbTranslate: ProgressBar = controllerRoot.findViewById(R.id.pb_vod_ai_translate)
     private val legacyErrorOverlay: View = controllerRoot.findViewById(R.id.vod_error_overlay)
 
     private var engine: VodExoPlayerEngine? = null
@@ -85,12 +84,15 @@ class VodPlayerUiController(
     private var isDialogOpen = false
     private var isHudVisible = true
 
-    private var activeAiLanguage: AiSubtitleLanguage? = null
-    private var activeAiCues: List<TimedSubtitleCue> = emptyList()
-    private var lastLiveCueTranslatedCount = 0
+    private var activeLanguage: SubtitleLanguage? = null
+    private var rawTimedCues: List<TimedSubtitleCue> = emptyList()
+    private var displayedTranslatedCues: List<TimedSubtitleCue> = emptyList()
+    private var lastNativeRenderedLines: List<String> = emptyList()
+    private var lastDisplayedSubText: String? = null
+    private var lastObservedBufferVersion: Int = -1
     private var isTranslating = false
-    private var aiJob: Job? = null
-    private var liveIncrementalJob: Job? = null
+    private var translationJob: Job? = null
+    private var liveSyncJob: Job? = null
 
     private val hideHudRunnable = Runnable {
         if (!isDialogOpen && !isScrubbing && attachedPlayer?.isPlaying == true) {
@@ -101,8 +103,8 @@ class VodPlayerUiController(
     private val progressUpdateRunnable = object : Runnable {
         override fun run() {
             updateProgressAndTime()
-            updateAiSubtitleCueForCurrentPos()
-            handler.postDelayed(this, 200L)
+            updateTranslatedSubtitleCueForCurrentPos()
+            handler.postDelayed(this, TICK_INTERVAL_MS)
         }
     }
 
@@ -113,16 +115,22 @@ class VodPlayerUiController(
         configureSubtitleViewAppearance(aiSubtitleView)
         configureSubtitleViewAppearance(playerView.subtitleView)
 
+        // Always route VOD subtitles through our single non-overlapping overlay view
+        playerView.subtitleView?.visibility = View.GONE
+        aiSubtitleView.visibility = View.VISIBLE
+
         btnBack.setOnClickListener { onClosePlayer() }
         btnRew.setOnClickListener {
             resetHideTimer()
             engine?.seekSafely(-10_000L)
             updateProgressAndTime()
+            updateTranslatedSubtitleCueForCurrentPos()
         }
         btnFfwd.setOnClickListener {
             resetHideTimer()
             engine?.seekSafely(10_000L)
             updateProgressAndTime()
+            updateTranslatedSubtitleCueForCurrentPos()
         }
         btnPlayPause.setOnClickListener {
             resetHideTimer()
@@ -155,6 +163,7 @@ class VodPlayerUiController(
                 isScrubbing = false
                 if (!canceled) {
                     runCatching { attachedPlayer?.seekTo(position) }
+                    onSeekCompleted(position * 1000L)
                 }
                 resetHideTimer()
             }
@@ -168,9 +177,9 @@ class VodPlayerUiController(
             resetHideTimer()
             showSubtitlesDialog()
         }
-        btnAiTranslate.setOnClickListener {
+        btnTranslate.setOnClickListener {
             resetHideTimer()
-            showAiLanguageDialog()
+            showLanguageSelectionDialog()
         }
 
         playerView.setOnClickListener {
@@ -203,10 +212,8 @@ class VodPlayerUiController(
     fun updatePlayerView(newPlayerView: PlayerView) {
         this.playerView = newPlayerView
         configureSubtitleViewAppearance(newPlayerView.subtitleView)
-        if (activeAiLanguage != null) {
-            newPlayerView.subtitleView?.visibility = View.GONE
-            aiSubtitleView.visibility = View.VISIBLE
-        }
+        newPlayerView.subtitleView?.visibility = View.GONE
+        aiSubtitleView.visibility = View.VISIBLE
         newPlayerView.setOnClickListener {
             if (isHudVisible) hideController() else showController(focusPlayPause = false)
         }
@@ -231,11 +238,60 @@ class VodPlayerUiController(
             override fun onTracksChanged(tracks: Tracks) {
                 refreshTrackLabels()
             }
+
+            override fun onCues(cueGroup: CueGroup) {
+                handlePlayerCues(cueGroup)
+            }
         })
 
         updatePlayPauseIcon()
         refreshTrackLabels()
         updateProgressAndTime()
+    }
+
+    private fun handlePlayerCues(cueGroup: CueGroup) {
+        if (activeLanguage != null) {
+            // Translation mode renders strictly from translated non-overlapping cues;
+            // never allow raw native text to paint over translated text.
+            return
+        }
+
+        val cues = cueGroup.cues
+        if (cues.isEmpty()) {
+            lastNativeRenderedLines = emptyList()
+            renderSingleSubtitleText(null)
+            return
+        }
+
+        val bitmapCues = cues.filter { it.bitmap != null }
+        if (bitmapCues.isNotEmpty()) {
+            lastNativeRenderedLines = emptyList()
+            lastDisplayedSubText = null
+            aiSubtitleView.setCues(listOf(bitmapCues.last()))
+            return
+        }
+
+        val currentLines = extractDistinctCleanLines(cues)
+        if (currentLines.isEmpty()) {
+            lastNativeRenderedLines = emptyList()
+            renderSingleSubtitleText(null)
+            return
+        }
+
+        val resolvedLines = resolveNonOverlappingNativeLines(lastNativeRenderedLines, currentLines)
+        lastNativeRenderedLines = resolvedLines
+        renderSingleSubtitleText(resolvedLines.joinToString("\n"))
+    }
+
+    private fun renderSingleSubtitleText(text: String?) {
+        val clean = text?.trim()?.takeIf { it.isNotEmpty() }
+        if (clean == lastDisplayedSubText) return
+        lastDisplayedSubText = clean
+        if (clean == null) {
+            aiSubtitleView.setCues(emptyList())
+        } else {
+            aiSubtitleView.setCues(listOf(Cue.Builder().setText(clean).build()))
+        }
     }
 
     fun isControllerVisible(): Boolean = isHudVisible && hudGroup.visibility == View.VISIBLE
@@ -418,7 +474,7 @@ class VodPlayerUiController(
             activity.getString(R.string.vod_subtitles)
         }
 
-        updateAiButtonUi()
+        updateTranslateButtonUi()
     }
 
     private fun showSoundtrackDialog() {
@@ -457,7 +513,7 @@ class VodPlayerUiController(
             labels.add(t.displayTitle + if (t.isBitmapBased) " (Image)" else "")
         }
 
-        val checked = if (activeAiLanguage == null) {
+        val checked = if (activeLanguage == null) {
             val selIdx = tracks.indexOfFirst { it.isSelected }
             if (selIdx >= 0) selIdx + 1 else 0
         } else {
@@ -469,9 +525,11 @@ class VodPlayerUiController(
             items = labels.toTypedArray(),
             checkedIndex = checked
         ) { which ->
-            disableAiSubtitles()
+            disableLiveTranslation()
             if (which == 0) {
                 currentEngine.selectSubtitleTrack(null)
+                lastNativeRenderedLines = emptyList()
+                renderSingleSubtitleText(null)
             } else {
                 val track = tracks[which - 1]
                 currentEngine.selectSubtitleTrack(track)
@@ -480,53 +538,40 @@ class VodPlayerUiController(
         }
     }
 
-    private fun showAiLanguageDialog() {
-        val languages = AiSubtitleLanguage.entries
+    private fun showLanguageSelectionDialog() {
+        val languages = SubtitleLanguage.entries
         val options = ArrayList<String>(languages.size + 1)
         languages.forEach { lang ->
             options.add("${lang.displayName} (${lang.shortBadge})")
         }
-        if (activeAiLanguage != null) {
+        if (activeLanguage != null) {
             options.add(activity.getString(R.string.vod_ai_turn_off))
         }
 
-        val checkedIdx = activeAiLanguage?.let { languages.indexOf(it) } ?: -1
+        val checkedIdx = activeLanguage?.let { languages.indexOf(it) } ?: -1
         showThemedSelectionDialog(
             title = "${activity.getString(R.string.vod_ai_pick_language)}\n${streamTitle.take(48)}",
             items = options.toTypedArray(),
             checkedIndex = checkedIdx
         ) { which ->
             if (which >= languages.size) {
-                disableAiSubtitles()
-                Toast.makeText(activity, "AI Subtitles turned off", Toast.LENGTH_SHORT).show()
+                disableLiveTranslation()
+                Toast.makeText(activity, "Subtitle translation turned off", Toast.LENGTH_SHORT).show()
             } else {
-                startAiTranslation(languages[which])
+                startLiveTranslation(languages[which])
             }
         }
     }
 
-    private fun startAiTranslation(language: AiSubtitleLanguage) {
+    private fun startLiveTranslation(language: SubtitleLanguage) {
         val currentEngine = engine ?: return
-        val apiKey = SettingsManager(activity).getGeminiApiKey()
-        if (apiKey.isEmpty()) {
-            showErrorDialog(activity.getString(R.string.gemini_missing_key_toast))
-            return
-        }
-
-        val cached = GeminiSubtitleTranslator.getCachedTranslation(streamUri.toString(), language)
-        if (cached != null && cached.isNotEmpty()) {
-            applyTranslatedCues(apiKey, language, cached, isLiveStreamFallback = false)
-            Toast.makeText(activity, "AI Subtitles: ${language.displayName}", Toast.LENGTH_SHORT).show()
-            return
-        }
-
         val subTracks = currentEngine.getSubtitleTracks()
         val bestTextTrack = SubtitleExtractor.selectBestSourceSubtitleTrack(subTracks)
 
         if (bestTextTrack == null && externalSubtitleUrl.isNullOrBlank() && currentEngine.liveCueBuffer.count() == 0) {
             val onlyBitmap = subTracks.any { it.isBitmapBased }
             val msg = if (onlyBitmap) {
-                "Only image-based (PGS/VobSub) subtitles found; text subtitles needed for AI translation"
+                "Only image-based (PGS/VobSub) subtitles found; text subtitles needed for translation"
             } else {
                 "No embedded or external text subtitles found on this video"
             }
@@ -534,188 +579,227 @@ class VodPlayerUiController(
             return
         }
 
-        // Do NOT call selectSubtitleTrack before container/HLS extraction so we never interrupt ExoPlayer buffering!
-        aiJob?.cancel()
-        liveIncrementalJob?.cancel()
+        translationJob?.cancel()
+        liveSyncJob?.cancel()
+        activeLanguage = language
+        lastNativeRenderedLines = emptyList()
+        lastDisplayedSubText = null
+        aiSubtitleView.setCues(emptyList())
+
+        // Ensure player subtitle demuxing feeds already-buffered subtitle samples into liveCueBuffer
+        if (bestTextTrack != null && !bestTextTrack.isSelected) {
+            currentEngine.selectSubtitleTrack(bestTextTrack)
+        }
+
         isTranslating = true
-        updateAiButtonUi()
+        updateTranslateButtonUi()
+
+        val initialSnapshot = currentEngine.liveCueBuffer.snapshotAll()
+        lastObservedBufferVersion = currentEngine.liveCueBuffer.version
+        if (initialSnapshot.isNotEmpty()) {
+            rawTimedCues = initialSnapshot
+            displayedTranslatedCues = FastSubtitleTranslator.applyCachedOnly(initialSnapshot, language)
+            updateTranslatedSubtitleCueForCurrentPos()
+        }
 
         val okHttp = currentEngine.subtitleHttpClient
         val streamMeta = currentEngine.latestStreamMetadata
-        aiJob = lifecycleScope.launch {
+        val urlLower = streamUri.toString().lowercase(Locale.US)
+        val canExtractFullFast = !externalSubtitleUrl.isNullOrBlank() ||
+            urlLower.contains(".m3u8") ||
+            urlLower.contains("extension=m3u8") ||
+            urlLower.contains("/hls/") ||
+            urlLower.endsWith(".srt") ||
+            urlLower.endsWith(".vtt") ||
+            urlLower.endsWith(".ass") ||
+            streamUri.scheme.equals("file", ignoreCase = true) ||
+            streamUri.scheme.equals("content", ignoreCase = true) ||
+            streamMeta?.acceptsByteRanges == true
+
+        translationJob = lifecycleScope.launch {
             try {
-                val result = SubtitleExtractor.extractAllSubtitlesDetailed(
-                    context = activity,
-                    streamUri = streamUri,
-                    headers = currentEngine.sanitizedHeaders.ifEmpty { headers },
-                    preferredLanguage = bestTextTrack?.languageCode,
-                    externalSubtitleUrl = externalSubtitleUrl,
-                    liveBuffer = currentEngine.liveCueBuffer,
-                    httpClient = okHttp,
-                    streamMetadata = streamMeta
-                )
-
-                var rawCues = result.cues
-                var usedLive = result.source == ExtractionSource.LIVE_BUFFER
-
-                if (rawCues.isEmpty()) {
-                    usedLive = true
-                    if (bestTextTrack != null && !bestTextTrack.isSelected) {
-                        currentEngine.selectSubtitleTrack(bestTextTrack)
+                // Phase 1: Translate whatever cues are already buffered around current playhead immediately (~50-100ms)
+                val anchorUs = getCurrentPosUs()
+                val bufferedNow = currentEngine.liveCueBuffer.snapshotAll()
+                if (bufferedNow.isNotEmpty()) {
+                    mergeRawCues(bufferedNow)
+                    FastSubtitleTranslator.streamTranslateFromPosition(
+                        cues = rawTimedCues,
+                        anchorPositionUs = anchorUs,
+                        targetLanguage = language
+                    ) {
+                        if (activeLanguage == language) {
+                            refreshDisplayedCuesFromCache(language)
+                        }
                     }
-                    delay(1400L)
-                    rawCues = currentEngine.liveCueBuffer.snapshotAll()
                 }
 
-                if (rawCues.isEmpty()) {
-                    isTranslating = false
-                    updateAiButtonUi()
-                    Toast.makeText(
-                        activity,
-                        "No dialogue cues extracted yet. Try again once subtitles appear.",
-                        Toast.LENGTH_LONG
-                    ).show()
-                    return@launch
-                }
+                // Phase 2: Lightweight full-track extraction ONLY when fast/non-disruptive (external, HLS, local, or Range-supported)
+                if (canExtractFullFast) {
+                    val extracted = runCatching {
+                        SubtitleExtractor.extractAllSubtitlesDetailed(
+                            context = activity,
+                            streamUri = streamUri,
+                            headers = currentEngine.sanitizedHeaders.ifEmpty { headers },
+                            preferredLanguage = bestTextTrack?.languageCode,
+                            externalSubtitleUrl = externalSubtitleUrl,
+                            liveBuffer = currentEngine.liveCueBuffer,
+                            httpClient = okHttp,
+                            streamMetadata = streamMeta
+                        ).cues
+                    }.getOrDefault(emptyList())
 
-                val translated = GeminiSubtitleTranslator.translateAllInOneRequest(
-                    apiKey = apiKey,
-                    streamKey = streamUri.toString(),
-                    movieOrShowTitle = streamTitle,
-                    targetLanguage = language,
-                    cues = rawCues
-                )
+                    if (extracted.isNotEmpty() && activeLanguage == language) {
+                        mergeRawCues(extracted)
+                        FastSubtitleTranslator.streamTranslateFromPosition(
+                            cues = rawTimedCues,
+                            anchorPositionUs = getCurrentPosUs(),
+                            targetLanguage = language
+                        ) {
+                            if (activeLanguage == language) {
+                                refreshDisplayedCuesFromCache(language)
+                            }
+                        }
+                    }
+                }
 
                 isTranslating = false
-                lastLiveCueTranslatedCount = if (usedLive) rawCues.size else 0
-                applyTranslatedCues(apiKey, language, translated, isLiveStreamFallback = usedLive)
-                Toast.makeText(
-                    activity,
-                    "AI ${language.displayName} subtitles ready (${translated.size} lines)",
-                    Toast.LENGTH_SHORT
-                ).show()
+                if (activeLanguage == language) {
+                    refreshDisplayedCuesFromCache(language)
+                    startRealTimeBufferWatcher(language)
+                }
             } catch (e: Throwable) {
                 if (e is CancellationException) throw e
                 isTranslating = false
-                updateAiButtonUi()
-                Toast.makeText(
-                    activity,
-                    "AI translation failed: ${e.message ?: "Error"}",
-                    Toast.LENGTH_LONG
-                ).show()
-            }
-        }
-    }
-
-    private fun applyTranslatedCues(
-        apiKey: String,
-        language: AiSubtitleLanguage,
-        translated: List<TimedSubtitleCue>,
-        isLiveStreamFallback: Boolean
-    ) {
-        activeAiLanguage = language
-        activeAiCues = translated.sortedBy { it.startUs }
-        playerView.subtitleView?.visibility = View.GONE
-        aiSubtitleView.visibility = View.VISIBLE
-        updateAiButtonUi()
-        updateAiSubtitleCueForCurrentPos()
-
-        if (isLiveStreamFallback) {
-            startLiveIncrementalTranslationLoop(apiKey, language)
-        }
-    }
-
-    private fun startLiveIncrementalTranslationLoop(apiKey: String, language: AiSubtitleLanguage) {
-        liveIncrementalJob?.cancel()
-        val currentEngine = engine ?: return
-        liveIncrementalJob = lifecycleScope.launch {
-            while (isActive && activeAiLanguage == language) {
-                delay(4000L)
-                val latestSnapshot = currentEngine.liveCueBuffer.snapshotAll()
-                if (latestSnapshot.size > lastLiveCueTranslatedCount + 3) {
-                    val newSlice = latestSnapshot.drop(lastLiveCueTranslatedCount)
-                    val reindexedSlice = SubtitleExtractor.reindexCues(newSlice)
-                    val translatedSlice = runCatching {
-                        GeminiSubtitleTranslator.translateAllInOneRequest(
-                            apiKey = apiKey,
-                            streamKey = "${streamUri}_chunk_${lastLiveCueTranslatedCount}",
-                            movieOrShowTitle = streamTitle,
-                            targetLanguage = language,
-                            cues = reindexedSlice
-                        )
-                    }.getOrNull()
-                    if (translatedSlice != null && activeAiLanguage == language) {
-                        lastLiveCueTranslatedCount = latestSnapshot.size
-                        activeAiCues = (activeAiCues + translatedSlice).sortedBy { it.startUs }
-                    }
+                if (activeLanguage == language) {
+                    updateTranslateButtonUi()
+                    startRealTimeBufferWatcher(language)
                 }
             }
         }
     }
 
-    private fun disableAiSubtitles() {
-        aiJob?.cancel()
-        liveIncrementalJob?.cancel()
-        isTranslating = false
-        activeAiLanguage = null
-        activeAiCues = emptyList()
-        aiSubtitleView.setCues(emptyList())
-        aiSubtitleView.visibility = View.GONE
-        playerView.subtitleView?.visibility = View.VISIBLE
-        updateAiButtonUi()
+    private fun onSeekCompleted(newPosUs: Long) {
+        val lang = activeLanguage ?: return
+        updateTranslatedSubtitleCueForCurrentPos()
+        val cues = rawTimedCues
+        if (cues.isEmpty()) return
+
+        // Prioritize translating any uncached cues at the new seek target immediately
+        val urgentSlice = cues.filter { cue ->
+            cue.endUs >= newPosUs &&
+                cue.startUs <= newPosUs + 20_000_000L &&
+                FastSubtitleTranslator.getCachedLine(cue.text, lang) == null
+        }.take(10).map { it.text }
+
+        if (urgentSlice.isNotEmpty()) {
+            lifecycleScope.launch {
+                runCatching { FastSubtitleTranslator.translateBatch(urgentSlice, lang) }
+                if (activeLanguage == lang) {
+                    refreshDisplayedCuesFromCache(lang)
+                }
+            }
+        }
     }
 
-    private fun updateAiSubtitleCueForCurrentPos() {
-        val lang = activeAiLanguage
-        val cues = activeAiCues
-        val p = attachedPlayer
-        if (lang == null || cues.isEmpty() || p == null) return
+    /**
+     * Watches ExoPlayer's demux buffer (`liveCueBuffer`) every 250ms while playing so newly demuxed
+     * cues are micro-batch translated well ahead of their display start time — zero delay even on
+     * rapid back-to-back dialogue.
+     */
+    private fun startRealTimeBufferWatcher(language: SubtitleLanguage) {
+        liveSyncJob?.cancel()
+        val currentEngine = engine ?: return
+        liveSyncJob = lifecycleScope.launch {
+            while (isActive && activeLanguage == language) {
+                val ver = currentEngine.liveCueBuffer.version
+                val posUs = getCurrentPosUs()
+                if (ver != lastObservedBufferVersion) {
+                    lastObservedBufferVersion = ver
+                    val snap = currentEngine.liveCueBuffer.snapshotAll()
+                    if (snap.isNotEmpty()) {
+                        mergeRawCues(snap)
+                    }
+                }
 
-        val posUs = runCatching { p.currentPosition.coerceAtLeast(0L) * 1000L }.getOrDefault(0L)
-        val activeTexts = findCuesAtTime(cues, posUs)
-        if (activeTexts.isEmpty()) {
-            aiSubtitleView.setCues(emptyList())
+                val lookaheadUncached = rawTimedCues.filter { cue ->
+                    cue.endUs >= posUs - 1_000_000L &&
+                        cue.startUs <= posUs + LOOKAHEAD_WINDOW_US &&
+                        FastSubtitleTranslator.getCachedLine(cue.text, language) == null
+                }.take(12).map { it.text }
+
+                if (lookaheadUncached.isNotEmpty()) {
+                    FastSubtitleTranslator.translateBatch(lookaheadUncached, language)
+                    if (activeLanguage == language) {
+                        refreshDisplayedCuesFromCache(language)
+                    }
+                }
+                delay(250L)
+            }
+        }
+    }
+
+    private fun mergeRawCues(incoming: List<TimedSubtitleCue>) {
+        if (incoming.isEmpty()) return
+        rawTimedCues = if (rawTimedCues.isEmpty()) {
+            SubtitleCueNormalizer.normalizeNonOverlapping(incoming)
         } else {
-            aiSubtitleView.setCues(
-                activeTexts.map { text -> Cue.Builder().setText(text).build() }
-            )
+            SubtitleCueNormalizer.normalizeNonOverlapping(rawTimedCues + incoming)
         }
     }
 
-    private fun findCuesAtTime(cues: List<TimedSubtitleCue>, posUs: Long): List<String> {
-        var lo = 0
-        var hi = cues.lastIndex
-        var candidate = -1
-        while (lo <= hi) {
-            val mid = (lo + hi) ushr 1
-            if (cues[mid].startUs <= posUs) {
-                candidate = mid
-                lo = mid + 1
-            } else {
-                hi = mid - 1
-            }
-        }
-        if (candidate < 0) return emptyList()
-
-        val matched = ArrayList<String>(2)
-        var idx = candidate
-        while (idx >= 0 && candidate - idx <= 6) {
-            val c = cues[idx]
-            if (posUs in c.startUs..c.endUs) {
-                matched.add(0, c.text)
-            }
-            idx--
-        }
-        return matched
+    private fun refreshDisplayedCuesFromCache(language: SubtitleLanguage) {
+        val hydrated = FastSubtitleTranslator.applyCachedOnly(rawTimedCues, language)
+        displayedTranslatedCues = hydrated
+        updateTranslateButtonUi()
+        updateTranslatedSubtitleCueForCurrentPos()
     }
 
-    private fun updateAiButtonUi() {
-        val lang = activeAiLanguage
-        pbAiTranslate.visibility = if (isTranslating) View.VISIBLE else View.GONE
-        btnAiTranslate.isSelected = lang != null
-        tvAiTranslateLabel.text = when {
+    private fun disableLiveTranslation() {
+        translationJob?.cancel()
+        liveSyncJob?.cancel()
+        isTranslating = false
+        activeLanguage = null
+        rawTimedCues = emptyList()
+        displayedTranslatedCues = emptyList()
+        lastDisplayedSubText = null
+        aiSubtitleView.setCues(emptyList())
+        updateTranslateButtonUi()
+    }
+
+    private fun getCurrentPosUs(): Long {
+        val p = attachedPlayer ?: return 0L
+        return runCatching { p.currentPosition.coerceAtLeast(0L) * 1000L }.getOrDefault(0L)
+    }
+
+    private fun updateTranslatedSubtitleCueForCurrentPos() {
+        val lang = activeLanguage ?: return
+        val currentEngine = engine
+        if (currentEngine != null && currentEngine.liveCueBuffer.version != lastObservedBufferVersion) {
+            lastObservedBufferVersion = currentEngine.liveCueBuffer.version
+            val snap = currentEngine.liveCueBuffer.snapshotAll()
+            if (snap.isNotEmpty()) {
+                mergeRawCues(snap)
+                displayedTranslatedCues = FastSubtitleTranslator.applyCachedOnly(rawTimedCues, lang)
+            }
+        }
+
+        val cues = displayedTranslatedCues
+        if (cues.isEmpty()) return
+
+        val posUs = getCurrentPosUs()
+        val activeText = findSingleCueAtTime(cues, posUs)
+        renderSingleSubtitleText(activeText)
+    }
+
+    private fun updateTranslateButtonUi() {
+        val lang = activeLanguage
+        pbTranslate.visibility = if (isTranslating) View.VISIBLE else View.GONE
+        btnTranslate.isSelected = lang != null
+        tvTranslateLabel.text = when {
+            isTranslating && lang != null -> "${lang.shortBadge}…"
             isTranslating -> activity.getString(R.string.vod_ai_translating)
-            lang != null -> "AI: ${lang.displayName}"
+            lang != null -> "${lang.displayName} (${lang.shortBadge})"
             else -> activity.getString(R.string.vod_ai_translate)
         }
     }
@@ -770,8 +854,8 @@ class VodPlayerUiController(
     }
 
     fun release() {
-        aiJob?.cancel()
-        liveIncrementalJob?.cancel()
+        translationJob?.cancel()
+        liveSyncJob?.cancel()
         runCatching { activeErrorDialog?.dismiss() }
         activeErrorDialog = null
         handler.removeCallbacksAndMessages(null)
@@ -779,5 +863,61 @@ class VodPlayerUiController(
 
     companion object {
         private const val HUD_TIMEOUT_MS = 4500L
+        private const val TICK_INTERVAL_MS = 100L
+        private const val LOOKAHEAD_WINDOW_US = 25_000_000L
+
+        /**
+         * Returns AT MOST ONE active subtitle string for [posUs].
+         * Assumes [cues] are normalized chronologically with zero overlap; if two cues ever tie
+         * on start time or edge boundary, picks the newest started cue so old subtitles immediately
+         * vanish when the next subtitle arrives.
+         */
+        internal fun findSingleCueAtTime(cues: List<TimedSubtitleCue>, posUs: Long): String? {
+            if (cues.isEmpty()) return null
+            var lo = 0
+            var hi = cues.lastIndex
+            var candidate = -1
+            while (lo <= hi) {
+                val mid = (lo + hi) ushr 1
+                if (cues[mid].startUs <= posUs) {
+                    candidate = mid
+                    lo = mid + 1
+                } else {
+                    hi = mid - 1
+                }
+            }
+            if (candidate < 0) return null
+            val cue = cues[candidate]
+            return if (posUs >= cue.startUs && posUs < cue.endUs) cue.text else null
+        }
+
+        internal fun extractDistinctCleanLines(cues: List<Cue>): List<String> {
+            val out = ArrayList<String>(cues.size)
+            for (c in cues) {
+                val clean = SubtitleCueNormalizer.cleanText(c.text?.toString().orEmpty())
+                if (clean.isEmpty()) continue
+                for (line in clean.lines()) {
+                    val trimmed = line.trim()
+                    if (trimmed.isNotEmpty() && !out.contains(trimmed)) {
+                        out.add(trimmed)
+                    }
+                }
+            }
+            return out
+        }
+
+        /**
+         * When Media3 merges overlapping cues in a single CueGroup, drop any previously shown lines
+         * whenever fresh lines appear so older subtitles disappear immediately without overlapping.
+         */
+        internal fun resolveNonOverlappingNativeLines(
+            previousLines: List<String>,
+            currentLines: List<String>
+        ): List<String> {
+            if (currentLines.isEmpty()) return emptyList()
+            if (previousLines.isEmpty()) return currentLines
+            val fresh = currentLines.filterNot { it in previousLines }
+            return if (fresh.isNotEmpty()) fresh else currentLines
+        }
     }
 }

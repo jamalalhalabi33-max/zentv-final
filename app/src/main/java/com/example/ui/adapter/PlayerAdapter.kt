@@ -14,7 +14,7 @@ import com.example.ui.util.FocusUtils
 sealed class PlayerListRow {
     data class PlayerOption(val app: VideoPlayerApp) : PlayerListRow()
     data class LiveM3u8Setting(val enabled: Boolean) : PlayerListRow()
-    data class GeminiApiKeySetting(val configured: Boolean, val maskedKey: String) : PlayerListRow()
+    data class GeminiApiKeySetting(val apiKey: String) : PlayerListRow()
 }
 
 class PlayerAdapter(
@@ -33,10 +33,10 @@ class PlayerAdapter(
         private const val VIEW_TYPE_SETTING_M3U8 = 1
         private const val VIEW_TYPE_SETTING_GEMINI = 2
 
-        fun maskApiKey(key: String): String {
-            val clean = key.trim()
-            if (clean.length <= 6) return "••••"
-            return "••••${clean.takeLast(4)}"
+        internal fun maskApiKey(rawKey: String): String {
+            val clean = rawKey.trim()
+            if (clean.length <= 4) return clean
+            return "••••" + clean.takeLast(4)
         }
     }
 
@@ -51,16 +51,10 @@ class PlayerAdapter(
             items.add(PlayerListRow.PlayerOption(app))
         }
         items.add(PlayerListRow.LiveM3u8Setting(liveM3u8Enabled))
-        val cleanKey = geminiApiKey.trim()
-        items.add(
-            PlayerListRow.GeminiApiKeySetting(
-                configured = cleanKey.isNotEmpty(),
-                maskedKey = maskApiKey(cleanKey)
-            )
-        )
+        items.add(PlayerListRow.GeminiApiKeySetting(geminiApiKey))
         selectedPackage = currentPrefPackage
         this.liveM3u8Enabled = liveM3u8Enabled
-        this.geminiApiKey = cleanKey
+        this.geminiApiKey = geminiApiKey
         notifyDataSetChanged()
     }
 
@@ -69,11 +63,10 @@ class PlayerAdapter(
         this.geminiApiKey = clean
         val idx = items.indexOfFirst { it is PlayerListRow.GeminiApiKeySetting }
         if (idx >= 0) {
-            items[idx] = PlayerListRow.GeminiApiKeySetting(
-                configured = clean.isNotEmpty(),
-                maskedKey = maskApiKey(clean)
-            )
+            items[idx] = PlayerListRow.GeminiApiKeySetting(clean)
             notifyItemChanged(idx)
+        } else {
+            notifyDataSetChanged()
         }
     }
 
@@ -98,7 +91,7 @@ class PlayerAdapter(
         when (val row = items[position]) {
             is PlayerListRow.PlayerOption -> (holder as PlayerViewHolder).bind(row.app)
             is PlayerListRow.LiveM3u8Setting -> (holder as SettingToggleViewHolder).bind(liveM3u8Enabled)
-            is PlayerListRow.GeminiApiKeySetting -> (holder as GeminiKeyViewHolder).bind(row)
+            is PlayerListRow.GeminiApiKeySetting -> (holder as GeminiKeyViewHolder).bind(geminiApiKey)
         }
     }
 
@@ -201,17 +194,18 @@ class PlayerAdapter(
             FocusUtils.applyPressFeedback(itemView)
         }
 
-        fun bind(row: PlayerListRow.GeminiApiKeySetting) {
+        fun bind(key: String) {
             val ctx = itemView.context
-            ivIcon.setImageResource(R.drawable.ic_ai_translate)
+            val hasKey = key.isNotBlank()
+            ivIcon.setImageResource(R.drawable.ic_star_filled)
             tvName.text = ctx.getString(R.string.setting_gemini_title)
-            tvPkg.text = if (row.configured) {
-                ctx.getString(R.string.setting_gemini_desc_set, row.maskedKey)
+            tvPkg.text = if (hasKey) {
+                ctx.getString(R.string.setting_gemini_desc_configured, maskApiKey(key))
             } else {
-                ctx.getString(R.string.setting_gemini_desc_unset)
+                ctx.getString(R.string.setting_gemini_desc_empty)
             }
             tvBadge.visibility = View.VISIBLE
-            if (row.configured) {
+            if (hasKey) {
                 tvBadge.text = "CONFIGURED"
                 tvBadge.setBackgroundResource(R.drawable.bg_badge_gold)
                 tvBadge.setTextColor(0xFF121212.toInt())

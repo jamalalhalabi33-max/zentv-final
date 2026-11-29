@@ -28,6 +28,8 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
 import androidx.media3.exoplayer.mediacodec.MediaCodecRenderer
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
@@ -66,6 +68,7 @@ data class VodRecoveryRequest(
     val resumePosMs: Long,
     val forceSoftwareVideo: Boolean,
     val forceSoftwareAudio: Boolean,
+    val forceStereoPcm: Boolean = false,
     val useTextureView: Boolean,
     val nextTier: Int
 )
@@ -73,8 +76,9 @@ data class VodRecoveryRequest(
 /**
  * High-speed ExoPlayer VOD engine dedicated exclusively to Movies & Shows.
  * - Uses OkHttp + FastDns + persistent ConnectionPool + tuned LoadControl for fast VOD buffering
- * - Preserves stock DefaultTrackSelector defaults & universal 8-bit SDR compatibility
+ * - Preserves stock DefaultTrackSelector defaults on tier 0 & universal 8-bit SDR compatibility
  * - Auto-blacklists failing hardware decoders (e.g. c2.mtk.hevc.decoder on 10-bit MKVs) & recovers cleanly
+ * - Hardware audio decoding primary with automatic software stereo PCM fallback if audio fails or outputs silence
  * - Never throws uncaught exceptions out to Android; routes unrecoverable failures to Dismiss Error Dialog
  * - Live TV continues using ZeroStreamEngine untouched.
  */
@@ -84,6 +88,7 @@ class VodExoPlayerEngine(
     extraHeaders: Map<String, String> = emptyMap(),
     val forceSoftwareVideo: Boolean = false,
     val forceSoftwareAudio: Boolean = false,
+    val forceStereoPcm: Boolean = false,
     val recoveryTier: Int = 0,
     val liveCueBuffer: LiveCueCaptureBuffer = LiveCueCaptureBuffer(),
     private val onCodecRecoveryNeeded: ((VodRecoveryRequest) -> Unit)? = null,
@@ -108,6 +113,8 @@ class VodExoPlayerEngine(
     private var lastValidPosMs: Long = 0L
     private var recoveryTriggered = false
     private var ioRetryCount = 0
+    private val silentAudioProcessor = SilentAudioDetectorProcessor()
+    private var silentAudioWatchdog: SilentAudioWatchdog? = null
 
     private val cookieJar = object : CookieJar {
         private val store = ConcurrentHashMap<String, List<Cookie>>()
@@ -193,12 +200,18 @@ class VodExoPlayerEngine(
             .setSubtitleParserFactory(capturingSubFactory)
 
         val loadControl = buildOptimizedVodLoadControl()
-        val trackSelector = DefaultTrackSelector(context)
+        val trackSelector = DefaultTrackSelector(context).apply {
+            if (forceStereoPcm) {
+                parameters = buildUponParameters()
+                    .setMaxAudioChannelCount(2)
+                    .build()
+            }
+        }
         val bandwidthMeter = DefaultBandwidthMeter.Builder(context)
             .setInitialBitrateEstimate(INITIAL_BITRATE_ESTIMATE_BPS)
             .build()
 
-        val renderersFactory = Universal8BitRenderersFactory(context).apply {
+        val renderersFactory = Universal8BitRenderersFactory(context, silentAudioProcessor).apply {
             setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF)
             setEnableDecoderFallback(true)
             setMediaCodecSelector(buildCodecSelector())
@@ -241,6 +254,30 @@ class VodExoPlayerEngine(
                 activeAudioDecoderName = decoderName
                 Log.d(tag, "VOD Audio decoder initialized: $decoderName")
             }
+
+            override fun onRenderedFirstFrame(
+                eventTime: AnalyticsListener.EventTime,
+                output: Any,
+                renderTimeMs: Long
+            ) {
+                silentAudioWatchdog?.onVideoFrameRendered()
+            }
+
+            override fun onAudioSinkError(
+                eventTime: AnalyticsListener.EventTime,
+                audioSinkError: Exception
+            ) {
+                Log.w(tag, "VOD AudioSink error observed: ${audioSinkError.message}", audioSinkError)
+                silentAudioWatchdog?.onAudioSinkError()
+            }
+
+            override fun onAudioCodecError(
+                eventTime: AnalyticsListener.EventTime,
+                audioCodecError: Exception
+            ) {
+                Log.w(tag, "VOD AudioCodec error observed: ${audioCodecError.message}", audioCodecError)
+                silentAudioWatchdog?.onAudioSinkError()
+            }
         })
 
         exo.addListener(object : Player.Listener {
@@ -274,8 +311,45 @@ class VodExoPlayerEngine(
             }
         })
 
+        silentAudioWatchdog = SilentAudioWatchdog(
+            player = exo,
+            handler = handler,
+            processor = silentAudioProcessor,
+            forceSoftwareAudio = forceSoftwareAudio,
+            isSoftwareCodec = { ZeroStreamEngine.isSoftwareCodecName(it) },
+            activeAudioCodecProvider = { activeAudioDecoderName },
+            onFallbackRequired = { reason ->
+                triggerAudioSoftwareFallback(exo, reason)
+            }
+        ).also { it.start() }
+
         player = exo
         return exo
+    }
+
+    private fun triggerAudioSoftwareFallback(exo: ExoPlayer, reason: String) {
+        if (recoveryTriggered || forceSoftwareAudio || recoveryTier >= MAX_RECOVERY_TIERS) return
+        val callback = onCodecRecoveryNeeded ?: return
+        recoveryTriggered = true
+        activeAudioDecoderName?.takeIf { it.isNotBlank() }?.let {
+            sessionBlacklistedCodecs.add(it)
+            Log.w(tag, "Blacklisted silent/failing VOD audio codec: $it")
+        }
+        val resumePos = runCatching {
+            exo.currentPosition.takeIf { it > 0L } ?: lastValidPosMs
+        }.getOrDefault(lastValidPosMs).coerceAtLeast(0L)
+        lastValidPosMs = resumePos
+        Log.w(tag, "Triggering VOD software audio fallback ($reason)")
+        callback.invoke(
+            VodRecoveryRequest(
+                resumePosMs = resumePos,
+                forceSoftwareVideo = forceSoftwareVideo,
+                forceSoftwareAudio = true,
+                forceStereoPcm = true,
+                useTextureView = false,
+                nextTier = recoveryTier + 1
+            )
+        )
     }
 
     private fun captureStreamMetadataFromResponse(resp: okhttp3.Response) {
@@ -388,6 +462,7 @@ class VodExoPlayerEngine(
                 resumePosMs = resumePos,
                 forceSoftwareVideo = forceSoftwareVideo || !isAudioFailure || recoveryTier >= 1,
                 forceSoftwareAudio = forceSoftwareAudio || isAudioFailure || recoveryTier >= 1,
+                forceStereoPcm = forceStereoPcm || isAudioFailure || recoveryTier >= 1,
                 useTextureView = recoveryTier >= 1,
                 nextTier = recoveryTier + 1
             )
@@ -602,6 +677,8 @@ class VodExoPlayerEngine(
     }
 
     fun release() {
+        silentAudioWatchdog?.stop()
+        silentAudioWatchdog = null
         handler.removeCallbacksAndMessages(null)
         runCatching { player?.release() }
         player = null
@@ -657,8 +734,20 @@ class VodExoPlayerEngine(
      * DefaultRenderersFactory with universal 8-bit SDR color compatibility hints applied safely.
      */
     private class Universal8BitRenderersFactory(
-        context: Context
+        context: Context,
+        private val silentAudioProcessor: SilentAudioDetectorProcessor
     ) : DefaultRenderersFactory(context) {
+        override fun buildAudioSink(
+            context: Context,
+            enableFloatOutput: Boolean,
+            enableAudioTrackPlaybackParams: Boolean
+        ): AudioSink {
+            return DefaultAudioSink.Builder(context)
+                .setEnableFloatOutput(enableFloatOutput)
+                .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                .setAudioProcessors(arrayOf(silentAudioProcessor))
+                .build()
+        }
         override fun buildVideoRenderers(
             context: Context,
             extensionRendererMode: Int,

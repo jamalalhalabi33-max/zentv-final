@@ -65,6 +65,13 @@ class FavoritesAdapter(
     private val onStalkerFavoriteRemove: (StalkerFavorite, Int) -> Unit = { _, _ -> }
 ) : ListAdapter<FavoriteListItem, RecyclerView.ViewHolder>(DIFF) {
 
+    @Volatile
+    private var isFastScrolling: Boolean = false
+
+    fun setScrolling(fastFling: Boolean) {
+        isFastScrolling = fastFling
+    }
+
     companion object {
         const val VIEW_TYPE_HEADER = 0
         const val VIEW_TYPE_CATEGORY = 1
@@ -138,13 +145,15 @@ class FavoritesAdapter(
             is FavoriteListItem.StalkerCategoryOrFolder -> (holder as FavCategoryViewHolder).bindStalker(item.favorite)
             is FavoriteListItem.ChannelItem -> {
                 (holder as FavChannelViewHolder).bind(item.channel)
-                val maxLookahead = minOf(itemCount - 1, position + 6)
-                if (position + 1 <= maxLookahead) {
-                    val loader = TvImageLoader.get(holder.itemView.context)
-                    for (idx in (position + 1)..maxLookahead) {
-                        val next = getItem(idx)
-                        if (next is FavoriteListItem.ChannelItem) {
-                            loader.cacheFavoriteLogo(holder.itemView.context, next.channel.logoUrl)
+                if (!isFastScrolling) {
+                    val maxLookahead = minOf(itemCount - 1, position + 6)
+                    if (position + 1 <= maxLookahead) {
+                        val loader = TvImageLoader.get(holder.itemView.context)
+                        for (idx in (position + 1)..maxLookahead) {
+                            val next = getItem(idx)
+                            if (next is FavoriteListItem.ChannelItem) {
+                                loader.cacheFavoriteLogo(holder.itemView.context, next.channel.logoUrl)
+                            }
                         }
                     }
                 }
@@ -156,6 +165,7 @@ class FavoritesAdapter(
 
     override fun onViewRecycled(holder: RecyclerView.ViewHolder) {
         super.onViewRecycled(holder)
+        FocusUtils.clearAnimations(holder.itemView)
         when (holder) {
             is FavChannelViewHolder -> holder.recycle()
             is FavStalkerPosterViewHolder -> holder.recycle()

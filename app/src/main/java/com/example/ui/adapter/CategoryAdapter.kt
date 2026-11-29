@@ -42,11 +42,42 @@ class CategoryAdapter(
         }
     }
 
+    private val favoriteOverrides = HashMap<String, Boolean>()
+    private var attachedRv: RecyclerView? = null
+
+    override fun onAttachedToRecyclerView(recyclerView: RecyclerView) {
+        super.onAttachedToRecyclerView(recyclerView)
+        attachedRv = recyclerView
+    }
+
+    override fun onDetachedFromRecyclerView(recyclerView: RecyclerView) {
+        if (attachedRv === recyclerView) attachedRv = null
+        super.onDetachedFromRecyclerView(recyclerView)
+    }
+
+    override fun submitList(list: List<CategorySummary>?) {
+        favoriteOverrides.clear()
+        super.submitList(list)
+    }
+
+    override fun submitList(list: List<CategorySummary>?, commitCallback: Runnable?) {
+        favoriteOverrides.clear()
+        super.submitList(list, commitCallback)
+    }
+
     fun updateFavorite(position: Int, isFav: Boolean) {
-        if (position in 0 until itemCount) {
-            val updated = currentList.toMutableList()
-            updated[position] = updated[position].copy(isFavorite = isFav)
-            submitList(updated)
+        if (position !in 0 until itemCount) return
+        val item = getItem(position)
+        favoriteOverrides[item.name] = isFav
+        val rv = attachedRv
+        if (rv != null && rv.isComputingLayout) {
+            rv.post {
+                if (position in 0 until itemCount) {
+                    notifyItemChanged(position, PAYLOAD_FAVORITE)
+                }
+            }
+        } else {
+            notifyItemChanged(position, PAYLOAD_FAVORITE)
         }
     }
 
@@ -56,7 +87,10 @@ class CategoryAdapter(
     }
 
     override fun onBindViewHolder(holder: CategoryViewHolder, position: Int) {
-        holder.bind(getItem(position))
+        val raw = getItem(position)
+        val effectiveFav = favoriteOverrides[raw.name] ?: raw.isFavorite
+        val effective = if (effectiveFav == raw.isFavorite) raw else raw.copy(isFavorite = effectiveFav)
+        holder.bind(effective)
     }
 
     override fun onBindViewHolder(
@@ -65,11 +99,18 @@ class CategoryAdapter(
         payloads: MutableList<Any>
     ) {
         if (payloads.contains(PAYLOAD_FAVORITE)) {
-            val item = getItem(position)
-            holder.bindFavoriteState(item, animate = item.isFavorite)
+            val raw = getItem(position)
+            val effectiveFav = favoriteOverrides[raw.name] ?: raw.isFavorite
+            val effective = if (effectiveFav == raw.isFavorite) raw else raw.copy(isFavorite = effectiveFav)
+            holder.bindFavoriteState(effective, animate = effective.isFavorite)
         } else {
             super.onBindViewHolder(holder, position, payloads)
         }
+    }
+
+    override fun onViewRecycled(holder: CategoryViewHolder) {
+        super.onViewRecycled(holder)
+        FocusUtils.clearAnimations(holder.itemView)
     }
 
     inner class CategoryViewHolder(itemView: View) : RecyclerView.ViewHolder(itemView) {

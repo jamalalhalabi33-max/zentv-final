@@ -26,7 +26,8 @@ class ChannelAdapter(
     }
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): ChannelViewHolder {
-        val view = LayoutInflater.from(parent.context).inflate(R.layout.item_channel_row, parent, false)
+        val view = LayoutInflater.from(parent.context)
+            .inflate(R.layout.item_favorite_channel_card, parent, false)
         return ChannelViewHolder(view)
     }
 
@@ -48,6 +49,7 @@ class ChannelAdapter(
 
     override fun onViewRecycled(holder: ChannelViewHolder) {
         super.onViewRecycled(holder)
+        FocusUtils.clearAnimations(holder.itemView)
         holder.recycle()
     }
 
@@ -60,7 +62,7 @@ class ChannelAdapter(
         private var boundChannel: Channel? = null
 
         init {
-            FocusUtils.applyFocusHighlight(cardRoot, scale = 1.0f, elevationDp = 4f)
+            FocusUtils.applyFocusHighlight(cardRoot, scale = 1.0f, elevationDp = 0f)
             FocusUtils.applyPressFeedback(cardRoot)
             cardRoot.isFocusable = true
             cardRoot.isClickable = true
