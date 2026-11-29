@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [ "main" ]
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -38,9 +41,16 @@ jobs:
           -Pandroid.injected.signing.key.alias=androiddebugkey \
           -Pandroid.injected.signing.key.password=android
 
-    # Locate and upload whichever .apk file was generated
-    - name: Upload APK Artifact
-      uses: actions/upload-artifact@v4.6.1
-      with:
-        name: app-debug-apk
-        path: "**/build/outputs/apk/**/*.apk"
+    # Locate and upload whichever .apk file was generated to a GitHub Release
+    - name: Upload APK to Release
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        APK_PATH=$(find . -path "*/build/outputs/apk/*.apk" -o -path "*/build/outputs/apk/**/*.apk" | head -n 1)
+        if [ -z "$APK_PATH" ]; then
+          echo "No APK found!"
+          exit 1
+        fi
+        gh release create "dev-build" "$APK_PATH" --title "Latest Dev Build" --notes "Automated APK build" --prerelease || \
+        gh release upload "dev-build" "$APK_PATH" --clobber
+        
