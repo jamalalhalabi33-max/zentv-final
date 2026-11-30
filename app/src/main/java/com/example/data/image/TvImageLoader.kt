@@ -349,6 +349,61 @@ class TvImageLoader private constructor(context: Context) {
         }
     }
 
+    /**
+     * Ultra-lightweight crest loader for Matches grid (no permanent filesDir storage,
+     * 160x160 decode, RGB_565 when opaque / ARGB when alpha PNG, tvsiir.co referer).
+     */
+    fun loadMatchTeamLogo(imageView: ImageView, url: String?) {
+        val cleanUrl = url?.trim()
+        if (!isSupportedImageUrl(cleanUrl)) {
+            imageView.setTag(R.id.iv_channel_logo, null)
+            imageView.dispose()
+            imageView.setImageResource(R.drawable.ic_nav_matches)
+            return
+        }
+        val validUrl = requireNotNull(cleanUrl)
+
+        val currentTag = imageView.getTag(R.id.iv_channel_logo) as? String
+        if (currentTag == validUrl && imageView.drawable != null) {
+            return
+        }
+
+        if (isRecentlyFailed(validUrl)) {
+            imageView.setTag(R.id.iv_channel_logo, null)
+            imageView.dispose()
+            imageView.setImageResource(R.drawable.ic_nav_matches)
+            return
+        }
+
+        imageView.setTag(R.id.iv_channel_logo, validUrl)
+        try {
+            imageView.load(validUrl, imageLoader) {
+                memoryCacheKey(validUrl)
+                diskCacheKey(validUrl)
+                placeholder(R.drawable.ic_nav_matches)
+                error(R.drawable.ic_nav_matches)
+                size(160, 160)
+                scale(Scale.FIT)
+                precision(Precision.INEXACT)
+                allowHardware(false)
+                allowRgb565(true)
+                crossfade(false)
+                addHeader("Referer", "https://tvsiir.co/")
+                listener(
+                    onError = { _, _ ->
+                        failedUrlTimestamps.put(validUrl, System.currentTimeMillis())
+                    },
+                    onSuccess = { _, _ ->
+                        failedUrlTimestamps.remove(validUrl)
+                    }
+                )
+            }
+        } catch (_: Throwable) {
+            failedUrlTimestamps.put(validUrl, System.currentTimeMillis())
+            imageView.setImageResource(R.drawable.ic_nav_matches)
+        }
+    }
+
     fun loadPoster(
         imageView: ImageView,
         url: String?,
@@ -572,12 +627,19 @@ class TvImageLoader private constructor(context: Context) {
         val isPng = isPngBytes(rawBytes)
         val isSvg = isSvgBytes(rawBytes)
 
+        val minDimension = if (requirePng) 48 else 1
+        val maxDimension = if (requirePng) 2048 else 8192
+
         var bytesToWrite: ByteArray? = null
         var ext = "img"
 
         if (isPng) {
-            bytesToWrite = rawBytes
-            ext = "png"
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
+            if (bounds.outWidth in minDimension..maxDimension && bounds.outHeight in minDimension..maxDimension) {
+                bytesToWrite = rawBytes
+                ext = "png"
+            }
         } else if (!requirePng && isSvg) {
             bytesToWrite = rawBytes
             ext = "img"
@@ -585,7 +647,7 @@ class TvImageLoader private constructor(context: Context) {
             // Decode raster bytes safely (JPEG / WebP / GIF / BMP) and normalize to PNG when requirePng=true
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
-            if (bounds.outWidth > 1 && bounds.outHeight > 1) {
+            if (bounds.outWidth in minDimension..maxDimension && bounds.outHeight in minDimension..maxDimension) {
                 if (requirePng) {
                     val bmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size)
                     if (bmp != null) {

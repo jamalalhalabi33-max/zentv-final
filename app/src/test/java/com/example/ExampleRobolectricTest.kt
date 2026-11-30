@@ -2133,18 +2133,13 @@ class ExampleRobolectricTest {
         val db = ZenDatabaseHelper.getInstance(context)
         val imageLoader = com.example.data.image.TvImageLoader.get(context)
 
-        // Valid 1x1 transparent PNG bytes + fake HTML page served on local HTTP server
-        val validPngBytes = byteArrayOf(
-            0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
-            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
-            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
-            0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4.toByte(),
-            0x89.toByte(), 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41,
-            0x54, 0x78, 0x9C.toByte(), 0x63, 0x00, 0x01, 0x00, 0x00,
-            0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4.toByte(), 0x00,
-            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE.toByte(),
-            0x42, 0x60, 0x82.toByte()
-        )
+        // Valid 96x96 transparent PNG bytes (within 48..2048 px) + fake HTML page served on local HTTP server
+        val validPngBytes = run {
+            val bmp = android.graphics.Bitmap.createBitmap(96, 96, android.graphics.Bitmap.Config.ARGB_8888)
+            val baos = java.io.ByteArrayOutputStream()
+            bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, baos)
+            baos.toByteArray()
+        }
         val fakeHtml = "<!DOCTYPE html><html><body>Not an image</body></html>".toByteArray(Charsets.UTF_8)
 
         val serverSocket = java.net.ServerSocket(0)
@@ -2324,4 +2319,621 @@ class ExampleRobolectricTest {
             runCatching { serverSocket.close() }
         }
     }
+
+    @Test
+    fun `AI logo batching queries 3 to 4 channels per request and parses JSON response with PNG and JPG fallbacks`() {
+        val candidates = listOf(
+            com.example.data.db.LogoEnrichmentCandidate("tbl", "1", "HBO East", "Movies", "P1"),
+            com.example.data.db.LogoEnrichmentCandidate("tbl", "2", "ESPN 2 HD", "Sports", "P1"),
+            com.example.data.db.LogoEnrichmentCandidate("tbl", "3", "CNN International", "News", "P1"),
+            com.example.data.db.LogoEnrichmentCandidate("tbl", "4", "Discovery Science", "Documentary", "P1")
+        )
+
+        // Verify JSON response with PNG and JPG/WebP fallbacks
+        val fakeJsonResponse = org.json.JSONObject().apply {
+            put(
+                "candidates",
+                org.json.JSONArray().put(
+                    org.json.JSONObject().apply {
+                        put(
+                            "content",
+                            org.json.JSONObject().apply {
+                                put(
+                                    "parts",
+                                    org.json.JSONArray().put(
+                                        org.json.JSONObject().put(
+                                            "text",
+                                            """
+                                            ```json
+                                            {
+                                              "results": [
+                                                {
+                                                  "channel": "HBO East",
+                                                  "urls": [
+                                                    "https://upload.wikimedia.org/wikipedia/commons/hbo.png",
+                                                    "https://example.com/hbo.jpg"
+                                                  ]
+                                                },
+                                                {
+                                                  "channel": "ESPN 2 HD",
+                                                  "urls": [
+                                                    "https://example.com/espn2.jpg"
+                                                  ]
+                                                },
+                                                {
+                                                  "channel": "CNN International",
+                                                  "urls": [
+                                                    "https://upload.wikimedia.org/wikipedia/commons/cnn.png"
+                                                  ]
+                                                },
+                                                {
+                                                  "channel": "Discovery Science",
+                                                  "urls": [
+                                                    "https://example.com/science.webp",
+                                                    "https://example.com/science.png"
+                                                  ]
+                                                }
+                                              ]
+                                            }
+                                            ```
+                                            """.trimIndent()
+                                        )
+                                    )
+                                )
+                            }
+                        )
+                    }
+                )
+            )
+        }
+
+        val parsed = com.example.ai.GeminiApiWebSearchLogoProvider.extractBatchCandidateUrlsFromResponse(
+            fakeJsonResponse,
+            candidates
+        )
+
+        assertEquals(4, parsed.size)
+        // HBO East has PNG first
+        assertTrue(parsed["HBO East"]!!.first().contains(".png"))
+        // ESPN 2 has clean JPG fallback
+        assertTrue(parsed["ESPN 2 HD"]!!.first().contains(".jpg"))
+        // CNN has PNG
+        assertTrue(parsed["CNN International"]!!.first().contains(".png"))
+        // Discovery Science: PNG is prioritized before WebP by orderUrlsPngFirst
+        assertTrue(parsed["Discovery Science"]!!.first().contains(".png"))
+    }
+
+    @Test
+    fun `TvImageLoader enforces 48 to 2048 px resolution and converts JPEG or WebP raster logos to PNG`() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val loader = com.example.data.image.TvImageLoader.get(context)
+
+        // 1. Valid 96x96 PNG is accepted
+        val validBmp = android.graphics.Bitmap.createBitmap(96, 96, android.graphics.Bitmap.Config.ARGB_8888)
+        val validPngStream = java.io.ByteArrayOutputStream()
+        validBmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, validPngStream)
+        val validPngBytes = validPngStream.toByteArray()
+
+        val savedPng = loader.savePermanentPngBytes(context, "https://example.com/valid96.png", validPngBytes)
+        assertNotNull("Valid 96x96 PNG should be saved", savedPng)
+        assertTrue(savedPng!!.exists() && savedPng.name.endsWith(".png"))
+
+        // 2. 1x1 tracking PNG is rejected
+        val tracking1x1Bytes = byteArrayOf(
+            0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4.toByte(),
+            0x89.toByte(), 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41,
+            0x54, 0x78, 0x9C.toByte(), 0x63, 0x00, 0x01, 0x00, 0x00,
+            0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4.toByte(), 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE.toByte(),
+            0x42, 0x60, 0x82.toByte()
+        )
+        val rejected1x1 = loader.savePermanentPngBytes(context, "https://example.com/pixel.png", tracking1x1Bytes)
+        assertNull("1x1 tracking pixel must be rejected", rejected1x1)
+
+        // 3. Valid 128x128 JPEG logo is converted and saved permanently as PNG
+        val jpegBmp = android.graphics.Bitmap.createBitmap(128, 128, android.graphics.Bitmap.Config.RGB_565)
+        val jpegStream = java.io.ByteArrayOutputStream()
+        jpegBmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, jpegStream)
+        val jpegBytes = jpegStream.toByteArray()
+
+        val savedFromJpeg = loader.savePermanentPngBytes(context, "https://example.com/logo.jpg", jpegBytes)
+        assertNotNull("JPEG logo must be converted to PNG", savedFromJpeg)
+        assertTrue(savedFromJpeg!!.exists() && savedFromJpeg.name.endsWith(".png"))
+    }
+
+    @Test
+    fun `Favorite category caching preserves previously AI-resolved logos and prioritizes current category`() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val db = ZenDatabaseHelper.getInstance(context)
+
+        val resolvedUrl = "https://images.example.com/sky_cinema.png"
+        val normSky = com.example.ai.ChannelLogoEnricher.normalizeChannelName("Sky Cinema Action")
+        db.putCachedAiLogoResult(normSky, resolvedUrl, ZenDatabaseHelper.LOGO_STATUS_RESOLVED)
+
+        val favCatId = "fav_cat_preservation_test"
+        val ch1 = com.example.data.model.Channel(
+            id = "sky_1",
+            playlistId = "p1",
+            playlistName = "Playlist 1",
+            name = "Sky Cinema Action",
+            logoUrl = null, // No provider logo!
+            groupTitle = "Cinema",
+            streamUrl = "http://stream/sky.ts"
+        )
+        val ch2 = com.example.data.model.Channel(
+            id = "sky_2",
+            playlistId = "p1",
+            playlistName = "Playlist 1",
+            name = "Unknown Channel",
+            logoUrl = null,
+            groupTitle = "Cinema",
+            streamUrl = "http://stream/unknown.ts"
+        )
+        db.saveCachedFavoriteCategoryM3uItems(favCatId, listOf(ch1, ch2))
+
+        val cachedChannels = db.getCachedFavoriteCategoryM3uChannels(favCatId)
+        val skyChannel = cachedChannels.first { it.id == "sky_1" }
+        assertEquals("Previously AI-resolved logo must be preserved upon caching category", resolvedUrl, skyChannel.logoUrl)
+
+        // getChannelsNeedingAiLogo with priorityFavCategoryId must place channels from that category first
+        val candidates = db.getChannelsNeedingAiLogo(limit = 10, priorityFavCategoryId = favCatId)
+        assertTrue(candidates.isNotEmpty())
+        assertEquals("${favCatId}::m3u::sky_2", candidates.first().rowId)
+    }
+
+    @Test
+    fun `fresh install defaults to built in player and allows explicit system default override`() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        context.getSharedPreferences("zentv_settings", android.content.Context.MODE_PRIVATE)
+            .edit()
+            .clear()
+            .commit()
+
+        val sm = com.example.data.settings.SettingsManager(context)
+        assertTrue("Fresh install must start on Built-in Player", sm.isBuiltInPlayerSelected())
+        assertEquals(com.example.data.settings.SettingsManager.PACKAGE_BUILT_IN, sm.getPreferredPlayerPackage())
+
+        val directIntent = sm.buildStreamIntent("http://example.com/movie.mp4", isVod = true, streamTitle = "Movie")
+        assertNotNull(directIntent)
+        assertEquals(com.example.player.PlayerActivity::class.java.name, directIntent?.component?.className)
+
+        val sysDefault = sm.getInstalledVideoPlayers().first { it.isSystemDefault }
+        sm.setPreferredPlayer(sysDefault)
+        assertFalse(sm.isBuiltInPlayerSelected())
+    }
+
+    @Test
+    fun `VodExoPlayerEngine uses HTTP_1_1 and fast 350ms playback start buffer`() {
+        assertTrue(com.example.player.VodExoPlayerEngine.VOD_PLAYBACK_START_BUFFER_MS <= 500)
+        assertEquals(
+            listOf(okhttp3.Protocol.HTTP_1_1),
+            com.example.player.VodExoPlayerEngine.sharedVodOkHttpClient.protocols
+        )
+    }
+
+    @Test
+    fun `MatchHtmlParser parses today matches without filters and determines LIVE NOW dynamically`() {
+        val html = """
+            <div class="AY_Match live" id="m1" data-start="2026-11-30 16:30+01:00">
+                <div class='MT_Team TM1'>
+                    <img data-src="/logos/home1.png" src="data:image/gif;base64,R0lGOD">
+                    <div class='TM_Name'>Real Madrid</div>
+                </div>
+                <div class="MT_Data"><span class='MT_Time' data-start="2026-11-30 16:30+01:00">16:30</span><div class='MT_Stat'>82'</div></div>
+                <div class='MT_Team TM2'>
+                    <img src="https://cdn.tvsiir.co/logos/away1.png">
+                    <div class='TM_Name'>Barcelona</div>
+                </div>
+                <a href="watch.php?m=101"><div class='MT_Mask'></div></a>
+            </div>
+            <div class="AY_Match not-started AY_WithJS" id="m2" data-start="2026-11-30 21:00+01:00">
+                <div class='MT_Team TM1'>
+                    <img src="//cdn.tvsiir.co/logos/home2.png">
+                    <div class='TM_Name'>Liverpool</div>
+                </div>
+                <div class="MT_Data"><span class='MT_Time' data-start="2026-11-30 21:00+01:00">21:00</span><div class='MT_Stat'>لم تبدأ بعد</div></div>
+                <div class='MT_Team TM2'>
+                    <img data-src="https://cdn.tvsiir.co/logos/away2.png">
+                    <div class='TM_Name'>Arsenal</div>
+                </div>
+                <a href="/watch/202"><div class='MT_Mask'></div></a>
+            </div>
+            <div class="AY_Match finished" id="m3" data-start="2026-11-30T14:00:00Z">
+                <div class='MT_Team TM1'>
+                    <img src="https://cdn.tvsiir.co/logos/home3.png">
+                    <div class='TM_Name'>Milan</div>
+                </div>
+                <div class="MT_Data"><span class='MT_Time'>14:00</span><span class="MT_Result"><span class="RS-goals">2</span><span>-</span><span class="RS-goals">4</span></span><div class='MT_Stat'>انتهت</div></div>
+                <div class='MT_Team TM2'>
+                    <img src="https://cdn.tvsiir.co/logos/away3.png">
+                    <div class='TM_Name'>Inter</div>
+                </div>
+                <a href="watch.php?m=303"><div class='MT_Mask'></div></a>
+            </div>
+        """.trimIndent()
+
+        val matches = com.example.data.matches.MatchHtmlParser.parseTodayMatches(html)
+        assertEquals("All 3 matches must be included without any filter", 3, matches.size)
+
+        val liveMatch = matches[0]
+        assertEquals("https://tvsiir.co/logos/home1.png", liveMatch.homeLogo)
+        assertEquals("https://cdn.tvsiir.co/logos/away1.png", liveMatch.awayLogo)
+        assertEquals("https://tvsiir.co/watch.php?m=101", liveMatch.watchUrl)
+        assertEquals("101", liveMatch.externalMatchId)
+        assertEquals(com.example.data.matches.MatchStatus.LIVE, liveMatch.status)
+        assertTrue(liveMatch.isLiveNow())
+        assertEquals("LIVE NOW", liveMatch.getDisplayStatusText())
+
+        val timedMatch = matches[1]
+        assertEquals("https://cdn.tvsiir.co/logos/home2.png", timedMatch.homeLogo)
+        assertEquals("202", timedMatch.externalMatchId)
+        assertEquals("not-started must NEVER be parsed as LIVE", com.example.data.matches.MatchStatus.NOT_STARTED, timedMatch.status)
+        val kickoff = timedMatch.startEpochMs
+        assertTrue("data-start with +01:00 offset must parse cleanly", kickoff > 0L)
+        assertFalse("Before kickoff, not-started match must NOT show LIVE NOW", timedMatch.isLiveNow(kickoff - 60_000L))
+        assertTrue("Time inside [start, start+130m) must show LIVE NOW", timedMatch.isLiveNow(kickoff + 10 * 60_000L))
+        assertEquals("LIVE NOW", timedMatch.getDisplayStatusText(nowMs = kickoff + 10 * 60_000L))
+        assertEquals(timedMatch.localTimeText, timedMatch.getDisplayStatusText(nowMs = kickoff - 60_000L))
+
+        val finishedMatch = matches[2]
+        assertEquals(com.example.data.matches.MatchStatus.FINISHED, finishedMatch.status)
+        assertEquals("2", finishedMatch.homeScore)
+        assertEquals("4", finishedMatch.awayScore)
+        assertEquals("2 - 4", finishedMatch.getFinalScoreText())
+        assertFalse(finishedMatch.isLiveNow(finishedMatch.startEpochMs + 10_000L))
+        assertEquals("2 - 4", finishedMatch.getDisplayStatusText(finishedMatch.startEpochMs + 10_000L))
+    }
+
+    @Test
+    fun `MatchStreamResolver decodes XOR config and generates signed multi-server URLs matching sirtv_co`() = kotlinx.coroutines.runBlocking {
+        val secretRaw = "s3cr3tK3y!"
+        val secretB64 = android.util.Base64.encodeToString(secretRaw.toByteArray(Charsets.UTF_8), android.util.Base64.NO_WRAP)
+        val key = "k9f2m7x1"
+        val configJson = """
+            {
+              "activeDomains": ["https://cdn1.example.com/"],
+              "cfDomains": ["https://cf.example.com/"],
+              "cfPools": {
+                "cfw1": ["https://d123abc.cloudfront.net"]
+              },
+              "tabs": [
+                {"name": "Server 1 [flag:ma]", "mobile_path": "kooora/tw/255645956f21", "path": "kooora/tw/255645956f21"},
+                {"name": "Server 2", "path": "kooora/tvv/6f86bdcs01"},
+                {"name": "Backup CF", "path": "cf/ch2.m3u8"},
+                {"name": "Pool CF", "path": "cfw1/abc123"},
+                {"name": "Direct Stream", "path": "https://origin.example.net/live/feed.m3u8"}
+              ]
+            }
+        """.trimIndent()
+        val rawBytes = configJson.toByteArray(Charsets.UTF_8)
+        val xored = ByteArray(rawBytes.size) { idx ->
+            (rawBytes[idx].toInt() xor key[idx % key.length].code).toByte()
+        }
+        val obfB64 = android.util.Base64.encodeToString(xored, android.util.Base64.NO_WRAP)
+
+        val watchHtml = """
+            <script>
+            var PLAYER_HOST = "player.example.com";
+            var pid = "99999";
+            location.replace('https://' + PLAYER_HOST + '/hard/abc' + pid + '.html?match=' + encodeURIComponent(m));
+            </script>
+        """.trimIndent()
+        val wrapperHtml = """
+            <script>
+            var __playerSrc = 'https://embed.example.com/p.php?id=' + encodeURIComponent(m) + '&src=1';
+            </script>
+        """.trimIndent()
+        val playerHtml = """
+            <script>
+            var _0x = '$obfB64';
+            var k = '$key';
+            var _e = '$secretB64';
+            </script>
+        """.trimIndent()
+
+        val result = com.example.data.matches.MatchStreamResolver.resolve(
+            watchUrl = "https://tvsiir.co/watch.php?m=555",
+            externalMatchId = ""
+        ) { url, _ ->
+            when {
+                url.contains("tvsiir.co") -> watchHtml
+                url.contains("player.example.com") -> wrapperHtml
+                url.contains("embed.example.com") -> playerHtml
+                else -> ""
+            }
+        }
+
+        assertNull(result.errorMessage)
+        assertEquals(5, result.servers.size)
+
+        assertEquals("Server 1", result.servers[0].name)
+        assertTrue(
+            "tw/ must rewrite to kooora/<id>_hlv, got: ${result.servers[0].streamUrl}",
+            result.servers[0].streamUrl.startsWith("https://cdn1.example.com/kooora/255645956f21_hlv?ts=")
+        )
+        assertTrue(result.servers[0].streamUrl.contains("&token="))
+        assertEquals("https://embed.example.com/", result.servers[0].referer)
+        assertEquals("https://embed.example.com", result.servers[0].origin)
+
+        assertEquals("Server 2", result.servers[1].name)
+        assertTrue(
+            "tvv/ must rewrite to kooora/<id>_tvv, got: ${result.servers[1].streamUrl}",
+            result.servers[1].streamUrl.startsWith("https://cdn1.example.com/kooora/6f86bdcs01_tvv?ts=")
+        )
+
+        assertEquals("Backup CF", result.servers[2].name)
+        assertTrue(
+            "cf/ must rewrite to kooora/<id> on cfDomains, got: ${result.servers[2].streamUrl}",
+            result.servers[2].streamUrl.startsWith("https://cf.example.com/kooora/ch2?ts=")
+        )
+
+        assertEquals("Pool CF", result.servers[3].name)
+        assertTrue(
+            "cfw1/ must resolve via cfPools['cfw1'] and sign cloudfront URL, got: ${result.servers[3].streamUrl}",
+            result.servers[3].streamUrl.startsWith("https://d123abc.cloudfront.net/kooora/abc123?ts=")
+        )
+
+        assertEquals("Direct Stream", result.servers[4].name)
+        assertEquals("https://origin.example.net/live/feed.m3u8", result.servers[4].streamUrl)
+    }
+
+    @Test
+    fun `MatchesAdapter tints cards by state, shows final score when ended, hides LIVE NOW sign, and disables click for non-live`() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val now = System.currentTimeMillis()
+        val liveMatch = com.example.data.matches.SportMatch(
+            id = "m_ui_live",
+            externalMatchId = "123",
+            homeName = "HiddenHomeTeamName",
+            awayName = "HiddenAwayTeamName",
+            homeLogo = "https://tvsiir.co/home.png",
+            awayLogo = "https://tvsiir.co/away.png",
+            rawTimeText = "20:00",
+            startEpochMs = now - 60_000L,
+            localTimeText = "08:00 PM",
+            status = com.example.data.matches.MatchStatus.LIVE,
+            watchUrl = "https://tvsiir.co/watch.php?m=123"
+        )
+        val upcomingMatch = com.example.data.matches.SportMatch(
+            id = "m_ui_upcoming",
+            externalMatchId = "124",
+            homeName = "HiddenUpcomingHome",
+            awayName = "HiddenUpcomingAway",
+            homeLogo = "https://tvsiir.co/home2.png",
+            awayLogo = "https://tvsiir.co/away2.png",
+            rawTimeText = "22:00",
+            startEpochMs = now + 3_600_000L,
+            localTimeText = "10:00 PM",
+            status = com.example.data.matches.MatchStatus.NOT_STARTED,
+            watchUrl = "https://tvsiir.co/watch.php?m=124"
+        )
+        val endedMatch = com.example.data.matches.SportMatch(
+            id = "m_ui_ended",
+            externalMatchId = "125",
+            homeName = "HiddenEndedHome",
+            awayName = "HiddenEndedAway",
+            homeLogo = "https://tvsiir.co/home3.png",
+            awayLogo = "https://tvsiir.co/away3.png",
+            homeScore = "2",
+            awayScore = "1",
+            rawTimeText = "16:00",
+            startEpochMs = now - 10_800_000L,
+            localTimeText = "04:00 PM",
+            status = com.example.data.matches.MatchStatus.FINISHED,
+            watchUrl = "https://tvsiir.co/watch.php?m=125"
+        )
+
+        val clickedIds = ArrayList<String>()
+        val adapter = com.example.ui.adapter.MatchesAdapter { m, _ -> clickedIds.add(m.id) }
+        adapter.submitList(listOf(liveMatch, upcomingMatch, endedMatch))
+
+        val rv = androidx.recyclerview.widget.RecyclerView(context).apply {
+            layoutManager = androidx.recyclerview.widget.GridLayoutManager(context, 2)
+            this.adapter = adapter
+            measure(
+                android.view.View.MeasureSpec.makeMeasureSpec(1280, android.view.View.MeasureSpec.EXACTLY),
+                android.view.View.MeasureSpec.makeMeasureSpec(1000, android.view.View.MeasureSpec.EXACTLY)
+            )
+            layout(0, 0, 1280, 1000)
+        }
+
+        // 1. Live match: NO LIVE NOW sign, bold VS, clickable
+        val liveHolder = rv.findViewHolderForAdapterPosition(0)!!
+        val liveStatusTv = liveHolder.itemView.findViewById<android.widget.TextView>(R.id.tv_match_status)
+        val liveVsTv = liveHolder.itemView.findViewById<android.widget.TextView>(R.id.tv_match_vs)
+        assertEquals(android.view.View.GONE, liveStatusTv.visibility)
+        assertEquals("VS", liveVsTv.text.toString())
+        assertTrue("Live match card must be clickable", liveHolder.itemView.isClickable)
+        liveHolder.itemView.performClick()
+        assertEquals(listOf("m_ui_live"), clickedIds)
+
+        // Verify zero TextViews inside the card display any team name or LIVE NOW
+        val allTextViews = ArrayList<android.widget.TextView>()
+        fun collectTextViews(v: android.view.View) {
+            if (v is android.widget.TextView) allTextViews.add(v)
+            if (v is android.view.ViewGroup) {
+                for (i in 0 until v.childCount) collectTextViews(v.getChildAt(i))
+            }
+        }
+        collectTextViews(liveHolder.itemView)
+        assertTrue(allTextViews.none {
+            it.text.contains("HiddenHomeTeamName") ||
+                it.text.contains("HiddenAwayTeamName") ||
+                it.text.contains("LIVE NOW")
+        })
+
+        // 2. Upcoming match: kickoff time visible, NOT clickable
+        val upcomingHolder = rv.findViewHolderForAdapterPosition(1)!!
+        val upStatusTv = upcomingHolder.itemView.findViewById<android.widget.TextView>(R.id.tv_match_status)
+        val upVsTv = upcomingHolder.itemView.findViewById<android.widget.TextView>(R.id.tv_match_vs)
+        assertEquals("VS", upVsTv.text.toString())
+        assertEquals(android.view.View.VISIBLE, upStatusTv.visibility)
+        assertEquals("10:00 PM", upStatusTv.text.toString())
+        assertFalse("Upcoming match card must NOT be clickable", upcomingHolder.itemView.isClickable)
+        upcomingHolder.itemView.performClick()
+        assertEquals(listOf("m_ui_live"), clickedIds)
+
+        // 3. Ended match: final score shown cleanly & less darkened than dimmed logos/FT, NOT clickable
+        val endedHolder = rv.findViewHolderForAdapterPosition(2)!!
+        val endStatusTv = endedHolder.itemView.findViewById<android.widget.TextView>(R.id.tv_match_status)
+        val endScoreTv = endedHolder.itemView.findViewById<android.widget.TextView>(R.id.tv_match_vs)
+        val endHomeIv = endedHolder.itemView.findViewById<android.widget.ImageView>(R.id.iv_match_home_logo)
+        val endAwayIv = endedHolder.itemView.findViewById<android.widget.ImageView>(R.id.iv_match_away_logo)
+        val liveHomeIv = liveHolder.itemView.findViewById<android.widget.ImageView>(R.id.iv_match_home_logo)
+        assertEquals("2 - 1", endScoreTv.text.toString())
+        assertEquals("FT", endStatusTv.text.toString())
+        assertTrue("Ended logos should be significantly dimmed", endHomeIv.alpha <= 0.55f && endAwayIv.alpha <= 0.55f)
+        assertNotNull("Ended logos should apply dimming color filter", endHomeIv.colorFilter)
+        assertNull("Live logos should have no dimming color filter", liveHomeIv.colorFilter)
+        assertTrue("Final score should remain less darkened than logos", endScoreTv.alpha > endHomeIv.alpha && endScoreTv.alpha < 1.0f)
+        assertFalse("Ended match card must NOT be clickable", endedHolder.itemView.isClickable)
+        endedHolder.itemView.performClick()
+        assertEquals(listOf("m_ui_live"), clickedIds)
+
+        // 4. Refresh via submitMatches: upcoming match that crossed kickoff flips to live & clickable even with identical model fields
+        val kickoffSoonMatch = upcomingMatch.copy(startEpochMs = System.currentTimeMillis() + 90L)
+        var initialCommitted = false
+        adapter.submitMatches(listOf(liveMatch, kickoffSoonMatch, endedMatch)) {
+            initialCommitted = true
+        }
+        var waitTicks = 0
+        while (!initialCommitted && waitTicks < 100) {
+            Thread.sleep(15)
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+            waitTicks++
+        }
+        assertTrue(initialCommitted)
+        rv.measure(
+            android.view.View.MeasureSpec.makeMeasureSpec(1280, android.view.View.MeasureSpec.EXACTLY),
+            android.view.View.MeasureSpec.makeMeasureSpec(1000, android.view.View.MeasureSpec.EXACTLY)
+        )
+        rv.layout(0, 0, 1280, 1000)
+        assertFalse("Pre-kickoff match must still not be clickable", rv.findViewHolderForAdapterPosition(1)!!.itemView.isClickable)
+
+        Thread.sleep(120)
+        var refreshCommitted = false
+        adapter.submitMatches(listOf(liveMatch, kickoffSoonMatch, endedMatch)) {
+            refreshCommitted = true
+        }
+        waitTicks = 0
+        while (!refreshCommitted && waitTicks < 100) {
+            Thread.sleep(15)
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+            waitTicks++
+        }
+        assertTrue(refreshCommitted)
+        rv.measure(
+            android.view.View.MeasureSpec.makeMeasureSpec(1280, android.view.View.MeasureSpec.EXACTLY),
+            android.view.View.MeasureSpec.makeMeasureSpec(1000, android.view.View.MeasureSpec.EXACTLY)
+        )
+        rv.layout(0, 0, 1280, 1000)
+        val flippedHolder = rv.findViewHolderForAdapterPosition(1)!!
+        assertTrue("Newly live match must become clickable after refresh", flippedHolder.itemView.isClickable)
+        flippedHolder.itemView.performClick()
+        assertEquals(listOf("m_ui_live", "m_ui_upcoming"), clickedIds)
+    }
+
+    @Test
+    fun `PlayerActivity in Live Match mode shows top-left back and available servers only, zero buffer UI, clean D-pad, and Back kills player`() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val launchIntent = android.content.Intent(context, com.example.player.PlayerActivity::class.java).apply {
+            putExtra(com.example.player.PlayerActivity.EXTRA_IS_MATCH, true)
+            putExtra(com.example.player.PlayerActivity.EXTRA_MATCH_WATCH_URL, "https://tvsiir.co/watch.php?m=77")
+            putExtra(com.example.player.PlayerActivity.EXTRA_MATCH_EXTERNAL_ID, "77")
+            putExtra(com.example.player.PlayerActivity.EXTRA_TITLE, "Team A VS Team B")
+        }
+
+        val activity = org.robolectric.Robolectric.buildActivity(com.example.player.PlayerActivity::class.java, launchIntent)
+            .create()
+            .start()
+            .resume()
+            .get()
+
+        val uiController = activity.getMatchUiController()
+        assertNotNull("MatchPlayerUiController must be active in match playback mode", uiController)
+        assertNull("VOD controller must not be used for live matches", activity.getVodUiController())
+
+        // Verify pause/rewind/forward views do not exist in match controller overlay
+        assertNull(activity.findViewById<android.view.View>(R.id.btn_vod_play_pause))
+        assertNull(activity.findViewById<android.view.View>(R.id.btn_vod_rew))
+        assertNull(activity.findViewById<android.view.View>(R.id.btn_vod_ffwd))
+        assertNull(activity.findViewById<android.view.View>(R.id.vod_time_bar))
+
+        // Verify zero title / LIVE NOW / connecting popup / buffer progress bar in match HUD
+        val overlay = activity.findViewById<android.view.View>(R.id.match_controller_overlay)
+        val overlayTexts = ArrayList<android.widget.TextView>()
+        val overlayProgressBars = ArrayList<android.widget.ProgressBar>()
+        fun inspectOverlay(v: android.view.View) {
+            if (v is android.widget.TextView) overlayTexts.add(v)
+            if (v is android.widget.ProgressBar) overlayProgressBars.add(v)
+            if (v is android.view.ViewGroup) {
+                for (i in 0 until v.childCount) inspectOverlay(v.getChildAt(i))
+            }
+        }
+        inspectOverlay(overlay)
+        assertTrue(overlayProgressBars.isEmpty())
+        assertTrue(overlayTexts.none {
+            it.text.contains("Team A") ||
+                it.text.contains("LIVE NOW") ||
+                it.text.contains("Connecting") ||
+                it.text.contains("Servers")
+        })
+
+        val s1 = com.example.data.matches.MatchServer("Main HD", "https://cdn.example.com/1.m3u8", emptyList(), "https://embed.example.com/", "https://embed.example.com")
+        val s2 = com.example.data.matches.MatchServer("Backup FHD", "https://cdn.example.com/2.m3u8", emptyList(), "https://embed.example.com/", "https://embed.example.com")
+
+        // 1 server -> 1 pill
+        uiController!!.setServers(listOf(s1), 0)
+        val container = activity.findViewById<android.widget.LinearLayout>(R.id.ll_match_servers_container)
+        val btnBack = activity.findViewById<android.view.View>(R.id.btn_match_back)
+        assertEquals(1, container.childCount)
+        assertEquals(container.getChildAt(0).id, btnBack.nextFocusRightId)
+        assertEquals(R.id.btn_match_back, container.getChildAt(0).nextFocusLeftId)
+
+        // 2 servers -> 2 pills with seamless horizontal D-pad focus chain
+        uiController.setServers(listOf(s1, s2), 0)
+        assertEquals(2, container.childCount)
+        assertTrue(container.getChildAt(0).isSelected)
+        assertFalse(container.getChildAt(1).isSelected)
+        assertEquals(container.getChildAt(1).id, container.getChildAt(0).nextFocusRightId)
+        assertEquals(container.getChildAt(0).id, container.getChildAt(1).nextFocusLeftId)
+
+        // Clicking 2nd server pill switches active server seamlessly
+        container.getChildAt(1).performClick()
+        assertEquals(1, uiController.getActiveServerIndex())
+        assertTrue(container.getChildAt(1).isSelected)
+
+        // Pause / rewind / fast-forward media keys must be consumed cleanly
+        assertTrue(uiController.handleKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_MEDIA_PAUSE)))
+        assertTrue(uiController.handleKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)))
+        assertTrue(uiController.handleKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_MEDIA_FAST_FORWARD)))
+        assertTrue(uiController.handleKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_MEDIA_REWIND)))
+
+        // Pressing Back immediately kills match player and finishes activity
+        uiController.handleKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_BACK))
+        assertNull("Match engine must be released immediately on Back", activity.getMatchEngine())
+        assertTrue("Activity must finish immediately on Back", activity.isFinishing)
+    }
+
+    @Test
+    fun `MainActivity exposes Matches sidebar button and 2-column Matches RecyclerView`() {
+        val activity = org.robolectric.Robolectric.buildActivity(MainActivity::class.java)
+            .create()
+            .start()
+            .resume()
+            .get()
+
+        val navMatches = activity.findViewById<android.view.View>(R.id.nav_tab_matches)
+        val rvMatches = activity.findViewById<androidx.recyclerview.widget.RecyclerView>(R.id.rv_matches)
+        assertNotNull(navMatches)
+        assertNotNull(rvMatches)
+        val lm = rvMatches.layoutManager as? androidx.recyclerview.widget.GridLayoutManager
+        assertNotNull(lm)
+        assertEquals("Matches grid must always have 2 matches per row", 2, lm!!.spanCount)
+    }
 }
+
+

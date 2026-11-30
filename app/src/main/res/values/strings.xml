@@ -4,7 +4,17 @@
     <string name="nav_playlists">Channels</string>
     <string name="nav_favorites">Favorites</string>
     <string name="nav_stalker">Stalker</string>
+    <string name="nav_matches">Matches</string>
     <string name="nav_settings">Players</string>
+    <string name="match_vs">VS</string>
+    <string name="match_live_now">LIVE NOW</string>
+    <string name="match_ft">FT</string>
+    <string name="match_servers">Servers</string>
+    <string name="match_empty">No matches scheduled for today</string>
+    <string name="match_error_load">Could not load today\'s matches</string>
+    <string name="match_resolving">Connecting to live stream…</string>
+    <string name="match_live_title">Live Match</string>
+    <string name="match_refresh">Refresh</string>
     <string name="action_add_playlist">Add</string>
     <string name="action_add_portal">Add Portal</string>
     <string name="stalker_section_live">Live TV</string>

@@ -60,6 +60,10 @@ object FocusUtils {
         view.setOnTouchListener { v, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    if (!v.isClickable) {
+                        pressedScaled = false
+                        return@setOnTouchListener false
+                    }
                     val parentRv = v.parent as? RecyclerView
                     if (parentRv != null && parentRv.scrollState != RecyclerView.SCROLL_STATE_IDLE) {
                         pressedScaled = false

@@ -47,6 +47,8 @@ import com.example.ai.configureAppCheck
 import com.example.data.db.ChannelPagingSource
 import com.example.data.db.ZenDatabaseHelper
 import com.example.data.image.TvImageLoader
+import com.example.data.matches.MatchRepository
+import com.example.data.matches.SportMatch
 import com.example.data.model.CategorySummary
 import com.example.data.model.Channel
 import com.example.data.model.FavoriteCategory
@@ -55,10 +57,12 @@ import com.example.data.settings.SettingsManager
 import com.example.data.stalker.StalkerFavorite
 import com.example.data.stalker.StalkerItemKind
 import com.example.data.stalker.StalkerPortalClient
+import com.example.player.PlayerActivity
 import com.example.ui.adapter.CategoryAdapter
 import com.example.ui.adapter.ChannelAdapter
 import com.example.ui.adapter.FavoriteListItem
 import com.example.ui.adapter.FavoritesAdapter
+import com.example.ui.adapter.MatchesAdapter
 import com.example.ui.adapter.PagedChannelAdapter
 import com.example.ui.adapter.PlayerAdapter
 import com.example.ui.adapter.PlaylistAdapter
@@ -107,14 +111,17 @@ class MainActivity : FragmentActivity() {
     private lateinit var navTabPlaylists: LinearLayout
     private lateinit var navTabFavorites: LinearLayout
     private lateinit var navTabStalker: LinearLayout
+    private lateinit var navTabMatches: LinearLayout
     private lateinit var navTabSettings: LinearLayout
     private lateinit var ivNavPlaylists: ImageView
     private lateinit var ivNavFavorites: ImageView
     private lateinit var ivNavStalker: ImageView
+    private lateinit var ivNavMatches: ImageView
     private lateinit var ivNavSettings: ImageView
     private lateinit var tvNavPlaylists: TextView
     private lateinit var tvNavFavorites: TextView
     private lateinit var tvNavStalker: TextView
+    private lateinit var tvNavMatches: TextView
     private lateinit var tvNavSettings: TextView
     private lateinit var btnAddPlaylist: Button
 
@@ -129,6 +136,7 @@ class MainActivity : FragmentActivity() {
     private lateinit var tvMainTitle: TextView
     private lateinit var tvBreadcrumbBadge: TextView
     private lateinit var btnAddStalkerPortal: Button
+    private lateinit var btnRefreshMatches: LinearLayout
     private lateinit var progressLoading: ProgressBar
 
     // Playlists Panel UI
@@ -151,6 +159,11 @@ class MainActivity : FragmentActivity() {
     private lateinit var rvStalker: RecyclerView
     private lateinit var stalkerController: StalkerController
 
+    // Matches Panel UI
+    private lateinit var layoutMatchesEmpty: View
+    private lateinit var tvMatchesEmpty: TextView
+    private lateinit var rvMatches: RecyclerView
+
     // Settings Panel UI
     private lateinit var rvPlayers: RecyclerView
 
@@ -160,10 +173,11 @@ class MainActivity : FragmentActivity() {
     private lateinit var channelAdapter: PagedChannelAdapter
     private lateinit var cachedCategoryAdapter: ChannelAdapter
     private lateinit var favoritesAdapter: FavoritesAdapter
+    private lateinit var matchesAdapter: MatchesAdapter
     private lateinit var playerAdapter: PlayerAdapter
 
     // State tracking
-    private var currentTab = 1 // 0 = Channels, 1 = Favorites (default), 2 = Stalker, 3 = Players
+    private var currentTab = 1 // 0 = Channels, 1 = Favorites (default), 2 = Stalker, 3 = Players, 4 = Matches
     private var browseLevel = 0 // 0 = Playlists, 1 = Categories, 2 = Channels
     private var activePlaylist: Playlist? = null
     private var activeCategory: String? = null
@@ -173,6 +187,7 @@ class MainActivity : FragmentActivity() {
     private var searchJob: Job? = null
     private var pagingJob: Job? = null
     private var countJob: Job? = null
+    private var matchesLoadJob: Job? = null
     private val inFlightCategoryFavKeys = HashSet<String>()
     private val m3uCategoryCacheJobs = HashMap<String, Job>()
 
@@ -185,6 +200,8 @@ class MainActivity : FragmentActivity() {
     private var lastPlayedChannelOrder: Long = 0L
     private var lastPlayedInFavorites = false
     private var lastPlayedInStalker = false
+    private var lastPlayedInMatches = false
+    private var lastPlayedMatchPos = RecyclerView.NO_POSITION
     private var lastPlayedStalkerPos = RecyclerView.NO_POSITION
     private var lastPlayedStalkerId: String? = null
     private var pendingChannelFocusPos = RecyclerView.NO_POSITION
@@ -262,6 +279,7 @@ class MainActivity : FragmentActivity() {
 
     override fun onPause() {
         super.onPause()
+        cancelMatchesWork()
         if (!isFinishing) {
             ZenTvApplication.hasActiveNavigationSession = true
         }
@@ -269,6 +287,7 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun onDestroy() {
+        cancelMatchesWork()
         if (isFinishing) {
             ZenTvApplication.hasActiveNavigationSession = false
         }
@@ -296,6 +315,7 @@ class MainActivity : FragmentActivity() {
 
     override fun onStop() {
         super.onStop()
+        cancelMatchesWork()
         if (awaitingPlayerReturn) {
             // Release Favorites image cache & DB scratch buffers safely without mutating active RecyclerView pools
             TvImageLoader.get(this).releaseForPlayback()
@@ -340,6 +360,8 @@ class MainActivity : FragmentActivity() {
         outState.putLong(KEY_CHANNEL_ORDER, lastPlayedChannelOrder)
         outState.putBoolean(KEY_IN_FAV_TAB, lastPlayedInFavorites)
         outState.putBoolean(KEY_IN_STALKER_TAB, lastPlayedInStalker)
+        outState.putBoolean(KEY_IN_MATCHES_TAB, lastPlayedInMatches)
+        outState.putInt(KEY_MATCH_POS, lastPlayedMatchPos)
         outState.putInt(KEY_STALKER_POS, lastPlayedStalkerPos)
         outState.putString(KEY_STALKER_ID, lastPlayedStalkerId)
         val stalkerState = if (::stalkerController.isInitialized) {
@@ -363,6 +385,8 @@ class MainActivity : FragmentActivity() {
         private const val KEY_CHANNEL_ORDER = "nav_channel_order"
         private const val KEY_IN_FAV_TAB = "nav_in_fav_tab"
         private const val KEY_IN_STALKER_TAB = "nav_in_stalker_tab"
+        private const val KEY_IN_MATCHES_TAB = "nav_in_matches_tab"
+        private const val KEY_MATCH_POS = "nav_match_pos"
         private const val KEY_STALKER_POS = "nav_stalker_pos"
         private const val KEY_STALKER_ID = "nav_stalker_id"
         private const val KEY_STALKER_STATE = "nav_stalker_state"
@@ -429,6 +453,7 @@ class MainActivity : FragmentActivity() {
             Triple(navTabPlaylists, ivNavPlaylists, tvNavPlaylists),
             Triple(navTabFavorites, ivNavFavorites, tvNavFavorites),
             Triple(navTabStalker, ivNavStalker, tvNavStalker),
+            Triple(navTabMatches, ivNavMatches, tvNavMatches),
             Triple(navTabSettings, ivNavSettings, tvNavSettings)
         )
 
@@ -514,6 +539,17 @@ class MainActivity : FragmentActivity() {
                 0
             )
             btnAddStalkerPortal.textSize = if (compactTopBar) 11f else 12f
+            (btnRefreshMatches.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+                lp.height = dpToPx(48f)
+                lp.marginStart = dpToPx(8f)
+                btnRefreshMatches.layoutParams = lp
+            }
+            btnRefreshMatches.setPadding(
+                dpToPx(if (compactTopBar) 10f else 12f),
+                0,
+                dpToPx(if (compactTopBar) 10f else 14f),
+                0
+            )
             (btnPlaylistBack.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
                 lp.height = if (compactTopBar) dpToPx(30f) else dpToPx(34f)
                 lp.marginEnd = dpToPx(if (compactTopBar) 8f else 12f)
@@ -610,6 +646,12 @@ class MainActivity : FragmentActivity() {
             }
             btnAddStalkerPortal.setPadding(dpToPx(14f), 0, dpToPx(14f), 0)
             btnAddStalkerPortal.textSize = 12f
+            (btnRefreshMatches.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+                lp.height = dpToPx(48f)
+                lp.marginStart = dpToPx(10f)
+                btnRefreshMatches.layoutParams = lp
+            }
+            btnRefreshMatches.setPadding(dpToPx(12f), 0, dpToPx(14f), 0)
             (btnPlaylistBack.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
                 lp.height = dpToPx(34f)
                 lp.marginEnd = dpToPx(12f)
@@ -665,14 +707,17 @@ class MainActivity : FragmentActivity() {
         navTabPlaylists = findViewById(R.id.nav_tab_playlists)
         navTabFavorites = findViewById(R.id.nav_tab_favorites)
         navTabStalker = findViewById(R.id.nav_tab_stalker)
+        navTabMatches = findViewById(R.id.nav_tab_matches)
         navTabSettings = findViewById(R.id.nav_tab_settings)
         ivNavPlaylists = findViewById(R.id.iv_nav_playlists)
         ivNavFavorites = findViewById(R.id.iv_nav_favorites)
         ivNavStalker = findViewById(R.id.iv_nav_stalker)
+        ivNavMatches = findViewById(R.id.iv_nav_matches)
         ivNavSettings = findViewById(R.id.iv_nav_settings)
         tvNavPlaylists = findViewById(R.id.tv_nav_playlists)
         tvNavFavorites = findViewById(R.id.tv_nav_favorites)
         tvNavStalker = findViewById(R.id.tv_nav_stalker)
+        tvNavMatches = findViewById(R.id.tv_nav_matches)
         tvNavSettings = findViewById(R.id.tv_nav_settings)
         btnAddPlaylist = findViewById(R.id.btn_add_playlist)
 
@@ -688,6 +733,7 @@ class MainActivity : FragmentActivity() {
         tvMainTitle = findViewById(R.id.tv_main_title)
         tvBreadcrumbBadge = findViewById(R.id.tv_breadcrumb_badge)
         btnAddStalkerPortal = findViewById(R.id.btn_add_stalker_portal)
+        btnRefreshMatches = findViewById(R.id.btn_refresh_matches)
         progressLoading = findViewById(R.id.progress_loading)
 
         layoutPlaylistEmpty = findViewById(R.id.layout_playlist_empty)
@@ -706,6 +752,10 @@ class MainActivity : FragmentActivity() {
         layoutStalkerEmpty = findViewById(R.id.layout_stalker_empty)
         btnEmptyAddStalkerPortal = findViewById(R.id.btn_empty_add_stalker_portal)
         rvStalker = findViewById(R.id.rv_stalker)
+
+        layoutMatchesEmpty = findViewById(R.id.layout_matches_empty)
+        tvMatchesEmpty = findViewById(R.id.tv_matches_empty)
+        rvMatches = findViewById(R.id.rv_matches)
 
         rvPlayers = findViewById(R.id.rv_players)
 
@@ -793,6 +843,19 @@ class MainActivity : FragmentActivity() {
         rvPlayers.setHasFixedSize(false)
         rvPlayers.itemAnimator = null
 
+        // Strict 2 matches per row grid tuned for zero-lag scrolling on low-RAM armv7a TVs & phones
+        rvMatches.layoutManager = TvGridLayoutManager(this, 2, sidebarProvider)
+        rvMatches.setHasFixedSize(true)
+        rvMatches.setItemViewCacheSize(4)
+        rvMatches.recycledViewPool.setMaxRecycledViews(0, 10)
+        rvMatches.itemAnimator = null
+        rvMatches.addOnScrollListener(object : RecyclerView.OnScrollListener() {
+            override fun onScrollStateChanged(recyclerView: RecyclerView, newState: Int) {
+                TvImageLoader.get(this@MainActivity)
+                    .setPreloadsPaused(newState == RecyclerView.SCROLL_STATE_SETTLING)
+            }
+        })
+
         stalkerController = StalkerController(
             activity = this,
             db = db,
@@ -820,6 +883,7 @@ class MainActivity : FragmentActivity() {
                 navTabPlaylists.isSelected = false
                 navTabFavorites.isSelected = true
                 navTabStalker.isSelected = false
+                navTabMatches.isSelected = false
                 navTabSettings.isSelected = false
                 updateContentTopBar()
             },
@@ -838,6 +902,8 @@ class MainActivity : FragmentActivity() {
         FocusUtils.applyPressFeedback(navTabFavorites)
         FocusUtils.applyFocusHighlight(navTabStalker, scale = 1.0f)
         FocusUtils.applyPressFeedback(navTabStalker)
+        FocusUtils.applyFocusHighlight(navTabMatches, scale = 1.0f)
+        FocusUtils.applyPressFeedback(navTabMatches)
         FocusUtils.applyFocusHighlight(navTabSettings, scale = 1.0f)
         FocusUtils.applyPressFeedback(navTabSettings)
 
@@ -847,6 +913,8 @@ class MainActivity : FragmentActivity() {
         FocusUtils.applyPressFeedback(btnPlaylistBack)
         FocusUtils.applyFocusHighlight(btnAddStalkerPortal, scale = 1.0f)
         FocusUtils.applyPressFeedback(btnAddStalkerPortal)
+        FocusUtils.applyFocusHighlight(btnRefreshMatches, scale = 1.0f)
+        FocusUtils.applyPressFeedback(btnRefreshMatches)
 
         FocusUtils.applyFocusHighlight(btnEmptyAddPlaylist, scale = 1.0f)
         FocusUtils.applyPressFeedback(btnEmptyAddPlaylist)
@@ -861,6 +929,9 @@ class MainActivity : FragmentActivity() {
         }
         btnEmptyAddStalkerPortal.setOnClickListener {
             stalkerController.showAddPortalDialog()
+        }
+        btnRefreshMatches.setOnClickListener {
+            loadTodayMatches(focusGrid = false)
         }
     }
 
@@ -959,6 +1030,11 @@ class MainActivity : FragmentActivity() {
         )
         rvFavorites.adapter = favoritesAdapter
 
+        matchesAdapter = MatchesAdapter { match, position ->
+            playMatch(match, position)
+        }
+        rvMatches.adapter = matchesAdapter
+
         playerAdapter = PlayerAdapter(
             onPlayerSelected = { selectedPlayer ->
                 settingsManager.setPreferredPlayer(selectedPlayer)
@@ -1018,6 +1094,10 @@ class MainActivity : FragmentActivity() {
                 selectTab(2)
             }
         }
+        navTabMatches.setOnClickListener {
+            returnToFavoritesOnBack = false
+            selectTab(4)
+        }
         navTabSettings.setOnClickListener {
             returnToFavoritesOnBack = false
             selectTab(3)
@@ -1035,6 +1115,7 @@ class MainActivity : FragmentActivity() {
         navTabPlaylists.setOnKeyListener(navKeyHandler)
         navTabFavorites.setOnKeyListener(navKeyHandler)
         navTabStalker.setOnKeyListener(navKeyHandler)
+        navTabMatches.setOnKeyListener(navKeyHandler)
         navTabSettings.setOnKeyListener(navKeyHandler)
         btnAddPlaylist.setOnKeyListener(navKeyHandler)
 
@@ -1128,6 +1209,7 @@ class MainActivity : FragmentActivity() {
             currentTab == 1 -> navTabFavorites
             currentTab == 2 && stalkerController.returnToFavoritesOnBack -> navTabFavorites
             currentTab == 2 -> navTabStalker
+            currentTab == 4 -> navTabMatches
             else -> navTabSettings
         }
     }
@@ -1152,6 +1234,9 @@ class MainActivity : FragmentActivity() {
         val searchFocused = etSearchQuery.hasFocus() || etSearchQuery.isCursorVisible
         if (currentTab == 2) {
             stalkerController.handleSearch(currentSearchQuery, focusGrid = !searchFocused)
+            return
+        }
+        if (currentTab != 0 && currentSearchQuery.isEmpty()) {
             return
         }
         if (currentTab != 0) {
@@ -1221,6 +1306,13 @@ class MainActivity : FragmentActivity() {
                     rvPlayers.requestFocus()
                 }
             }
+            4 -> {
+                if (rvMatches.visibility == View.VISIBLE && matchesAdapter.itemCount > 0) {
+                    rvMatches.requestFocus()
+                } else if (btnRefreshMatches.visibility == View.VISIBLE) {
+                    btnRefreshMatches.requestFocus()
+                }
+            }
         }
     }
 
@@ -1260,6 +1352,7 @@ class MainActivity : FragmentActivity() {
                 val inSidebar = focused == navTabPlaylists ||
                     focused == navTabFavorites ||
                     focused == navTabStalker ||
+                    focused == navTabMatches ||
                     focused == navTabSettings ||
                     focused == btnAddPlaylist ||
                     focused == etSearchQuery ||
@@ -1282,7 +1375,20 @@ class MainActivity : FragmentActivity() {
         })
     }
 
+    private fun cancelMatchesWork() {
+        matchesLoadJob?.cancel()
+        matchesLoadJob = null
+    }
+
     private fun selectTab(index: Int, focusTarget: Boolean = true) {
+        val wasInMatches = currentTab == 4
+        if (index != 4) {
+            cancelMatchesWork()
+            if (wasInMatches) {
+                progressLoading.visibility = View.GONE
+            }
+        }
+
         currentTab = index
         contentFlipper.displayedChild = index
 
@@ -1290,6 +1396,7 @@ class MainActivity : FragmentActivity() {
         navTabFavorites.isSelected = (index == 1)
         navTabStalker.isSelected = (index == 2)
         navTabSettings.isSelected = (index == 3)
+        navTabMatches.isSelected = (index == 4)
 
         when (index) {
             0 -> {
@@ -1309,6 +1416,7 @@ class MainActivity : FragmentActivity() {
                 }
             }
             3 -> loadSettings(focusGrid = focusTarget)
+            4 -> loadTodayMatches(focusGrid = focusTarget)
         }
     }
 
@@ -1402,10 +1510,24 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun openCategory(categoryName: String, knownCount: Int? = null) {
+        val playlist = activePlaylist
+        val isAll = categoryName == getString(R.string.category_all)
+        val favCat = if (playlist != null) {
+            db.getFavoriteCategories().find {
+                it.playlistId == playlist.id &&
+                    ((it.isAllChannels && isAll) || (!it.isAllChannels && it.categoryName == categoryName))
+            }
+        } else null
+
+        if (favCat != null) {
+            openFavoriteCategory(favCat)
+            return
+        }
+
         showingCachedFavoriteCategory = null
         returnToFavoritesOnBack = false
         browseLevel = 2
-        activeCategory = if (categoryName == getString(R.string.category_all)) null else categoryName
+        activeCategory = if (isAll) null else categoryName
         if (rvChannels.adapter !== channelAdapter) {
             rvChannels.adapter = channelAdapter
         }
@@ -1550,6 +1672,14 @@ class MainActivity : FragmentActivity() {
             btnAddStalkerPortal.nextFocusDownId = downTargetId
             btnAddStalkerPortal.nextFocusLeftId = R.id.nav_tab_stalker
         }
+        val showRefreshMatchesTop = currentTab == 4
+        btnRefreshMatches.visibility = if (showRefreshMatchesTop) View.VISIBLE else View.GONE
+        if (showRefreshMatchesTop) {
+            val hasMatches = rvMatches.visibility == View.VISIBLE && matchesAdapter.itemCount > 0
+            btnRefreshMatches.nextFocusDownId = if (hasMatches) R.id.rv_matches else R.id.btn_refresh_matches
+            btnRefreshMatches.nextFocusLeftId = R.id.nav_tab_matches
+            btnRefreshMatches.nextFocusUpId = R.id.btn_refresh_matches
+        }
         when (currentTab) {
             0 -> {
                 when (browseLevel) {
@@ -1601,6 +1731,11 @@ class MainActivity : FragmentActivity() {
             }
             3 -> {
                 tvMainTitle.text = getString(R.string.settings_player_title)
+                btnPlaylistBack.visibility = View.GONE
+                tvBreadcrumbBadge.visibility = View.GONE
+            }
+            4 -> {
+                tvMainTitle.text = getString(R.string.nav_matches)
                 btnPlaylistBack.visibility = View.GONE
                 tvBreadcrumbBadge.visibility = View.GONE
             }
@@ -1833,22 +1968,12 @@ class MainActivity : FragmentActivity() {
                 )
                 if (channels.isNotEmpty()) {
                     db.saveCachedFavoriteCategoryM3uItems(favCatId, channels)
-                    val loader = TvImageLoader.get(this@MainActivity)
-                    val sem = Semaphore(4)
-                    channels.mapNotNull { it.logoUrl?.trim()?.takeIf { u -> u.isNotEmpty() } }
-                        .distinct()
-                        .map { logoUrl ->
-                            async {
-                                sem.withPermit {
-                                    runCatching {
-                                        loader.cacheFavoriteLogoPermanently(this@MainActivity, logoUrl)
-                                    }
-                                }
-                            }
-                        }
-                        .awaitAll()
                 }
-                ChannelLogoEnricher.enqueueMissingLogos(this@MainActivity, lifecycleScope) {
+                ChannelLogoEnricher.enqueueMissingLogos(
+                    context = this@MainActivity,
+                    scope = lifecycleScope,
+                    priorityFavCategoryId = favCatId
+                ) {
                     refreshUiAfterLogoEnrichment()
                 }
             } catch (e: CancellationException) {
@@ -2056,6 +2181,7 @@ class MainActivity : FragmentActivity() {
             navTabPlaylists.isSelected = false
             navTabFavorites.isSelected = true
             navTabStalker.isSelected = false
+            navTabMatches.isSelected = false
             navTabSettings.isSelected = false
 
             activePlaylist = playlist ?: Playlist(
@@ -2073,23 +2199,28 @@ class MainActivity : FragmentActivity() {
             rvChannels.visibility = View.VISIBLE
             layoutPlaylistEmpty.visibility = View.GONE
 
-            if (hasCached) {
-                showingCachedFavoriteCategory = favCat
-                updateContentTopBar()
-                displayCachedM3uFavoriteCategory(favCat, focusGrid = true)
-                ChannelLogoEnricher.enqueueMissingLogos(this@MainActivity, lifecycleScope) {
-                    refreshUiAfterLogoEnrichment()
+            if (!hasCached) {
+                withContext(Dispatchers.IO) {
+                    val channels = db.playlistCache.getChannelsWithLogos(
+                        playlistId = favCat.playlistId,
+                        category = if (favCat.isAllChannels) null else favCat.categoryName,
+                        limit = 2000
+                    )
+                    if (channels.isNotEmpty()) {
+                        db.saveCachedFavoriteCategoryM3uItems(favCat.id, channels)
+                    }
                 }
-            } else {
-                showingCachedFavoriteCategory = null
-                updateContentTopBar()
-                val expectedCount = if (favCat.isAllChannels) (playlist?.channelCount ?: favCat.channelCount) else favCat.channelCount
-                loadChannelsForActiveSelection(focusGrid = true, knownTotalCount = expectedCount)
-                cacheM3uFavoriteCategoryInBackground(
-                    favCatId = favCat.id,
-                    playlistId = favCat.playlistId,
-                    categoryName = if (favCat.isAllChannels) null else favCat.categoryName
-                )
+            }
+
+            showingCachedFavoriteCategory = favCat
+            updateContentTopBar()
+            displayCachedM3uFavoriteCategory(favCat, focusGrid = true)
+            ChannelLogoEnricher.enqueueMissingLogos(
+                context = this@MainActivity,
+                scope = lifecycleScope,
+                priorityFavCategoryId = favCat.id
+            ) {
+                refreshUiAfterLogoEnrichment()
             }
         }
     }
@@ -2213,6 +2344,97 @@ class MainActivity : FragmentActivity() {
     }
 
     // ==========================================
+    // TODAY'S MATCHES TAB (REFRESH ON ENTER ONLY, ZERO BACKGROUND WORK)
+    // ==========================================
+    private fun loadTodayMatches(
+        focusGrid: Boolean = true,
+        restorePosition: Int = RecyclerView.NO_POSITION
+    ) {
+        updateContentTopBar()
+        cancelMatchesWork()
+        progressLoading.visibility = View.VISIBLE
+
+        matchesLoadJob = lifecycleScope.launch {
+            try {
+                val result = MatchRepository.fetchTodayMatches()
+                if (currentTab != 4 || isFinishing || isDestroyed) return@launch
+                progressLoading.visibility = View.GONE
+
+                result.onSuccess { list ->
+                    if (list.isEmpty()) {
+                        tvMatchesEmpty.text = getString(R.string.match_empty)
+                        layoutMatchesEmpty.visibility = View.VISIBLE
+                        rvMatches.visibility = View.GONE
+                        matchesAdapter.submitMatches(emptyList()) {
+                            if (currentTab == 4) updateContentTopBar()
+                        }
+                    } else {
+                        layoutMatchesEmpty.visibility = View.GONE
+                        rvMatches.visibility = View.VISIBLE
+                        matchesAdapter.submitMatches(list) {
+                            if (currentTab == 4 && !isFinishing && !isDestroyed && rvMatches.isAttachedToWindow) {
+                                updateContentTopBar()
+                                if (restorePosition in list.indices) {
+                                    scrollToPositionAndFocus(rvMatches, restorePosition)
+                                } else if (focusGrid) {
+                                    rvMatches.scrollToPosition(0)
+                                    rvMatches.requestFocus()
+                                }
+                            }
+                        }
+                    }
+                }.onFailure {
+                    if (matchesAdapter.itemCount == 0) {
+                        tvMatchesEmpty.text = getString(R.string.match_error_load)
+                        layoutMatchesEmpty.visibility = View.VISIBLE
+                        rvMatches.visibility = View.GONE
+                        updateContentTopBar()
+                    } else {
+                        Toast.makeText(
+                            this@MainActivity,
+                            getString(R.string.match_error_load),
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } finally {
+                if (currentTab == 4) {
+                    progressLoading.visibility = View.GONE
+                }
+            }
+        }
+    }
+
+    private fun playMatch(match: SportMatch, position: Int) {
+        lastPlayedInMatches = true
+        lastPlayedInFavorites = false
+        lastPlayedInStalker = false
+        lastPlayedMatchPos = position
+        awaitingPlayerReturn = true
+        persistNavigationState(awaitingPlayer = true)
+
+        val title = listOf(match.homeName, match.awayName)
+            .filter { it.isNotBlank() }
+            .joinToString(" ${getString(R.string.match_vs)} ")
+            .ifBlank { getString(R.string.match_live_title) }
+
+        try {
+            PlayerActivity.launchMatch(
+                context = this,
+                watchUrl = match.watchUrl,
+                externalMatchId = match.externalMatchId,
+                title = title
+            )
+        } catch (_: Exception) {
+            awaitingPlayerReturn = false
+            navPrefs.edit().putBoolean(KEY_AWAITING_PLAYER_RETURN, false).apply()
+            Toast.makeText(this, R.string.error_playback, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    // ==========================================
     // SETTINGS TAB
     // ==========================================
     private fun loadSettings(focusGrid: Boolean = true) {
@@ -2322,6 +2544,8 @@ class MainActivity : FragmentActivity() {
             .putLong(KEY_CHANNEL_ORDER, lastPlayedChannelOrder)
             .putBoolean(KEY_IN_FAV_TAB, lastPlayedInFavorites)
             .putBoolean(KEY_IN_STALKER_TAB, lastPlayedInStalker)
+            .putBoolean(KEY_IN_MATCHES_TAB, lastPlayedInMatches)
+            .putInt(KEY_MATCH_POS, lastPlayedMatchPos)
             .putInt(KEY_STALKER_POS, lastPlayedStalkerPos)
             .putString(KEY_STALKER_ID, lastPlayedStalkerId)
             .putString(KEY_STALKER_STATE, stalkerState)
@@ -2347,6 +2571,10 @@ class MainActivity : FragmentActivity() {
             ?: navPrefs.getBoolean(KEY_IN_FAV_TAB, false)
         val inStalkerTab = savedInstanceState?.getBoolean(KEY_IN_STALKER_TAB, false)
             ?: navPrefs.getBoolean(KEY_IN_STALKER_TAB, false)
+        val inMatchesTab = savedInstanceState?.getBoolean(KEY_IN_MATCHES_TAB, false)
+            ?: navPrefs.getBoolean(KEY_IN_MATCHES_TAB, false)
+        val matchPos = savedInstanceState?.getInt(KEY_MATCH_POS, RecyclerView.NO_POSITION)
+            ?: navPrefs.getInt(KEY_MATCH_POS, RecyclerView.NO_POSITION)
         val stalkerPos = savedInstanceState?.getInt(KEY_STALKER_POS, RecyclerView.NO_POSITION)
             ?: navPrefs.getInt(KEY_STALKER_POS, RecyclerView.NO_POSITION)
         val stalkerId = savedInstanceState?.getString(KEY_STALKER_ID)
@@ -2363,6 +2591,8 @@ class MainActivity : FragmentActivity() {
         lastPlayedChannelOrder = channelOrder
         lastPlayedInFavorites = inFavTab
         lastPlayedInStalker = inStalkerTab
+        lastPlayedInMatches = inMatchesTab
+        lastPlayedMatchPos = matchPos
         lastPlayedStalkerPos = stalkerPos
         lastPlayedStalkerId = stalkerId
         returnToFavoritesOnBack = returnFav
@@ -2380,6 +2610,7 @@ class MainActivity : FragmentActivity() {
             navTabPlaylists.isSelected = false
             navTabFavorites.isSelected = true
             navTabStalker.isSelected = false
+            navTabMatches.isSelected = false
             navTabSettings.isSelected = false
             val restoreId = stalkerId ?: channelId
             loadFavorites(focusGrid = true, restorePosition = channelPos, restoreChannelId = restoreId)
@@ -2395,6 +2626,7 @@ class MainActivity : FragmentActivity() {
             navTabPlaylists.isSelected = false
             navTabFavorites.isSelected = stalkerReturnToFav
             navTabStalker.isSelected = !stalkerReturnToFav
+            navTabMatches.isSelected = false
             navTabSettings.isSelected = false
             stalkerController.restoreStateFromJson(
                 jsonText = stalkerStateJson,
@@ -2410,12 +2642,25 @@ class MainActivity : FragmentActivity() {
             return
         }
 
+        if (tab == 4) {
+            currentTab = 4
+            contentFlipper.displayedChild = 4
+            navTabPlaylists.isSelected = false
+            navTabFavorites.isSelected = false
+            navTabStalker.isSelected = false
+            navTabMatches.isSelected = true
+            navTabSettings.isSelected = false
+            loadTodayMatches(focusGrid = true, restorePosition = matchPos)
+            return
+        }
+
         // tab == 0: restore playlist / category / channels view cleanly at exact keyset page
         currentTab = 0
         contentFlipper.displayedChild = 0
         navTabPlaylists.isSelected = !returnFav
         navTabFavorites.isSelected = returnFav
         navTabStalker.isSelected = false
+        navTabMatches.isSelected = false
         navTabSettings.isSelected = false
 
         if (level == 0 || playlistId.isNullOrBlank()) {
@@ -2452,7 +2697,9 @@ class MainActivity : FragmentActivity() {
 
     private fun restoreLastPlayedFocus() {
         val targetId = lastPlayedChannelId
-        if (lastPlayedInStalker && currentTab == 2 && rvStalker.visibility == View.VISIBLE) {
+        if (lastPlayedInMatches && currentTab == 4) {
+            loadTodayMatches(focusGrid = true, restorePosition = lastPlayedMatchPos)
+        } else if (lastPlayedInStalker && currentTab == 2 && rvStalker.visibility == View.VISIBLE) {
             stalkerController.restoreFocus(lastPlayedStalkerPos, lastPlayedStalkerId)
         } else if (lastPlayedInFavorites && currentTab == 1 && rvFavorites.visibility == View.VISIBLE) {
             val stkId = lastPlayedStalkerId
@@ -2572,6 +2819,9 @@ class MainActivity : FragmentActivity() {
             }
             if (::stalkerController.isInitialized) {
                 stalkerController.clearPoolOnTrim(level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN || currentTab != 2)
+            }
+            if (::rvMatches.isInitialized && (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN || currentTab != 4)) {
+                rvMatches.recycledViewPool.clear()
             }
         }
     }

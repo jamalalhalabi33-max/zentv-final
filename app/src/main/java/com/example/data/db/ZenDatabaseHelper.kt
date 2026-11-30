@@ -1120,6 +1120,18 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
         itemId: String
     ): String = "stk::${portalId}::${mediaType.name}::${itemKind.name}::$itemId"
 
+    fun isStalkerFavorite(
+        portalId: String,
+        mediaType: StalkerMediaType,
+        itemKind: StalkerItemKind,
+        itemId: String
+    ): Boolean {
+        val favId = buildStalkerFavoriteId(portalId, mediaType, itemKind, itemId)
+        val db = readableDatabase
+        val c = db.rawQuery("SELECT 1 FROM $TABLE_STALKER_FAVORITES WHERE id = ? LIMIT 1", arrayOf(favId))
+        return c.use { it.moveToFirst() }
+    }
+
     fun toggleStalkerFavorite(
         portal: StalkerPortal,
         mediaType: StalkerMediaType,
@@ -1314,6 +1326,17 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
                 for ((idx, ch) in channels.withIndex()) {
                     val cleanLogo = ch.logoUrl?.trim()?.takeIf { it.isNotEmpty() }
                     val order = if (ch.sortOrder > 0L) ch.sortOrder else (idx + 1L)
+                    val (finalLogo, hasProv, status) = if (cleanLogo != null) {
+                        Triple(cleanLogo, 1L, LOGO_STATUS_RESOLVED.toLong())
+                    } else {
+                        val norm = com.example.ai.ChannelLogoEnricher.normalizeChannelName(ch.name)
+                        val cached = getCachedAiLogoResult(norm)
+                        if (cached != null && cached.status == LOGO_STATUS_RESOLVED && !cached.resolvedLogoUrl.isNullOrBlank()) {
+                            Triple(cached.resolvedLogoUrl, 0L, LOGO_STATUS_RESOLVED.toLong())
+                        } else {
+                            Triple(null, 0L, LOGO_STATUS_UNCHECKED.toLong())
+                        }
+                    }
                     stmt.clearBindings()
                     stmt.bindString(1, "${favCategoryId}::m3u::${ch.id}")
                     stmt.bindString(2, favCategoryId)
@@ -1322,9 +1345,9 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
                     stmt.bindString(5, ch.id)
                     stmt.bindLong(6, order)
                     stmt.bindString(7, ch.name)
-                    if (cleanLogo != null) stmt.bindString(8, cleanLogo) else stmt.bindNull(8)
-                    stmt.bindLong(9, if (cleanLogo != null) 1L else 0L)
-                    stmt.bindLong(10, if (cleanLogo != null) LOGO_STATUS_RESOLVED.toLong() else LOGO_STATUS_UNCHECKED.toLong())
+                    if (finalLogo != null) stmt.bindString(8, finalLogo) else stmt.bindNull(8)
+                    stmt.bindLong(9, hasProv)
+                    stmt.bindLong(10, status)
                     stmt.bindString(11, ch.groupTitle)
                     stmt.bindString(12, ch.streamUrl)
                     stmt.bindLong(13, now)
@@ -1415,6 +1438,17 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
             try {
                 for ((idx, item) in items.withIndex()) {
                     val cleanLogo = item.logoUrl?.trim()?.takeIf { it.isNotEmpty() }
+                    val (finalLogo, hasProv, status) = if (cleanLogo != null) {
+                        Triple(cleanLogo, 1L, LOGO_STATUS_RESOLVED.toLong())
+                    } else {
+                        val norm = com.example.ai.ChannelLogoEnricher.normalizeChannelName(item.name)
+                        val cached = getCachedAiLogoResult(norm)
+                        if (cached != null && cached.status == LOGO_STATUS_RESOLVED && !cached.resolvedLogoUrl.isNullOrBlank()) {
+                            Triple(cached.resolvedLogoUrl, 0L, LOGO_STATUS_RESOLVED.toLong())
+                        } else {
+                            Triple(null, 0L, LOGO_STATUS_UNCHECKED.toLong())
+                        }
+                    }
                     val seriesArr = org.json.JSONArray()
                     item.seriesNumbers.forEach { seriesArr.put(it) }
                     stmt.clearBindings()
@@ -1429,9 +1463,9 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
                     stmt.bindString(9, item.movieId)
                     stmt.bindLong(10, idx + 1L)
                     stmt.bindString(11, item.name)
-                    if (cleanLogo != null) stmt.bindString(12, cleanLogo) else stmt.bindNull(12)
-                    stmt.bindLong(13, if (cleanLogo != null) 1L else 0L)
-                    stmt.bindLong(14, if (cleanLogo != null) LOGO_STATUS_RESOLVED.toLong() else LOGO_STATUS_UNCHECKED.toLong())
+                    if (finalLogo != null) stmt.bindString(12, finalLogo) else stmt.bindNull(12)
+                    stmt.bindLong(13, hasProv)
+                    stmt.bindLong(14, status)
                     stmt.bindString(15, item.categoryId)
                     stmt.bindString(16, item.cmd)
                     stmt.bindString(17, item.parentCmd)
@@ -1537,37 +1571,71 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
     /**
      * Returns strictly those cached favorite channels (or channels inside cached favorite categories)
      * that have NO provider logo AND have never had an AI lookup resolved or attempted.
+     * When [priorityFavCategoryId] is supplied, channels inside that category are placed first.
      */
-    fun getChannelsNeedingAiLogo(limit: Int = 200): List<LogoEnrichmentCandidate> {
+    fun getChannelsNeedingAiLogo(
+        limit: Int = 200,
+        priorityFavCategoryId: String? = null
+    ): List<LogoEnrichmentCandidate> {
         val out = ArrayList<LogoEnrichmentCandidate>()
         val db = readableDatabase
 
-        // 1. Direct M3U favorite channels missing logo
-        db.query(
-            TABLE_FAVORITE_CHANNELS,
-            arrayOf(COL_C_ID, COL_C_NAME, COL_C_GROUP_TITLE, COL_C_PLAYLIST_NAME),
-            "($COL_C_LOGO_URL IS NULL OR TRIM($COL_C_LOGO_URL) = '') AND has_provider_logo = 0 AND ai_logo_status = 0",
-            null,
-            null,
-            null,
-            "$COL_C_CREATED_AT DESC",
-            limit.toString()
-        ).use { c ->
-            while (c.moveToNext()) {
-                out.add(
-                    LogoEnrichmentCandidate(
-                        sourceTable = TABLE_FAVORITE_CHANNELS,
-                        rowId = c.getString(0),
-                        channelName = c.getString(1),
-                        categoryTitle = c.getString(2),
-                        portalOrPlaylistName = c.getString(3)
+        // 0. If a priority favorite category ID is specified (e.g. user currently opened this category),
+        // query its missing-logo channels FIRST so they appear at the very front of the AI batch queue!
+        if (!priorityFavCategoryId.isNullOrBlank()) {
+            db.query(
+                TABLE_CACHED_FAV_CAT_ITEMS,
+                arrayOf("id", "name", "group_title", "portal_or_playlist_name"),
+                "fav_category_id = ? AND item_kind = 'CHANNEL' AND (logo_url IS NULL OR TRIM(logo_url) = '') AND has_provider_logo = 0 AND ai_logo_status = 0",
+                arrayOf(priorityFavCategoryId),
+                null,
+                null,
+                "sort_order ASC",
+                limit.toString()
+            ).use { c ->
+                while (c.moveToNext()) {
+                    out.add(
+                        LogoEnrichmentCandidate(
+                            sourceTable = TABLE_CACHED_FAV_CAT_ITEMS,
+                            rowId = c.getString(0),
+                            channelName = c.getString(1),
+                            categoryTitle = c.getString(2),
+                            portalOrPlaylistName = c.getString(3)
+                        )
                     )
-                )
+                }
             }
         }
 
         val remaining1 = (limit - out.size).coerceAtLeast(0)
         if (remaining1 > 0) {
+            // 1. Direct M3U favorite channels missing logo
+            db.query(
+                TABLE_FAVORITE_CHANNELS,
+                arrayOf(COL_C_ID, COL_C_NAME, COL_C_GROUP_TITLE, COL_C_PLAYLIST_NAME),
+                "($COL_C_LOGO_URL IS NULL OR TRIM($COL_C_LOGO_URL) = '') AND has_provider_logo = 0 AND ai_logo_status = 0",
+                null,
+                null,
+                null,
+                "$COL_C_CREATED_AT DESC",
+                remaining1.toString()
+            ).use { c ->
+                while (c.moveToNext()) {
+                    out.add(
+                        LogoEnrichmentCandidate(
+                            sourceTable = TABLE_FAVORITE_CHANNELS,
+                            rowId = c.getString(0),
+                            channelName = c.getString(1),
+                            categoryTitle = c.getString(2),
+                            portalOrPlaylistName = c.getString(3)
+                        )
+                    )
+                }
+            }
+        }
+
+        val remaining2 = (limit - out.size).coerceAtLeast(0)
+        if (remaining2 > 0) {
             // 2. Direct Stalker favorite Live TV channels missing logo
             db.query(
                 TABLE_STALKER_FAVORITES,
@@ -1577,7 +1645,7 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
                 null,
                 null,
                 "created_at DESC",
-                remaining1.toString()
+                remaining2.toString()
             ).use { c ->
                 while (c.moveToNext()) {
                     out.add(
@@ -1593,18 +1661,24 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
             }
         }
 
-        val remaining2 = (limit - out.size).coerceAtLeast(0)
-        if (remaining2 > 0) {
+        val remaining3 = (limit - out.size).coerceAtLeast(0)
+        if (remaining3 > 0) {
             // 3. Channels cached inside favorited categories missing logo
+            val selection = if (!priorityFavCategoryId.isNullOrBlank()) {
+                "fav_category_id != ? AND item_kind = 'CHANNEL' AND (logo_url IS NULL OR TRIM(logo_url) = '') AND has_provider_logo = 0 AND ai_logo_status = 0"
+            } else {
+                "item_kind = 'CHANNEL' AND (logo_url IS NULL OR TRIM(logo_url) = '') AND has_provider_logo = 0 AND ai_logo_status = 0"
+            }
+            val args = if (!priorityFavCategoryId.isNullOrBlank()) arrayOf(priorityFavCategoryId) else null
             db.query(
                 TABLE_CACHED_FAV_CAT_ITEMS,
                 arrayOf("id", "name", "group_title", "portal_or_playlist_name"),
-                "item_kind = 'CHANNEL' AND (logo_url IS NULL OR TRIM(logo_url) = '') AND has_provider_logo = 0 AND ai_logo_status = 0",
-                null,
+                selection,
+                args,
                 null,
                 null,
                 "sort_order ASC",
-                remaining2.toString()
+                remaining3.toString()
             ).use { c ->
                 while (c.moveToNext()) {
                     out.add(

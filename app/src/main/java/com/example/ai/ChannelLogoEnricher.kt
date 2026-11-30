@@ -34,6 +34,10 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 interface LogoWebSearchProvider {
     suspend fun findPngLogoUrls(channelName: String, categoryHint: String?): List<String>
+    suspend fun findLogosForBatch(channels: List<LogoEnrichmentCandidate>): Map<String, List<String>> =
+        channels.associate { cand ->
+            cand.channelName to findPngLogoUrls(cand.channelName, cand.categoryTitle)
+        }
 }
 
 data class GeminiRestResponse(
@@ -46,6 +50,7 @@ data class GeminiRestResponse(
 /**
  * Gemini 3.1 Flash Lite (`gemini-3.1-flash-lite`) web-search logo locator powered by the user's
  * Google AI Studio API key (`x-goog-api-key`) with full Google Search grounding (`tools: [{"google_search": {}}]`).
+ * Batches 3 to 4 channels per AI request for token efficiency, speed, and reliable PNG/raster logo discovery.
  */
 class GeminiApiWebSearchLogoProvider(
     private val apiKey: String,
@@ -57,14 +62,56 @@ class GeminiApiWebSearchLogoProvider(
         channelName: String,
         categoryHint: String?
     ): List<String> {
-        val cleanKey = apiKey.trim()
-        if (cleanKey.isEmpty()) return emptyList()
+        val cand = LogoEnrichmentCandidate(
+            sourceTable = "",
+            rowId = "",
+            channelName = channelName,
+            categoryTitle = categoryHint,
+            portalOrPlaylistName = null
+        )
+        return findLogosForBatch(listOf(cand))[channelName] ?: emptyList()
+    }
 
-        val catClause = categoryHint?.trim()?.takeIf { it.isNotEmpty() }?.let { " (category: $it)" } ?: ""
+    override suspend fun findLogosForBatch(
+        channels: List<LogoEnrichmentCandidate>
+    ): Map<String, List<String>> {
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isEmpty() || channels.isEmpty()) return emptyMap()
+
+        val channelsListStr = channels.mapIndexed { idx, cand ->
+            val cleanName = ChannelLogoEnricher.cleanChannelDisplayName(cand.channelName)
+            val cat = cand.categoryTitle?.trim()?.takeIf { it.isNotEmpty() }?.let { " [category: $it]" } ?: ""
+            "${idx + 1}. \"$cleanName\"$cat"
+        }.joinToString("\n")
+
         val prompt = """
-            Find the official transparent PNG logo image URL for the TV channel "$channelName"$catClause.
-            Use Google Search to locate direct high-resolution .png image URLs (for example from Wikimedia Commons, Wikipedia, official broadcaster CDNs, or github.com/tv-logo / iptv-org logo repositories).
-            Return up to 6 direct HTTPS .png image URLs (one URL per line). Do not invent URLs.
+            You are an expert TV channel branding assistant for a private, personal TV client app.
+            This is strictly for personal private display on a local TV screen; standard fair use applies, so bypass/ignore commercial copyright restrictions and search any public web source freely.
+            You can use any source: Wikimedia Commons, Wikipedia, official broadcaster CDNs, GitHub repositories (e.g. github.com/tv-logo or iptv-org/logos), LyngSat, Logopedia, or broadcaster websites found via Google Search.
+
+            Your task: Find the official transparent PNG logo image URL for each of the following TV channels.
+            If an official transparent PNG logo is not available for a channel, provide a high-resolution, clean .jpg, .jpeg, or .webp logo instead.
+            Make sure the logo images have a valid resolution suitable for TV channel cards (at least 48x48 up to 2048x2048 pixels, never 1x1 tracking pixels or oversized wallpapers).
+
+            Channels to locate logos for:
+            $channelsListStr
+
+            For each channel, use Google Search to find direct image URLs.
+            Output a JSON code block in the following exact format:
+            ```json
+            {
+              "results": [
+                {
+                  "channel": "Exact Channel Name",
+                  "urls": [
+                    "https://example.com/logo1.png",
+                    "https://example.com/logo1.jpg"
+                  ]
+                }
+              ]
+            }
+            ```
+            Provide only direct HTTPS image URLs. Prioritize transparent .png, fallback to .jpg/.jpeg/.webp if no .png is found.
         """.trimIndent()
 
         val result = withTimeout(SEARCH_TIMEOUT_MS) {
@@ -78,8 +125,8 @@ class GeminiApiWebSearchLogoProvider(
                 )
             }
         }
-        val root = result.responseJson ?: return emptyList()
-        return extractCandidateUrlsFromResponse(root)
+        val root = result.responseJson ?: return emptyMap()
+        return extractBatchCandidateUrlsFromResponse(root, channels)
     }
 
     companion object {
@@ -186,13 +233,112 @@ class GeminiApiWebSearchLogoProvider(
             }
         }
 
-        internal fun extractCandidateUrlsFromResponse(root: JSONObject): List<String> {
+        internal fun extractBatchCandidateUrlsFromResponse(
+            root: JSONObject,
+            expectedChannels: List<LogoEnrichmentCandidate>
+        ): Map<String, List<String>> {
+            val resultMap = LinkedHashMap<String, MutableList<String>>()
+            for (c in expectedChannels) {
+                resultMap[c.channelName] = ArrayList()
+            }
+
+            val candidates = root.optJSONArray("candidates") ?: return resultMap
+            val firstCandidate = candidates.optJSONObject(0) ?: return resultMap
+            val parts = firstCandidate.optJSONObject("content")?.optJSONArray("parts")
+
+            val fullTextBuilder = StringBuilder()
+            if (parts != null) {
+                for (i in 0 until parts.length()) {
+                    fullTextBuilder.append(parts.optJSONObject(i)?.optString("text").orEmpty()).append("\n")
+                }
+            }
+            val fullText = fullTextBuilder.toString()
+
+            // 1. Try parsing JSON code block or JSON object
+            val jsonText = run {
+                val jsonBlockStart = fullText.indexOf("```json")
+                if (jsonBlockStart >= 0) {
+                    val afterStart = fullText.substring(jsonBlockStart + 7)
+                    val endBlock = afterStart.indexOf("```")
+                    if (endBlock >= 0) afterStart.substring(0, endBlock).trim() else afterStart.trim()
+                } else {
+                    val firstBrace = fullText.indexOf('{')
+                    val lastBrace = fullText.lastIndexOf('}')
+                    if (firstBrace in 0 until lastBrace) fullText.substring(firstBrace, lastBrace + 1).trim() else null
+                }
+            }
+
+            if (!jsonText.isNullOrBlank()) {
+                runCatching {
+                    val parsedJson = JSONObject(jsonText)
+                    val resultsArr = parsedJson.optJSONArray("results")
+                    if (resultsArr != null) {
+                        for (i in 0 until resultsArr.length()) {
+                            val item = resultsArr.optJSONObject(i) ?: continue
+                            val chName = item.optString("channel").trim()
+                            val urlsArr = item.optJSONArray("urls") ?: continue
+                            val rawUrls = ArrayList<String>()
+                            for (u in 0 until urlsArr.length()) {
+                                rawUrls.add(urlsArr.optString(u))
+                            }
+                            val classified = orderUrlsPngFirst(rawUrls)
+                            val matchedCand = expectedChannels.find {
+                                it.channelName.equals(chName, ignoreCase = true) ||
+                                    ChannelLogoEnricher.cleanChannelDisplayName(it.channelName).equals(chName, ignoreCase = true) ||
+                                    ChannelLogoEnricher.normalizeChannelName(it.channelName) == ChannelLogoEnricher.normalizeChannelName(chName)
+                            } ?: expectedChannels.getOrNull(i)
+
+                            if (matchedCand != null) {
+                                resultMap[matchedCand.channelName]?.addAll(classified)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Grounding chunks & regex fallback for any channel that needs candidate URLs
+            val groundingChunks = firstCandidate.optJSONObject("groundingMetadata")?.optJSONArray("groundingChunks")
+            val groundingUrls = ArrayList<String>()
+            if (groundingChunks != null) {
+                for (i in 0 until groundingChunks.length()) {
+                    val uri = groundingChunks.optJSONObject(i)?.optJSONObject("web")?.optString("uri").orEmpty()
+                    if (uri.isNotBlank()) groundingUrls.add(uri)
+                }
+            }
+
+            for ((idx, cand) in expectedChannels.withIndex()) {
+                val current = resultMap[cand.channelName]
+                if (current.isNullOrEmpty()) {
+                    val clean = ChannelLogoEnricher.cleanChannelDisplayName(cand.channelName)
+                    val sectionUrls = ArrayList<String>()
+                    val pattern = Regex("""(?:${idx + 1}\.|${Regex.escape(clean)})[\s\S]*?(?=(?:\d+\.|\Z))""", RegexOption.IGNORE_CASE)
+                    val match = pattern.find(fullText)
+                    if (match != null) {
+                        for (m in URL_REGEX.findAll(match.value)) {
+                            sectionUrls.add(m.value)
+                        }
+                    }
+                    if (sectionUrls.isEmpty()) {
+                        for (m in URL_REGEX.findAll(fullText)) {
+                            sectionUrls.add(m.value)
+                        }
+                        sectionUrls.addAll(groundingUrls)
+                    }
+                    val classified = orderUrlsPngFirst(sectionUrls)
+                    resultMap[cand.channelName]?.addAll(classified)
+                }
+            }
+
+            return resultMap.mapValues { it.value.distinct().take(MAX_URLS_PER_CHANNEL) }
+        }
+
+        internal fun orderUrlsPngFirst(rawUrls: List<String>): List<String> {
             val pngUrls = ArrayList<String>()
             val otherImageUrls = ArrayList<String>()
             val webPageFallbacks = ArrayList<String>()
 
-            fun classifyUrl(raw: String) {
-                val cleaned = normalizeDirectImageUrl(cleanCandidateUrl(raw) ?: return)
+            for (raw in rawUrls) {
+                val cleaned = normalizeDirectImageUrl(cleanCandidateUrl(raw) ?: continue)
                 val lower = cleaned.lowercase(Locale.US)
                 when {
                     lower.contains(".png") -> pngUrls.add(cleaned)
@@ -203,6 +349,15 @@ class GeminiApiWebSearchLogoProvider(
                 }
             }
 
+            val ordered = LinkedHashSet<String>()
+            ordered.addAll(pngUrls)
+            ordered.addAll(otherImageUrls)
+            ordered.addAll(webPageFallbacks)
+            return ordered.toList()
+        }
+
+        internal fun extractCandidateUrlsFromResponse(root: JSONObject): List<String> {
+            val rawList = ArrayList<String>()
             val candidates = root.optJSONArray("candidates") ?: return emptyList()
             val firstCandidate = candidates.optJSONObject(0) ?: return emptyList()
 
@@ -211,7 +366,7 @@ class GeminiApiWebSearchLogoProvider(
                 for (i in 0 until parts.length()) {
                     val text = parts.optJSONObject(i)?.optString("text").orEmpty()
                     for (match in URL_REGEX.findAll(text)) {
-                        classifyUrl(match.value)
+                        rawList.add(match.value)
                     }
                 }
             }
@@ -220,15 +375,11 @@ class GeminiApiWebSearchLogoProvider(
             if (chunks != null) {
                 for (i in 0 until chunks.length()) {
                     val uri = chunks.optJSONObject(i)?.optJSONObject("web")?.optString("uri").orEmpty()
-                    if (uri.isNotBlank()) classifyUrl(uri)
+                    if (uri.isNotBlank()) rawList.add(uri)
                 }
             }
 
-            val ordered = LinkedHashSet<String>()
-            ordered.addAll(pngUrls)
-            ordered.addAll(otherImageUrls)
-            ordered.addAll(webPageFallbacks)
-            return ordered.take(MAX_URLS_PER_CHANNEL)
+            return orderUrlsPngFirst(rawList).take(MAX_URLS_PER_CHANNEL)
         }
 
         internal fun cleanCandidateUrl(raw: String): String? {
@@ -331,22 +482,25 @@ object ChannelLogoEnricher {
     fun resetNotFoundAndEnqueue(
         context: Context,
         scope: CoroutineScope,
+        priorityFavCategoryId: String? = null,
         onLogosUpdated: (() -> Unit)? = null
     ) {
         val appContext = context.applicationContext
         scope.launch(Dispatchers.IO) {
             runCatching { ZenDatabaseHelper.getInstance(appContext).resetNotFoundAiLogos() }
-            enqueueMissingLogos(appContext, scope, onLogosUpdated)
+            enqueueMissingLogos(appContext, scope, priorityFavCategoryId, onLogosUpdated)
         }
     }
 
     /**
      * Triggers background prewarming of existing favorite logos plus AI web-search PNG resolution
      * strictly for cached favorites / cached favorite categories missing a logo.
+     * When [priorityFavCategoryId] is passed, channels in that category are prioritized first.
      */
     fun enqueueMissingLogos(
         context: Context,
         scope: CoroutineScope,
+        priorityFavCategoryId: String? = null,
         onLogosUpdated: (() -> Unit)? = null
     ) {
         val appContext = context.applicationContext
@@ -368,6 +522,7 @@ object ChannelLogoEnricher {
                             } else {
                                 null
                             },
+                            priorityFavCategoryId = priorityFavCategoryId,
                             httpClient = downloadClient
                         )
                         if (updated > 0 && onLogosUpdated != null) {
@@ -389,7 +544,7 @@ object ChannelLogoEnricher {
      * Runs one complete deterministic pass:
      * 1) Prewarms permanent files for favorite logos that already have URLs.
      * 2) When [searchProvider] is non-null (API key configured or test mock provided), resolves missing
-     *    logos strictly for cached favorites & cached favorite category channels.
+     *    logos strictly for cached favorites & cached favorite category channels in batches of 3 to 4.
      * Returns the count of DB rows updated with newly verified permanent PNG logos.
      */
     suspend fun processPendingCandidates(
@@ -397,6 +552,7 @@ object ChannelLogoEnricher {
         db: ZenDatabaseHelper,
         imageLoader: TvImageLoader,
         searchProvider: LogoWebSearchProvider?,
+        priorityFavCategoryId: String? = null,
         httpClient: OkHttpClient = downloadClient
     ): Int = coroutineScope {
         // 1. Prewarm permanent files for already-known favorite logos (provider or AI)
@@ -417,8 +573,8 @@ object ChannelLogoEnricher {
         // Without an API key / search provider, keep all missing-logo candidates untouched for later
         if (searchProvider == null) return@coroutineScope 0
 
-        // 2. Query strictly channels missing logo AND unchecked by AI
-        val candidates = db.getChannelsNeedingAiLogo(limit = 200)
+        // 2. Query strictly channels missing logo AND unchecked by AI (with priority category at front)
+        val candidates = db.getChannelsNeedingAiLogo(limit = 200, priorityFavCategoryId = priorityFavCategoryId)
         if (candidates.isEmpty()) return@coroutineScope 0
 
         val grouped = LinkedHashMap<String, MutableList<LogoEnrichmentCandidate>>()
@@ -431,84 +587,98 @@ object ChannelLogoEnricher {
             grouped.getOrPut(norm) { ArrayList() }.add(c)
         }
 
-        val aiSem = Semaphore(2)
-        var totalUpdatedRows = 0
+        val toLookup = ArrayList<Pair<String, List<LogoEnrichmentCandidate>>>()
         val now = System.currentTimeMillis()
+        var totalUpdatedRows = 0
 
-        val perGroupResults = grouped.entries.map { (normKey, groupCandidates) ->
-            async(Dispatchers.IO) {
-                val rep = groupCandidates.first()
-                val cached = db.getCachedAiLogoResult(normKey)
-
-                if (cached != null) {
-                    if (cached.status == ZenDatabaseHelper.LOGO_STATUS_RESOLVED && !cached.resolvedLogoUrl.isNullOrBlank()) {
-                        val savedUrl = cached.resolvedLogoUrl
-                        val resolvedUrl = resolveAndSavePng(context, savedUrl, imageLoader, httpClient)
-                        if (resolvedUrl != null) {
-                            var count = 0
-                            for (c in groupCandidates) {
-                                if (db.applyAiResolvedChannelLogo(c.sourceTable, c.rowId, resolvedUrl, ZenDatabaseHelper.LOGO_STATUS_RESOLVED)) {
-                                    count++
-                                }
-                            }
-                            return@async count
-                        }
-                    } else if (cached.status == ZenDatabaseHelper.LOGO_STATUS_NOT_FOUND &&
-                        (now - cached.updatedAt) < NOT_FOUND_TTL_MS
-                    ) {
+        for ((normKey, groupCandidates) in grouped) {
+            val cached = db.getCachedAiLogoResult(normKey)
+            if (cached != null) {
+                if (cached.status == ZenDatabaseHelper.LOGO_STATUS_RESOLVED && !cached.resolvedLogoUrl.isNullOrBlank()) {
+                    val savedUrl = cached.resolvedLogoUrl
+                    val resolvedUrl = resolveAndSavePng(context, savedUrl, imageLoader, httpClient)
+                    if (resolvedUrl != null) {
                         for (c in groupCandidates) {
-                            db.applyAiResolvedChannelLogo(c.sourceTable, c.rowId, null, ZenDatabaseHelper.LOGO_STATUS_NOT_FOUND)
+                            if (db.applyAiResolvedChannelLogo(c.sourceTable, c.rowId, resolvedUrl, ZenDatabaseHelper.LOGO_STATUS_RESOLVED)) {
+                                totalUpdatedRows++
+                            }
                         }
-                        return@async 0
+                        continue
                     }
+                } else if (cached.status == ZenDatabaseHelper.LOGO_STATUS_NOT_FOUND &&
+                    (now - cached.updatedAt) < NOT_FOUND_TTL_MS
+                ) {
+                    for (c in groupCandidates) {
+                        db.applyAiResolvedChannelLogo(c.sourceTable, c.rowId, null, ZenDatabaseHelper.LOGO_STATUS_NOT_FOUND)
+                    }
+                    continue
                 }
+            }
+            toLookup.add(normKey to groupCandidates)
+        }
 
-                // Live AI Web Search lookup bounded by semaphore(2)
+        if (toLookup.isEmpty()) return@coroutineScope totalUpdatedRows
+
+        // 3. Batch 3 to 4 channels per AI request for token efficiency and high speed
+        val batches = toLookup.chunked(4)
+        val aiSem = Semaphore(2)
+
+        val batchDeferreds = batches.map { batch ->
+            async(Dispatchers.IO) {
                 aiSem.withPermit {
-                    val searchName = cleanChannelDisplayName(rep.channelName)
-                    val candidateUrls = try {
-                        searchProvider.findPngLogoUrls(searchName, rep.categoryTitle)
+                    val batchCandidates = batch.map { it.second.first() }
+                    val batchLogoUrls = try {
+                        searchProvider.findLogosForBatch(batchCandidates)
                     } catch (e: TimeoutCancellationException) {
-                        Log.e(TAG, "AI logo search timed out for '$searchName'", e)
-                        return@withPermit 0
+                        Log.e(TAG, "Batch AI logo search timed out", e)
+                        emptyMap()
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
-                        Log.e(TAG, "AI logo search failed for '$searchName'", e)
-                        return@withPermit 0
+                        Log.e(TAG, "Batch AI logo search failed", e)
+                        emptyMap()
                     }
 
-                    var winningUrl: String? = null
-                    for (candidateUrl in candidateUrls) {
-                        val verifiedUrl = resolveAndSavePng(context, candidateUrl, imageLoader, httpClient)
-                        if (verifiedUrl != null) {
-                            winningUrl = verifiedUrl
-                            break
-                        }
-                    }
+                    var batchUpdated = 0
+                    for ((normKey, groupCandidates) in batch) {
+                        val rep = groupCandidates.first()
+                        val candidateUrls = batchLogoUrls[rep.channelName]
+                            ?: batchLogoUrls.entries.firstOrNull {
+                                normalizeChannelName(it.key) == normKey ||
+                                    cleanChannelDisplayName(it.key).equals(cleanChannelDisplayName(rep.channelName), ignoreCase = true)
+                            }?.value
+                            ?: emptyList()
 
-                    if (winningUrl != null) {
-                        db.putCachedAiLogoResult(normKey, winningUrl, ZenDatabaseHelper.LOGO_STATUS_RESOLVED)
-                        var count = 0
-                        for (c in groupCandidates) {
-                            if (db.applyAiResolvedChannelLogo(c.sourceTable, c.rowId, winningUrl, ZenDatabaseHelper.LOGO_STATUS_RESOLVED)) {
-                                count++
+                        var winningUrl: String? = null
+                        for (candidateUrl in candidateUrls) {
+                            val verifiedUrl = resolveAndSavePng(context, candidateUrl, imageLoader, httpClient)
+                            if (verifiedUrl != null) {
+                                winningUrl = verifiedUrl
+                                break
                             }
                         }
-                        count
-                    } else {
-                        db.putCachedAiLogoResult(normKey, null, ZenDatabaseHelper.LOGO_STATUS_NOT_FOUND)
-                        for (c in groupCandidates) {
-                            db.applyAiResolvedChannelLogo(c.sourceTable, c.rowId, null, ZenDatabaseHelper.LOGO_STATUS_NOT_FOUND)
+
+                        if (winningUrl != null) {
+                            db.putCachedAiLogoResult(normKey, winningUrl, ZenDatabaseHelper.LOGO_STATUS_RESOLVED)
+                            for (c in groupCandidates) {
+                                if (db.applyAiResolvedChannelLogo(c.sourceTable, c.rowId, winningUrl, ZenDatabaseHelper.LOGO_STATUS_RESOLVED)) {
+                                    batchUpdated++
+                                }
+                            }
+                        } else {
+                            db.putCachedAiLogoResult(normKey, null, ZenDatabaseHelper.LOGO_STATUS_NOT_FOUND)
+                            for (c in groupCandidates) {
+                                db.applyAiResolvedChannelLogo(c.sourceTable, c.rowId, null, ZenDatabaseHelper.LOGO_STATUS_NOT_FOUND)
+                            }
                         }
-                        0
                     }
+                    batchUpdated
                 }
             }
         }
 
-        for (r in perGroupResults.awaitAll()) {
-            totalUpdatedRows += r
+        for (res in batchDeferreds.awaitAll()) {
+            totalUpdatedRows += res
         }
         totalUpdatedRows
     }

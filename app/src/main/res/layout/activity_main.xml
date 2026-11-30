@@ -214,6 +214,39 @@
             </LinearLayout>
 
             <LinearLayout
+                android:id="@+id/nav_tab_matches"
+                android:layout_width="match_parent"
+                android:layout_height="48dp"
+                android:layout_marginBottom="6dp"
+                android:background="@drawable/bg_nav_item"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingStart="12dp"
+                android:paddingEnd="12dp">
+
+                <ImageView
+                    android:id="@+id/iv_nav_matches"
+                    android:layout_width="25dp"
+                    android:layout_height="25dp"
+                    android:contentDescription="@string/nav_matches"
+                    android:scaleType="fitCenter"
+                    android:src="@drawable/ic_nav_matches" />
+
+                <TextView
+                    android:id="@+id/tv_nav_matches"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="12dp"
+                    android:layout_weight="1"
+                    android:text="@string/nav_matches"
+                    android:textColor="@color/zen_text_primary"
+                    android:textSize="13.5sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
+            <LinearLayout
                 android:id="@+id/nav_tab_settings"
                 android:layout_width="match_parent"
                 android:layout_height="48dp"
@@ -370,6 +403,45 @@
                 android:textColor="#121212"
                 android:textSize="12sp"
                 android:visibility="gone" />
+
+            <LinearLayout
+                android:id="@+id/btn_refresh_matches"
+                android:layout_width="wrap_content"
+                android:layout_height="48dp"
+                android:layout_marginStart="10dp"
+                android:background="@drawable/bg_button_secondary"
+                android:clickable="true"
+                android:contentDescription="@string/match_refresh"
+                android:focusable="true"
+                android:gravity="center"
+                android:minWidth="48dp"
+                android:minHeight="48dp"
+                android:nextFocusDown="@id/rv_matches"
+                android:nextFocusLeft="@id/nav_tab_matches"
+                android:orientation="horizontal"
+                android:paddingStart="12dp"
+                android:paddingEnd="14dp"
+                android:visibility="gone">
+
+                <ImageView
+                    android:id="@+id/iv_refresh_matches_icon"
+                    android:layout_width="18dp"
+                    android:layout_height="18dp"
+                    android:contentDescription="@null"
+                    android:src="@drawable/ic_refresh"
+                    android:tint="@color/zen_gold" />
+
+                <TextView
+                    android:id="@+id/tv_refresh_matches_label"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="7dp"
+                    android:fontFamily="@font/space_grotesk"
+                    android:text="@string/match_refresh"
+                    android:textColor="@color/zen_text_primary"
+                    android:textSize="12.5sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
         </LinearLayout>
 
         <!-- PROGRESS BAR -->
@@ -661,6 +733,61 @@
                     android:paddingTop="4dp"
                     android:paddingBottom="14dp"
                     android:requiresFadingEdge="vertical" />
+            </FrameLayout>
+
+            <!-- 4: TODAY'S MATCHES VIEW -->
+            <FrameLayout
+                android:layout_width="match_parent"
+                android:layout_height="match_parent">
+
+                <LinearLayout
+                    android:id="@+id/layout_matches_empty"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:gravity="center"
+                    android:orientation="vertical"
+                    android:padding="24dp">
+
+                    <FrameLayout
+                        android:layout_width="72dp"
+                        android:layout_height="72dp"
+                        android:background="@drawable/bg_card_channel">
+
+                        <ImageView
+                            android:layout_width="38dp"
+                            android:layout_height="38dp"
+                            android:layout_gravity="center"
+                            android:contentDescription="@string/nav_matches"
+                            android:scaleType="fitCenter"
+                            android:src="@drawable/ic_nav_matches" />
+                    </FrameLayout>
+
+                    <TextView
+                        android:id="@+id/tv_matches_empty"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="16dp"
+                        android:fontFamily="@font/unbounded"
+                        android:gravity="center"
+                        android:text="@string/match_empty"
+                        android:textColor="@color/zen_text_primary"
+                        android:textSize="16sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <androidx.recyclerview.widget.RecyclerView
+                    android:id="@+id/rv_matches"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:clipChildren="true"
+                    android:clipToPadding="true"
+                    android:descendantFocusability="afterDescendants"
+                    android:fadingEdgeLength="14dp"
+                    android:overScrollMode="never"
+                    android:paddingTop="4dp"
+                    android:paddingBottom="14dp"
+                    android:requiresFadingEdge="vertical"
+                    android:visibility="gone" />
             </FrameLayout>
 
         </ViewFlipper>

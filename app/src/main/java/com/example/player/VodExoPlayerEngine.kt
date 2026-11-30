@@ -21,7 +21,10 @@ import androidx.media3.common.Tracks
 import androidx.media3.common.text.CueGroup
 import androidx.media3.common.util.Consumer
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
@@ -36,6 +39,7 @@ import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.exoplayer.upstream.DefaultAllocator
 import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
 import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
 import androidx.media3.exoplayer.video.VideoRendererEventListener
@@ -116,38 +120,8 @@ class VodExoPlayerEngine(
     private val silentAudioProcessor = SilentAudioDetectorProcessor()
     private var silentAudioWatchdog: SilentAudioWatchdog? = null
 
-    private val cookieJar = object : CookieJar {
-        private val store = ConcurrentHashMap<String, List<Cookie>>()
-        override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
-            if (cookies.isNotEmpty()) {
-                store[url.host] = cookies
-            }
-        }
-
-        override fun loadForRequest(url: HttpUrl): List<Cookie> {
-            return store[url.host] ?: emptyList()
-        }
-    }
-
-    private val sharedConnectionPool = ConnectionPool(8, 60, TimeUnit.SECONDS)
-
     val subtitleHttpClient: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            .dns(FastDns)
-            .cookieJar(cookieJar)
-            .dispatcher(Dispatcher().apply {
-                maxRequests = 16
-                maxRequestsPerHost = 6
-            })
-            .connectionPool(sharedConnectionPool)
-            .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(25, TimeUnit.SECONDS)
-            .writeTimeout(10, TimeUnit.SECONDS)
-            .retryOnConnectionFailure(true)
-            .followRedirects(true)
-            .followSslRedirects(true)
-            .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
-            .build()
+        sharedSubtitleOkHttpClient
     }
 
     fun initPlayer(): ExoPlayer {
@@ -156,21 +130,12 @@ class VodExoPlayerEngine(
             ?: cleanHeaders["user-agent"]
             ?: "ZenTV/1.0 (Linux; Android)"
 
-        val vodOkHttp = OkHttpClient.Builder()
-            .dns(FastDns)
-            .cookieJar(cookieJar)
-            .dispatcher(Dispatcher().apply {
-                maxRequests = 24
-                maxRequestsPerHost = 12
-            })
-            .connectionPool(sharedConnectionPool)
-            .connectTimeout(8, TimeUnit.SECONDS)
-            .readTimeout(25, TimeUnit.SECONDS)
-            .writeTimeout(8, TimeUnit.SECONDS)
-            .retryOnConnectionFailure(true)
-            .followRedirects(true)
-            .followSslRedirects(true)
-            .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
+        val constrained = isConstrainedMemoryDevice()
+        val bandwidthMeter = DefaultBandwidthMeter.Builder(context)
+            .setInitialBitrateEstimate(INITIAL_BITRATE_ESTIMATE_BPS)
+            .build()
+
+        val vodOkHttp = sharedVodOkHttpClient.newBuilder()
             .addNetworkInterceptor { chain ->
                 val resp = chain.proceed(chain.request())
                 captureStreamMetadataFromResponse(resp)
@@ -180,12 +145,15 @@ class VodExoPlayerEngine(
 
         val httpDataSourceFactory = OkHttpDataSource.Factory(vodOkHttp)
             .setUserAgent(userAgent)
+            .setTransferListener(bandwidthMeter)
 
         if (cleanHeaders.isNotEmpty()) {
             httpDataSourceFactory.setDefaultRequestProperties(cleanHeaders)
         }
 
-        val dataSourceFactory = DefaultDataSource.Factory(context, httpDataSourceFactory)
+        val readAheadBytes = if (constrained) LOW_RAM_READ_AHEAD_BYTES else VOD_READ_AHEAD_BYTES
+        val bufferedHttpFactory = VodBufferedDataSource.Factory(httpDataSourceFactory, readAheadBytes)
+        val dataSourceFactory = DefaultDataSource.Factory(context, bufferedHttpFactory)
 
         val extractorsFactory = DefaultExtractorsFactory()
             .setMp4ExtractorFlags(Mp4Extractor.FLAG_WORKAROUND_IGNORE_EDIT_LISTS)
@@ -199,7 +167,7 @@ class VodExoPlayerEngine(
         val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory)
             .setSubtitleParserFactory(capturingSubFactory)
 
-        val loadControl = buildOptimizedVodLoadControl()
+        val loadControl = buildOptimizedVodLoadControl(constrained)
         val trackSelector = DefaultTrackSelector(context).apply {
             if (forceStereoPcm) {
                 parameters = buildUponParameters()
@@ -207,9 +175,6 @@ class VodExoPlayerEngine(
                     .build()
             }
         }
-        val bandwidthMeter = DefaultBandwidthMeter.Builder(context)
-            .setInitialBitrateEstimate(INITIAL_BITRATE_ESTIMATE_BPS)
-            .build()
 
         val renderersFactory = Universal8BitRenderersFactory(context, silentAudioProcessor).apply {
             setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF)
@@ -357,6 +322,8 @@ class VodExoPlayerEngine(
             val code = resp.code
             if (code !in 200..299) return
             val finalUrl = resp.request.url.toString()
+            val prev = latestStreamMetadata
+            if (prev != null && prev.resolvedUrl == finalUrl && prev.contentLength > 0L) return
             val ctype = resp.header("Content-Type")?.trim().orEmpty()
             val lowerType = ctype.lowercase(Locale.US)
             // Ignore secondary subtitle / VTT playlist responses when tracking video container metadata
@@ -379,9 +346,9 @@ class VodExoPlayerEngine(
         }
     }
 
-    private fun buildOptimizedVodLoadControl(): DefaultLoadControl {
-        val constrained = isConstrainedMemoryDevice()
+    private fun buildOptimizedVodLoadControl(constrained: Boolean): DefaultLoadControl {
         return DefaultLoadControl.Builder()
+            .setAllocator(DefaultAllocator(true, 64 * 1024))
             .setBufferDurationsMs(
                 if (constrained) LOW_RAM_MIN_BUFFER_MS else VOD_MIN_BUFFER_MS,
                 if (constrained) LOW_RAM_MAX_BUFFER_MS else VOD_MAX_BUFFER_MS,
@@ -391,7 +358,7 @@ class VodExoPlayerEngine(
             .setTargetBufferBytes(
                 if (constrained) LOW_RAM_TARGET_BUFFER_BYTES else VOD_TARGET_BUFFER_BYTES
             )
-            .setPrioritizeTimeOverSizeThresholds(true)
+            .setPrioritizeTimeOverSizeThresholds(false)
             .setBackBuffer(
                 if (constrained) LOW_RAM_BACK_BUFFER_MS else VOD_BACK_BUFFER_MS,
                 true
@@ -805,22 +772,165 @@ class VodExoPlayerEngine(
         }
     }
 
+    /**
+     * Read-ahead buffered DataSource wrapper for VOD HTTP streams:
+     * coalesces small 4B-8KB extractor header/sample reads into bulk 128KB-256KB socket reads
+     * so TCP congestion windows stay open and MKV/MP4 probing never stalls.
+     */
+    private class VodBufferedDataSource(
+        private val upstream: DataSource,
+        bufferSizeBytes: Int
+    ) : DataSource {
+        private val readAheadBuffer = ByteArray(bufferSizeBytes)
+        private var bufPos = 0
+        private var bufLimit = 0
+        private var remainingExpected = C.LENGTH_UNSET.toLong()
+
+        override fun addTransferListener(transferListener: TransferListener) {
+            upstream.addTransferListener(transferListener)
+        }
+
+        override fun open(dataSpec: DataSpec): Long {
+            bufPos = 0
+            bufLimit = 0
+            remainingExpected = dataSpec.length
+            val openedLen = upstream.open(dataSpec)
+            if (remainingExpected == C.LENGTH_UNSET.toLong() && openedLen != C.LENGTH_UNSET.toLong()) {
+                remainingExpected = openedLen
+            }
+            return openedLen
+        }
+
+        override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+            if (length == 0) return 0
+            if (bufPos < bufLimit) {
+                val avail = bufLimit - bufPos
+                val toCopy = minOf(length, avail)
+                System.arraycopy(readAheadBuffer, bufPos, buffer, offset, toCopy)
+                bufPos += toCopy
+                return toCopy
+            }
+
+            if (length >= readAheadBuffer.size) {
+                val directRead = upstream.read(buffer, offset, length)
+                if (directRead > 0 && remainingExpected != C.LENGTH_UNSET.toLong()) {
+                    remainingExpected = (remainingExpected - directRead).coerceAtLeast(0L)
+                }
+                return directRead
+            }
+
+            val maxChunk = if (remainingExpected != C.LENGTH_UNSET.toLong()) {
+                minOf(readAheadBuffer.size.toLong(), remainingExpected).toInt()
+            } else {
+                readAheadBuffer.size
+            }
+            if (maxChunk <= 0) return C.RESULT_END_OF_INPUT
+
+            val filled = upstream.read(readAheadBuffer, 0, maxChunk)
+            if (filled == C.RESULT_END_OF_INPUT) {
+                return C.RESULT_END_OF_INPUT
+            }
+            if (filled > 0 && remainingExpected != C.LENGTH_UNSET.toLong()) {
+                remainingExpected = (remainingExpected - filled).coerceAtLeast(0L)
+            }
+            bufPos = 0
+            bufLimit = filled
+            val toCopy = minOf(length, filled)
+            System.arraycopy(readAheadBuffer, 0, buffer, offset, toCopy)
+            bufPos = toCopy
+            return toCopy
+        }
+
+        override fun getUri(): Uri? = upstream.uri
+
+        override fun getResponseHeaders(): MutableMap<String, MutableList<String>> = upstream.responseHeaders
+
+        override fun close() {
+            bufPos = 0
+            bufLimit = 0
+            remainingExpected = C.LENGTH_UNSET.toLong()
+            upstream.close()
+        }
+
+        class Factory(
+            private val upstreamFactory: DataSource.Factory,
+            private val bufferSizeBytes: Int
+        ) : DataSource.Factory {
+            override fun createDataSource(): DataSource =
+                VodBufferedDataSource(upstreamFactory.createDataSource(), bufferSizeBytes)
+        }
+    }
+
     companion object {
-        const val VOD_MIN_BUFFER_MS = 35_000
-        const val VOD_MAX_BUFFER_MS = 120_000
-        const val VOD_PLAYBACK_START_BUFFER_MS = 1_000
-        const val VOD_PLAYBACK_REBUFFER_MS = 2_000
-        const val VOD_TARGET_BUFFER_BYTES = 64 * 1024 * 1024
-        const val VOD_BACK_BUFFER_MS = 15_000
+        const val VOD_MIN_BUFFER_MS = 30_000
+        const val VOD_MAX_BUFFER_MS = 90_000
+        const val VOD_PLAYBACK_START_BUFFER_MS = 350
+        const val VOD_PLAYBACK_REBUFFER_MS = 750
+        const val VOD_TARGET_BUFFER_BYTES = 32 * 1024 * 1024
+        const val VOD_BACK_BUFFER_MS = 8_000
 
-        const val LOW_RAM_MIN_BUFFER_MS = 15_000
-        const val LOW_RAM_MAX_BUFFER_MS = 45_000
-        const val LOW_RAM_TARGET_BUFFER_BYTES = 24 * 1024 * 1024
-        const val LOW_RAM_BACK_BUFFER_MS = 8_000
+        const val LOW_RAM_MIN_BUFFER_MS = 12_000
+        const val LOW_RAM_MAX_BUFFER_MS = 30_000
+        const val LOW_RAM_TARGET_BUFFER_BYTES = 16 * 1024 * 1024
+        const val LOW_RAM_BACK_BUFFER_MS = 4_000
 
-        const val INITIAL_BITRATE_ESTIMATE_BPS = 25_000_000L
+        private const val VOD_READ_AHEAD_BYTES = 256 * 1024
+        private const val LOW_RAM_READ_AHEAD_BYTES = 128 * 1024
+
+        const val INITIAL_BITRATE_ESTIMATE_BPS = 35_000_000L
         private const val MAX_RECOVERY_TIERS = 2
         private const val MAX_TRANSIENT_IO_RETRIES = 2
+
+        private val sharedCookieJar = object : CookieJar {
+            private val store = ConcurrentHashMap<String, List<Cookie>>()
+            override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+                if (cookies.isNotEmpty()) {
+                    store[url.host] = cookies
+                }
+            }
+            override fun loadForRequest(url: HttpUrl): List<Cookie> = store[url.host] ?: emptyList()
+        }
+
+        private val sharedConnectionPool = ConnectionPool(8, 60, TimeUnit.SECONDS)
+
+        // HTTP/1.1 avoids HTTP/2 single-stream WINDOW_UPDATE throttling on IPTV/Stalker VOD CDNs
+        val sharedVodOkHttpClient: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .dns(FastDns)
+                .cookieJar(sharedCookieJar)
+                .dispatcher(Dispatcher().apply {
+                    maxRequests = 24
+                    maxRequestsPerHost = 12
+                })
+                .connectionPool(sharedConnectionPool)
+                .connectTimeout(6, TimeUnit.SECONDS)
+                .readTimeout(20, TimeUnit.SECONDS)
+                .writeTimeout(6, TimeUnit.SECONDS)
+                .retryOnConnectionFailure(true)
+                .followRedirects(true)
+                .followSslRedirects(true)
+                .protocols(listOf(Protocol.HTTP_1_1))
+                .build()
+        }
+
+        private val sharedSubtitleOkHttpClient: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .dns(FastDns)
+                .cookieJar(sharedCookieJar)
+                .dispatcher(Dispatcher().apply {
+                    maxRequests = 16
+                    maxRequestsPerHost = 6
+                })
+                .connectionPool(sharedConnectionPool)
+                .connectTimeout(8, TimeUnit.SECONDS)
+                .readTimeout(20, TimeUnit.SECONDS)
+                .writeTimeout(8, TimeUnit.SECONDS)
+                .retryOnConnectionFailure(true)
+                .followRedirects(true)
+                .followSslRedirects(true)
+                .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
+                .build()
+        }
 
         val sessionBlacklistedCodecs: MutableSet<String> = ConcurrentHashMap.newKeySet()
 

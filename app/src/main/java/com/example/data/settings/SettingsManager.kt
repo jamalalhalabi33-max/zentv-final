@@ -35,8 +35,20 @@ class SettingsManager(private val context: Context) {
         )
     }
 
-    fun getPreferredPlayerPackage(): String? = prefs.getString(KEY_PLAYER_PACKAGE, null)
-    fun getPreferredPlayerActivity(): String? = prefs.getString(KEY_PLAYER_ACTIVITY, null)
+    fun getPreferredPlayerPackage(): String? {
+        val raw = prefs.getString(KEY_PLAYER_PACKAGE, PACKAGE_BUILT_IN)
+        return raw?.takeIf { it.isNotEmpty() }
+    }
+
+    fun getPreferredPlayerActivity(): String? {
+        val pkg = getPreferredPlayerPackage() ?: return null
+        return if (pkg == PACKAGE_BUILT_IN) {
+            prefs.getString(KEY_PLAYER_ACTIVITY, com.example.player.PlayerActivity::class.java.name)
+        } else {
+            prefs.getString(KEY_PLAYER_ACTIVITY, null)
+        }
+    }
+
     fun getPreferredPlayerLabel(): String? = prefs.getString(KEY_PLAYER_LABEL, null)
     fun isBuiltInPlayerSelected(): Boolean = getPreferredPlayerPackage() == PACKAGE_BUILT_IN
     fun isLiveM3u8Enabled(): Boolean = prefs.getBoolean(KEY_LIVE_M3U8_ENABLED, false)
@@ -65,7 +77,7 @@ class SettingsManager(private val context: Context) {
     fun setPreferredPlayer(player: VideoPlayerApp) {
         if (player.isSystemDefault) {
             prefs.edit()
-                .remove(KEY_PLAYER_PACKAGE)
+                .putString(KEY_PLAYER_PACKAGE, "")
                 .remove(KEY_PLAYER_ACTIVITY)
                 .remove(KEY_PLAYER_LABEL)
                 .apply()

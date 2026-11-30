@@ -37,8 +37,13 @@ import androidx.media3.ui.PlayerView
 import androidx.media3.ui.SubtitleView
 import com.example.R
 import com.example.ai.LiveCueCaptureBuffer
+import com.example.data.matches.MatchRepository
+import com.example.data.matches.MatchServer
 import com.example.settings.PlayerSettings
 import com.example.settings.SettingsManager
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import org.json.JSONObject
 
 @OptIn(UnstableApi::class)
@@ -49,8 +54,10 @@ class PlayerActivity : AppCompatActivity() {
     private lateinit var settings: PlayerSettings
     private var streamEngine: ZeroStreamEngine? = null
     private var vodEngine: VodExoPlayerEngine? = null
+    private var matchEngine: MatchExoPlayerEngine? = null
     private var afrHelper: AutoFrameRateHelper? = null
     private var vodUiController: VodPlayerUiController? = null
+    private var matchUiController: MatchPlayerUiController? = null
 
     @androidx.annotation.VisibleForTesting
     internal fun getVodUiController(): VodPlayerUiController? = vodUiController
@@ -60,6 +67,12 @@ class PlayerActivity : AppCompatActivity() {
 
     @androidx.annotation.VisibleForTesting
     internal fun getStreamEngine(): ZeroStreamEngine? = streamEngine
+
+    @androidx.annotation.VisibleForTesting
+    internal fun getMatchUiController(): MatchPlayerUiController? = matchUiController
+
+    @androidx.annotation.VisibleForTesting
+    internal fun getMatchEngine(): MatchExoPlayerEngine? = matchEngine
 
     private var rawSurfaceView: SurfaceView? = null
     private var rawTextureView: TextureView? = null
@@ -72,9 +85,15 @@ class PlayerActivity : AppCompatActivity() {
     private var activeHeaders: Map<String, String> = emptyMap()
     private var activeTitle: String = ""
     private var activeExternalSubUrl: String? = null
+    private var activeMatchWatchUrl: String = ""
+    private var activeMatchExternalId: String = ""
+    private var resolvedMatchServers: List<MatchServer> = emptyList()
+    private var activeMatchServerIdx: Int = 0
+    private var matchResolveJob: Job? = null
     private val sharedLiveCueBuffer = LiveCueCaptureBuffer()
 
     private var isVodPlayback = false
+    private var isMatchPlayback = false
     private var currentVideoWidth = 0
     private var currentVideoHeight = 0
     private var previousUncaughtHandler: Thread.UncaughtExceptionHandler? = null
@@ -115,7 +134,9 @@ class PlayerActivity : AppCompatActivity() {
                 runOnUiThread {
                     if (!isFinishing && !isDestroyed) {
                         val msg = throwable.localizedMessage ?: getString(R.string.vod_error_playback)
-                        if (isVodPlayback) {
+                        if (isMatchPlayback) {
+                            matchUiController?.showErrorDialog(msg) ?: showStandaloneDismissDialog(msg)
+                        } else if (isVodPlayback) {
                             vodUiController?.showErrorDialog(msg) ?: showStandaloneDismissDialog(msg)
                         } else {
                             Toast.makeText(this, "Player error: $msg", Toast.LENGTH_SHORT).show()
@@ -136,11 +157,34 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun startPlaybackFromIntent(targetIntent: Intent?) {
-        val streamUri = extractStreamUri(targetIntent)
-        val headers = extractHeaders(targetIntent)
-        isVodPlayback = targetIntent?.getBooleanExtra(EXTRA_IS_VOD, false) ?: false
+        matchResolveJob?.cancel()
+        matchResolveJob = null
+
+        isMatchPlayback = targetIntent?.getBooleanExtra(EXTRA_IS_MATCH, false) ?: false
+        isVodPlayback = !isMatchPlayback && (targetIntent?.getBooleanExtra(EXTRA_IS_VOD, false) ?: false)
         activeTitle = targetIntent?.getStringExtra(EXTRA_TITLE)?.trim().orEmpty()
         activeExternalSubUrl = targetIntent?.getStringExtra(EXTRA_SUBTITLE_URL)?.trim()
+
+        if (isMatchPlayback) {
+            val watchUrl = targetIntent?.getStringExtra(EXTRA_MATCH_WATCH_URL)?.trim().orEmpty()
+                .ifBlank { targetIntent?.dataString.orEmpty() }
+            val extId = targetIntent?.getStringExtra(EXTRA_MATCH_EXTERNAL_ID)?.trim().orEmpty()
+            if (watchUrl.isBlank()) {
+                Toast.makeText(this, "Invalid match URL", Toast.LENGTH_SHORT).show()
+                finish()
+                return
+            }
+            activeMatchWatchUrl = watchUrl
+            activeMatchExternalId = extId
+            resolvedMatchServers = emptyList()
+            activeMatchServerIdx = 0
+            activeRecoveryTier = 0
+            startMatchPlayback(watchUrl, extId)
+            return
+        }
+
+        val streamUri = extractStreamUri(targetIntent)
+        val headers = extractHeaders(targetIntent)
 
         if (streamUri == null) {
             Log.e(tag, "No playable stream URI found in intent: $targetIntent")
@@ -158,6 +202,188 @@ class PlayerActivity : AppCompatActivity() {
             startVodPlayback(streamUri, headers)
         } else {
             startLiveTvPlayback(streamUri, headers)
+        }
+    }
+
+    /**
+     * Live Match mode: Uses ZenTV's built-in Obsidian Gold UI (no pause/seek controls),
+     * resolves all available match servers from watchUrl, and switches servers seamlessly in-place.
+     */
+    private fun startMatchPlayback(
+        watchUrl: String,
+        externalMatchId: String,
+        forceSoftwareVideo: Boolean = false,
+        forceSoftwareAudio: Boolean = false,
+        forceStereoPcm: Boolean = false,
+        useTextureView: Boolean = false,
+        recoveryTier: Int = 0
+    ) {
+        val container = rootContainer ?: return
+        try {
+            val prevController = matchUiController
+            releaseActiveMatchEngineOnly(container, keepUiController = prevController != null)
+            activeRecoveryTier = recoveryTier
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                runCatching {
+                    if (window.colorMode != ActivityInfo.COLOR_MODE_DEFAULT) {
+                        window.colorMode = ActivityInfo.COLOR_MODE_DEFAULT
+                    }
+                }
+            }
+
+            val pv = if (useTextureView) {
+                PlayerView(this).apply {
+                    id = R.id.vod_player_view
+                    layoutParams = FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.MATCH_PARENT
+                    )
+                    setBackgroundColor(Color.BLACK)
+                    isFocusable = true
+                    isFocusableInTouchMode = true
+                    keepScreenOn = true
+                    useController = false
+                }
+            } else {
+                layoutInflater.inflate(R.layout.view_vod_player_surface, container, false) as PlayerView
+            }.apply {
+                useController = false
+                setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
+            }
+            vodPlayerView = pv
+            container.addView(pv, 0)
+
+            val controller = prevController ?: run {
+                val hudView = layoutInflater.inflate(R.layout.view_match_controller, container, false)
+                container.addView(hudView)
+                MatchPlayerUiController(
+                    activity = this,
+                    playerView = pv,
+                    controllerRoot = hudView,
+                    onServerSelected = { index, server ->
+                        activeMatchServerIdx = index
+                        matchEngine?.playServer(server)
+                    },
+                    onClosePlayer = { closeAndFinishPlayer() }
+                ).also { matchUiController = it }
+            }
+            controller.updatePlayerView(pv)
+
+            val engine = MatchExoPlayerEngine(
+                context = this,
+                forceSoftwareVideo = forceSoftwareVideo,
+                forceSoftwareAudio = forceSoftwareAudio,
+                forceStereoPcm = forceStereoPcm,
+                recoveryTier = recoveryTier,
+                onStateUpdate = { isBuffering ->
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) {
+                            controller.setConnecting(isBuffering)
+                        }
+                    }
+                },
+                onCodecRecoveryNeeded = { swVideo, swAudio, stereoPcm ->
+                    if (!isFinishing && !isDestroyed && recoveryTier < 2) {
+                        startMatchPlayback(
+                            watchUrl = watchUrl,
+                            externalMatchId = externalMatchId,
+                            forceSoftwareVideo = swVideo,
+                            forceSoftwareAudio = swAudio,
+                            forceStereoPcm = stereoPcm,
+                            useTextureView = recoveryTier >= 1,
+                            recoveryTier = recoveryTier + 1
+                        )
+                    }
+                },
+                onPlaybackError = { errMsg ->
+                    if (!isFinishing && !isDestroyed) {
+                        controller.showErrorDialog(errMsg)
+                    }
+                }
+            )
+            matchEngine = engine
+            val exo = engine.initPlayer()
+            exo.addListener(object : Player.Listener {
+                override fun onVideoSizeChanged(videoSize: VideoSize) {
+                    if (videoSize.width > 0 && videoSize.height > 0) {
+                        currentVideoWidth = videoSize.width
+                        currentVideoHeight = videoSize.height
+                    }
+                }
+            })
+            pv.player = exo
+
+            if (resolvedMatchServers.isNotEmpty()) {
+                val idx = activeMatchServerIdx.coerceIn(0, resolvedMatchServers.lastIndex)
+                controller.setServers(resolvedMatchServers, idx)
+                engine.playServer(resolvedMatchServers[idx])
+                return
+            }
+
+            controller.setConnecting(true)
+            matchResolveJob?.cancel()
+            matchResolveJob = lifecycleScope.launch {
+                try {
+                    val result = MatchRepository.resolveMatchStreams(watchUrl, externalMatchId)
+                    if (isFinishing || isDestroyed) return@launch
+                    if (result.servers.isEmpty()) {
+                        controller.setConnecting(false)
+                        controller.showErrorDialog(
+                            result.errorMessage ?: getString(R.string.vod_error_playback)
+                        )
+                    } else {
+                        resolvedMatchServers = result.servers
+                        activeMatchServerIdx = 0
+                        controller.setServers(result.servers, 0)
+                        engine.playServer(result.servers[0])
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    if (!isFinishing && !isDestroyed) {
+                        controller.setConnecting(false)
+                        controller.showErrorDialog(t.localizedMessage ?: getString(R.string.vod_error_playback))
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            Log.e(tag, "Match playback error caught safely: ${t.message}", t)
+            val errMsg = t.localizedMessage ?: getString(R.string.vod_error_playback)
+            matchUiController?.showErrorDialog(errMsg) ?: showStandaloneDismissDialog(errMsg)
+        }
+    }
+
+    private fun releaseActiveMatchEngineOnly(container: FrameLayout, keepUiController: Boolean) {
+        if (!keepUiController) {
+            matchUiController?.release()
+            matchUiController = null
+        }
+        vodUiController?.release()
+        vodUiController = null
+        aiSubtitleView = null
+
+        vodPlayerView?.let { oldPv ->
+            oldPv.player = null
+            if (keepUiController) {
+                container.removeView(oldPv)
+            }
+        }
+        vodPlayerView = null
+        vodEngine?.release()
+        vodEngine = null
+        matchEngine?.release()
+        matchEngine = null
+        streamEngine?.let { prior ->
+            rawSurfaceView?.let { runCatching { prior.player?.clearVideoSurfaceView(it) } }
+            rawTextureView?.let { runCatching { prior.player?.clearVideoTextureView(it) } }
+            prior.release()
+        }
+        streamEngine = null
+        rawSurfaceView = null
+        rawTextureView = null
+        if (!keepUiController) {
+            container.removeAllViews()
         }
     }
 
@@ -237,7 +463,7 @@ class PlayerActivity : AppCompatActivity() {
                     streamUri = streamUri,
                     headers = headers,
                     externalSubtitleUrl = activeExternalSubUrl,
-                    onClosePlayer = { finish() }
+                    onClosePlayer = { closeAndFinishPlayer() }
                 ).also { vodUiController = it }
             }
 
@@ -439,6 +665,12 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun releaseActiveEngines(container: FrameLayout) {
+        matchResolveJob?.cancel()
+        matchResolveJob = null
+        matchUiController?.release()
+        matchUiController = null
+        matchEngine?.release()
+        matchEngine = null
         vodUiController?.release()
         vodUiController = null
         vodPlayerView?.player = null
@@ -553,6 +785,12 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val mController = matchUiController
+        if (isMatchPlayback && mController != null) {
+            if (mController.handleKeyEvent(event)) {
+                return true
+            }
+        }
         val controller = vodUiController
         if (isVodPlayback && controller != null) {
             if (controller.handleKeyEvent(event)) {
@@ -563,13 +801,13 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        if (isVodPlayback) {
+        if (isVodPlayback || isMatchPlayback) {
             return super.onKeyDown(keyCode, event)
         }
 
         when (keyCode) {
             KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_ESCAPE -> {
-                finish()
+                closeAndFinishPlayer()
                 return true
             }
             KeyEvent.KEYCODE_DPAD_CENTER,
@@ -599,7 +837,11 @@ class PlayerActivity : AppCompatActivity() {
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        val activePlayer = if (isVodPlayback) vodEngine?.player else streamEngine?.player
+        val activePlayer = when {
+            isMatchPlayback -> matchEngine?.player
+            isVodPlayback -> vodEngine?.player
+            else -> streamEngine?.player
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
             packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE) &&
             activePlayer?.isPlaying == true &&
@@ -630,13 +872,39 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
-    override fun onDestroy() {
-        super.onDestroy()
-        previousUncaughtHandler?.let { Thread.setDefaultUncaughtExceptionHandler(it) }
-        previousUncaughtHandler = null
+    override fun onStop() {
+        super.onStop()
+        val inPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode
+        if (!inPip) {
+            if (isFinishing || isMatchPlayback) {
+                releaseAllPlayers()
+                if (isMatchPlayback && !isFinishing) {
+                    finish()
+                }
+            } else {
+                vodEngine?.player?.pause()
+                streamEngine?.player?.pause()
+            }
+        }
+    }
+
+    private fun closeAndFinishPlayer() {
+        releaseAllPlayers()
+        if (!isFinishing && !isDestroyed) {
+            finish()
+        }
+    }
+
+    private fun releaseAllPlayers() {
+        matchResolveJob?.cancel()
+        matchResolveJob = null
         runCatching { afrHelper?.restore() }
         runCatching { fallbackErrorDialog?.dismiss() }
         fallbackErrorDialog = null
+        matchUiController?.release()
+        matchUiController = null
+        matchEngine?.release()
+        matchEngine = null
         vodUiController?.release()
         vodUiController = null
         vodPlayerView?.player = null
@@ -651,10 +919,20 @@ class PlayerActivity : AppCompatActivity() {
         streamEngine = null
     }
 
+    override fun onDestroy() {
+        super.onDestroy()
+        previousUncaughtHandler?.let { Thread.setDefaultUncaughtExceptionHandler(it) }
+        previousUncaughtHandler = null
+        releaseAllPlayers()
+    }
+
     companion object {
         const val EXTRA_IS_VOD = "extra_is_vod"
         const val EXTRA_TITLE = "extra_title"
         const val EXTRA_SUBTITLE_URL = "extra_subtitle_url"
+        const val EXTRA_IS_MATCH = "extra_is_match"
+        const val EXTRA_MATCH_WATCH_URL = "extra_match_watch_url"
+        const val EXTRA_MATCH_EXTERNAL_ID = "extra_match_external_id"
 
         private val URL_EXTRACT_REGEX =
             Regex("""(https?|rtmps?|rtsp|mms|mmsh|udp|rtp|content|file)://[^\s"'<>]+""", RegexOption.IGNORE_CASE)
@@ -679,6 +957,24 @@ class PlayerActivity : AppCompatActivity() {
                 }
                 for ((key, value) in headers) {
                     putExtra("header_$key", value)
+                }
+            }
+            context.startActivity(intent)
+        }
+
+        fun launchMatch(
+            context: Context,
+            watchUrl: String,
+            externalMatchId: String,
+            title: String
+        ) {
+            val intent = Intent(context, PlayerActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                putExtra(EXTRA_IS_MATCH, true)
+                putExtra(EXTRA_MATCH_WATCH_URL, watchUrl)
+                putExtra(EXTRA_MATCH_EXTERNAL_ID, externalMatchId)
+                if (title.isNotBlank()) {
+                    putExtra(EXTRA_TITLE, title)
                 }
             }
             context.startActivity(intent)

@@ -501,13 +501,13 @@ class StalkerController(
         focusGrid: Boolean = true,
         cachedMode: Boolean = false
     ) {
-        showingCachedFavCategoryId = if (cachedMode) {
-            val portalId = activePortal?.id ?: ""
-            if (portalId.isNotEmpty()) db.buildStalkerFavoriteId(portalId, category.mediaType, StalkerItemKind.CATEGORY, category.id) else null
-        } else {
-            null
-        }
-        adapter.showCachedChannelLogos = cachedMode && category.mediaType == StalkerMediaType.ITV
+        val portalId = activePortal?.id ?: ""
+        val isFav = category.isFavorite || (portalId.isNotEmpty() && db.isStalkerFavorite(portalId, category.mediaType, StalkerItemKind.CATEGORY, category.id))
+        val favId = if (portalId.isNotEmpty()) db.buildStalkerFavoriteId(portalId, category.mediaType, StalkerItemKind.CATEGORY, category.id) else null
+
+        val useCachedLogos = (cachedMode || isFav) && category.mediaType == StalkerMediaType.ITV
+        showingCachedFavCategoryId = if (useCachedLogos) favId else null
+        adapter.showCachedChannelLogos = useCachedLogos
         activeCategory = category
         activeShow = null
         activeSeason = null
@@ -515,6 +515,16 @@ class StalkerController(
         (rvStalker.layoutManager as? GridLayoutManager)?.spanSizeLookup?.invalidateSpanIndexCache()
         onTopBarUpdate()
         onStateChanged?.invoke()
+
+        if (useCachedLogos && favId != null && db.hasCachedFavoriteCategoryItems(favId)) {
+            displayCachedFavoriteCategory(favId, focusGrid = focusGrid)
+            ChannelLogoEnricher.enqueueMissingLogos(activity, activity.lifecycleScope, priorityFavCategoryId = favId) {
+                refreshVisibleCachedCategoryLogos()
+                onFavoritesDirty()
+            }
+            return
+        }
+
         loadItemsPage(page = 1, append = false, focusGrid = focusGrid)
     }
 
@@ -934,17 +944,43 @@ class StalkerController(
                     val hasCached = withContext(Dispatchers.IO) {
                         db.hasCachedFavoriteCategoryItems(fav.id)
                     }
+                    showingCachedFavCategoryId = fav.id
+                    adapter.showCachedChannelLogos = (fav.mediaType == StalkerMediaType.ITV)
+
                     if (hasCached) {
-                        showingCachedFavCategoryId = fav.id
-                        adapter.showCachedChannelLogos = (fav.mediaType == StalkerMediaType.ITV)
                         displayCachedFavoriteCategory(fav.id, focusGrid = true)
-                        ChannelLogoEnricher.enqueueMissingLogos(activity, activity.lifecycleScope) {
-                            refreshVisibleCachedCategoryLogos()
-                            onFavoritesDirty()
-                        }
                     } else {
-                        openCategory(cat, focusGrid = true, cachedMode = false)
+                        withContext(Dispatchers.IO) {
+                            val origin = StalkerPortalClient.extractPortalOrigin(portal.endpointUrl ?: portal.portalUrl)
+                            val cacheKey = "list_v2:${portal.id}:${cat.mediaType.apiType}:${cat.id}:::p1"
+                            val rawJson = db.playlistCache.getStalkerCache(cacheKey)
+                            if (rawJson != null) {
+                                val parsed = StalkerPortalClient.parseOrderedListJson(
+                                    jsonText = rawJson,
+                                    portalId = portal.id,
+                                    portalOrigin = origin,
+                                    mediaType = cat.mediaType,
+                                    categoryId = cat.id
+                                )
+                                if (parsed.items.isNotEmpty()) {
+                                    db.saveCachedFavoriteCategoryStalkerItems(fav.id, portal, parsed.items)
+                                }
+                            }
+                        }
+                        if (db.hasCachedFavoriteCategoryItems(fav.id)) {
+                            displayCachedFavoriteCategory(fav.id, focusGrid = true)
+                        } else {
+                            openCategory(cat, focusGrid = true, cachedMode = true)
+                        }
                         cacheStalkerFavoriteCategoryInBackground(fav.id, portal, cat)
+                    }
+                    ChannelLogoEnricher.enqueueMissingLogos(
+                        context = activity,
+                        scope = activity.lifecycleScope,
+                        priorityFavCategoryId = fav.id
+                    ) {
+                        refreshVisibleCachedCategoryLogos()
+                        onFavoritesDirty()
                     }
                 }
                 StalkerItemKind.FOLDER, StalkerItemKind.SHOW -> {
@@ -1123,7 +1159,11 @@ class StalkerController(
                         }
                         .awaitAll()
                 }
-                ChannelLogoEnricher.enqueueMissingLogos(activity, activity.lifecycleScope) {
+                ChannelLogoEnricher.enqueueMissingLogos(
+                    context = activity,
+                    scope = activity.lifecycleScope,
+                    priorityFavCategoryId = favKey
+                ) {
                     refreshVisibleCachedCategoryLogos()
                     onFavoritesDirty()
                 }
