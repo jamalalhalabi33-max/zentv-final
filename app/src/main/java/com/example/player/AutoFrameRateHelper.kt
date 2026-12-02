@@ -32,12 +32,12 @@ class AutoFrameRateHelper(private val activity: Activity) {
 
         Log.d(tag, "Applying Auto Frame Rate for video fps: $frameRate")
 
-        // API 30+ Surface-level frame rate hint
+        // API 30+ Surface-level frame rate hint aligned with MediaCodecVideoRenderer FIXED_SOURCE
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && surface != null && surface.isValid) {
             try {
                 surface.setFrameRate(
                     frameRate,
-                    Surface.FRAME_RATE_COMPATIBILITY_DEFAULT
+                    Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE
                 )
             } catch (e: Exception) {
                 Log.w(tag, "Failed to set surface frame rate: ${e.message}")

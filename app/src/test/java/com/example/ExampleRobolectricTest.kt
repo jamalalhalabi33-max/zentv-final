@@ -2934,6 +2934,143 @@ class ExampleRobolectricTest {
         assertNotNull(lm)
         assertEquals("Matches grid must always have 2 matches per row", 2, lm!!.spanCount)
     }
+
+    @Test
+    fun `LiveLoadErrorHandlingPolicy retries at 0ms then 80ms and fails fast on expired tokens or parser errors`() {
+        val policy = com.example.player.LiveLoadErrorHandlingPolicy()
+        assertEquals(2, policy.getMinimumLoadableRetryCount(androidx.media3.common.C.DATA_TYPE_MEDIA))
+
+        val dummyUri = android.net.Uri.parse("http://cdn.example.com/live/123.ts")
+        val dummySpec = androidx.media3.datasource.DataSpec(dummyUri)
+        val loadEvent = androidx.media3.exoplayer.source.LoadEventInfo(0L, dummySpec, 0L)
+        val mediaLoad = androidx.media3.exoplayer.source.MediaLoadData(androidx.media3.common.C.DATA_TYPE_MEDIA)
+
+        // Transient IO timeout/socket error -> 0ms -> 80ms -> TIME_UNSET
+        val ioInfo1 = androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy.LoadErrorInfo(
+            loadEvent, mediaLoad, java.net.SocketTimeoutException("read timed out"), 1
+        )
+        val ioInfo2 = androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy.LoadErrorInfo(
+            loadEvent, mediaLoad, java.net.SocketTimeoutException("read timed out"), 2
+        )
+        val ioInfo3 = androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy.LoadErrorInfo(
+            loadEvent, mediaLoad, java.net.SocketTimeoutException("read timed out"), 3
+        )
+        assertEquals(0L, policy.getRetryDelayMsFor(ioInfo1))
+        assertEquals(80L, policy.getRetryDelayMsFor(ioInfo2))
+        assertEquals(androidx.media3.common.C.TIME_UNSET, policy.getRetryDelayMsFor(ioInfo3))
+
+        // HTTP 503 upstream blip retries immediately at 0ms
+        val http503 = androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException(
+            503, "Service Unavailable", null, emptyMap(), dummySpec, ByteArray(0)
+        )
+        assertEquals(
+            0L,
+            policy.getRetryDelayMsFor(
+                androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy.LoadErrorInfo(
+                    loadEvent, mediaLoad, http503, 1
+                )
+            )
+        )
+
+        // Expired token HTTP 401/403 or missing segment 404 or ParserException fails instantaneously
+        for (code in listOf(401, 403, 404, 410)) {
+            val nonRetryable = androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException(
+                code, "Auth/Missing", null, emptyMap(), dummySpec, ByteArray(0)
+            )
+            assertEquals(
+                "HTTP $code must fail instantaneously without backoff",
+                androidx.media3.common.C.TIME_UNSET,
+                policy.getRetryDelayMsFor(
+                    androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy.LoadErrorInfo(
+                        loadEvent, mediaLoad, nonRetryable, 1
+                    )
+                )
+            )
+        }
+        val parseErr = androidx.media3.common.ParserException.createForMalformedContainer("bad ts", null)
+        assertEquals(
+            androidx.media3.common.C.TIME_UNSET,
+            policy.getRetryDelayMsFor(
+                androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy.LoadErrorInfo(
+                    loadEvent, mediaLoad, parseErr, 1
+                )
+            )
+        )
+    }
+
+    @Test
+    fun `LiveBufferedDataSource coalesces 188-byte TS reads cleanly and handles EOF without data corruption`() {
+        val payload = ByteArray(100_000) { idx -> (idx % 251).toByte() }
+        var underlyingReadCalls = 0
+        val delegate = object : androidx.media3.datasource.BaseDataSource(true) {
+            private var pos = 0
+            override fun open(dataSpec: androidx.media3.datasource.DataSpec): Long {
+                pos = 0
+                return payload.size.toLong()
+            }
+            override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                underlyingReadCalls++
+                if (pos >= payload.size) return androidx.media3.common.C.RESULT_END_OF_INPUT
+                val chunk = minOf(length, payload.size - pos, 16_384)
+                System.arraycopy(payload, pos, buffer, offset, chunk)
+                pos += chunk
+                return chunk
+            }
+            override fun getUri(): android.net.Uri = android.net.Uri.parse("http://cdn.example.com/stream.ts")
+            override fun close() {}
+        }
+
+        val buffered = com.example.player.LiveBufferedDataSource(delegate, bufferSizeBytes = 64 * 1024)
+        buffered.open(androidx.media3.datasource.DataSpec(android.net.Uri.parse("http://cdn.example.com/stream.ts")))
+
+        val out = ByteArray(payload.size)
+        val packet = ByteArray(188)
+        var total = 0
+        while (true) {
+            val n = buffered.read(packet, 0, packet.size)
+            if (n == androidx.media3.common.C.RESULT_END_OF_INPUT) break
+            System.arraycopy(packet, 0, out, total, n)
+            total += n
+        }
+        buffered.close()
+
+        assertEquals(payload.size, total)
+        assertTrue("Byte-for-byte payload integrity must match", payload.contentEquals(out))
+        assertTrue(
+            "64KB read-ahead must slash 188B upstream reads (was $underlyingReadCalls)",
+            underlyingReadCalls < 15
+        )
+    }
+
+    @Test
+    fun `ZeroStreamEngine clamps live HLS playback speed at 1x and leaves VOD liveConfiguration unset`() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val settings = com.example.settings.SettingsManager(context).getSettings()
+
+        val liveEngine = com.example.player.ZeroStreamEngine(
+            context = context,
+            settings = settings,
+            isVodContent = false
+        )
+        liveEngine.initPlayer()
+        val liveHlsItem = liveEngine.buildMediaItem(android.net.Uri.parse("http://cdn.example.com/live/ch1.m3u8"))
+        assertEquals(androidx.media3.common.MimeTypes.APPLICATION_M3U8, liveHlsItem.localConfiguration?.mimeType)
+        assertEquals(2_500L, liveHlsItem.liveConfiguration.targetOffsetMs)
+        assertEquals(1.0f, liveHlsItem.liveConfiguration.minPlaybackSpeed)
+        assertEquals(1.0f, liveHlsItem.liveConfiguration.maxPlaybackSpeed)
+        liveEngine.release()
+
+        val vodEngine = com.example.player.ZeroStreamEngine(
+            context = context,
+            settings = settings,
+            isVodContent = true
+        )
+        vodEngine.initPlayer()
+        val vodItem = vodEngine.buildMediaItem(android.net.Uri.parse("http://cdn.example.com/vod/movie.m3u8"))
+        assertEquals(androidx.media3.common.C.TIME_UNSET, vodItem.liveConfiguration.targetOffsetMs)
+        vodEngine.release()
+    }
 }
+
 
 

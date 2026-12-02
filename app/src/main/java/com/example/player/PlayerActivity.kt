@@ -560,6 +560,7 @@ class PlayerActivity : AppCompatActivity() {
         forceStereoPcm: Boolean = false,
         recoveryTier: Int = 0
     ) {
+        streamUri.host?.let { FastDns.prewarm(it) }
         val container = rootContainer ?: return
         try {
             releaseActiveEngines(container)
@@ -606,7 +607,7 @@ class PlayerActivity : AppCompatActivity() {
                     isClickable = false
                     isFocusable = false
                     holder.setKeepScreenOn(true)
-                    holder.setFormat(PixelFormat.RGBA_8888)
+                    holder.setFormat(PixelFormat.OPAQUE)
                     holder.addCallback(object : SurfaceHolder.Callback {
                         override fun surfaceCreated(holder: SurfaceHolder) {
                             val fps = exoPlayer.videoFormat?.frameRate ?: 0f

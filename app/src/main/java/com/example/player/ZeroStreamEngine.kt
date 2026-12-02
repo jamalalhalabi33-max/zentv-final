@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
@@ -20,9 +21,10 @@ import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.Consumer
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
-import androidx.media3.exoplayer.DecoderReuseEvaluation
+import androidx.media3.exoplayer.DefaultLivePlaybackSpeedControl
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
@@ -30,13 +32,17 @@ import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
-import androidx.media3.exoplayer.mediacodec.MediaCodecAdapter
+import androidx.media3.exoplayer.audio.DefaultAudioTrackBufferSizeProvider
+import androidx.media3.exoplayer.hls.DefaultHlsExtractorFactory
+import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
 import androidx.media3.exoplayer.mediacodec.MediaCodecRenderer
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.exoplayer.upstream.DefaultAllocator
 import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
 import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
 import androidx.media3.exoplayer.video.VideoRendererEventListener
@@ -52,9 +58,11 @@ import com.example.settings.PlayerSettings
 import okhttp3.ConnectionPool
 import okhttp3.Cookie
 import okhttp3.CookieJar
+import okhttp3.Dispatcher
 import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
+import java.io.IOException
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -121,22 +129,28 @@ class ZeroStreamEngine(
         private set
 
     private lateinit var mediaSourceFactory: DefaultMediaSourceFactory
+    private var hlsMediaSourceFactory: HlsMediaSource.Factory? = null
     private var currentMediaItem: MediaItem? = null
     private var currentStreamUri: Uri? = null
-    private var detectedContainerMimeType: String? = null
+
+    @Volatile
+    private var latestResolvedHost: String? = null
 
     private var activeVideoDecoderName: String? = null
     private var activeAudioDecoderName: String? = null
 
     private var lastObservedPositionMs: Long = -1L
-    private var positionStallCount = 0
+    private var lastObservedBufferedMs: Long = -1L
+    private var lastPlaybackAdvanceElapsedMs: Long = 0L
+    private var lastBufferAdvanceElapsedMs: Long = 0L
     private var isWatchdogActive = false
 
-    private var lastWatchdogRefreshTs = 0L
+    private var lastRefreshElapsedMs = 0L
     private var consecutiveErrorCount = 0
     private var lastErrorTimestamp = 0L
     private var lastStaticResumePosMs: Long = 0L
     private var recoveryTriggered = false
+    private var pendingErrorRetryRunnable: Runnable? = null
     private val silentAudioProcessor = SilentAudioDetectorProcessor()
     private var silentAudioWatchdog: SilentAudioWatchdog? = null
 
@@ -144,7 +158,7 @@ class ZeroStreamEngine(
         override fun run() {
             checkStreamHealth()
             if (isWatchdogActive) {
-                handler.postDelayed(this, 1000L)
+                handler.postDelayed(this, WATCHDOG_INTERVAL_MS)
             }
         }
     }
@@ -165,18 +179,34 @@ class ZeroStreamEngine(
             }
         }
 
-        val okHttp = OkHttpClient.Builder()
-            .dns(FastDns)
-            .cookieJar(sessionCookieJar)
-            .connectTimeout(4000, TimeUnit.MILLISECONDS)
-            .readTimeout(12000, TimeUnit.MILLISECONDS)
-            .writeTimeout(4000, TimeUnit.MILLISECONDS)
-            .connectionPool(ConnectionPool(8, 45, TimeUnit.SECONDS))
-            .retryOnConnectionFailure(true)
-            .followRedirects(true)
-            .followSslRedirects(true)
-            .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
-            .build()
+        val okHttp = if (isVodContent) {
+            OkHttpClient.Builder()
+                .dns(FastDns)
+                .cookieJar(sessionCookieJar)
+                .connectTimeout(4000, TimeUnit.MILLISECONDS)
+                .readTimeout(12000, TimeUnit.MILLISECONDS)
+                .writeTimeout(4000, TimeUnit.MILLISECONDS)
+                .connectionPool(ConnectionPool(8, 45, TimeUnit.SECONDS))
+                .retryOnConnectionFailure(true)
+                .followRedirects(true)
+                .followSslRedirects(true)
+                .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
+                .build()
+        } else {
+            liveSharedBaseClient.newBuilder()
+                .cookieJar(sessionCookieJar)
+                .connectTimeout(2500, TimeUnit.MILLISECONDS)
+                .readTimeout(4500, TimeUnit.MILLISECONDS)
+                .writeTimeout(2500, TimeUnit.MILLISECONDS)
+                .addNetworkInterceptor { chain ->
+                    val req = chain.request()
+                    val host = req.url.host
+                    latestResolvedHost = host
+                    FastDns.prewarm(host)
+                    chain.proceed(req)
+                }
+                .build()
+        }
         httpClient = okHttp
 
         val userAgent = cleanHeaders["User-Agent"]
@@ -190,39 +220,81 @@ class ZeroStreamEngine(
             httpDataSourceFactory.setDefaultRequestProperties(cleanHeaders)
         }
 
-        val upstreamDataSourceFactory = DefaultDataSource.Factory(context, httpDataSourceFactory)
+        val baseUpstreamFactory: DataSource.Factory = DefaultDataSource.Factory(context, httpDataSourceFactory)
+        val upstreamDataSourceFactory: DataSource.Factory = if (isVodContent) {
+            baseUpstreamFactory
+        } else {
+            LiveBufferedDataSource.Factory(baseUpstreamFactory)
+        }
 
         val extractorsFactory = DefaultExtractorsFactory()
             .setTsExtractorFlags(
                 DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
                     DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS
             )
-            .setTsExtractorTimestampSearchBytes(600 * 188)
+            .setTsExtractorTimestampSearchBytes(if (isVodContent) 600 * 188 else 350 * 188)
             .setMp4ExtractorFlags(Mp4Extractor.FLAG_WORKAROUND_IGNORE_EDIT_LISTS)
             .setFragmentedMp4ExtractorFlags(FragmentedMp4Extractor.FLAG_WORKAROUND_IGNORE_EDIT_LISTS)
 
-        val capturingSubFactory = CapturingSubtitleParserFactory(
-            delegate = DefaultSubtitleParserFactory(),
-            buffer = liveCueBuffer
-        )
+        val liveLoadErrorPolicy = if (isVodContent) null else LiveLoadErrorHandlingPolicy()
+        val factory = DefaultMediaSourceFactory(upstreamDataSourceFactory, extractorsFactory)
+        if (isVodContent) {
+            val capturingSubFactory = CapturingSubtitleParserFactory(
+                delegate = DefaultSubtitleParserFactory(),
+                buffer = liveCueBuffer
+            )
+            factory.setSubtitleParserFactory(capturingSubFactory)
+            hlsMediaSourceFactory = null
+        } else {
+            factory.setLoadErrorHandlingPolicy(liveLoadErrorPolicy!!)
+                .setLiveTargetOffsetMs(LIVE_TARGET_OFFSET_MS)
+                .setLiveMinOffsetMs(LIVE_MIN_OFFSET_MS)
+                .setLiveMaxOffsetMs(LIVE_MAX_OFFSET_MS)
+                .setLiveMinSpeed(1.0f)
+                .setLiveMaxSpeed(1.0f)
 
-        mediaSourceFactory = DefaultMediaSourceFactory(upstreamDataSourceFactory, extractorsFactory)
-            .setSubtitleParserFactory(capturingSubFactory)
+            hlsMediaSourceFactory = HlsMediaSource.Factory(upstreamDataSourceFactory)
+                .setAllowChunklessPreparation(true)
+                .setExtractorFactory(
+                    DefaultHlsExtractorFactory(
+                        DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
+                            DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS,
+                        true
+                    )
+                )
+                .setLoadErrorHandlingPolicy(liveLoadErrorPolicy)
+        }
+        mediaSourceFactory = factory
 
         val isLowRam = isLowRamDevice()
         val maxHeapMb = Runtime.getRuntime().maxMemory() / (1024L * 1024L)
         val constrainedHeap = isLowRam || maxHeapMb <= 256L
-        val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(
-                if (constrainedHeap) 6_000 else 10_000,
-                if (constrainedHeap) 14_000 else 24_000,
-                if (isVodContent) 250 else 60,
-                if (isVodContent) 500 else 250
-            )
-            .setTargetBufferBytes(if (constrainedHeap) 16 * 1024 * 1024 else 32 * 1024 * 1024)
-            .setPrioritizeTimeOverSizeThresholds(true)
-            .setBackBuffer(if (constrainedHeap) 5_000 else 10_000, true)
-            .build()
+        val loadControl = if (isVodContent) {
+            DefaultLoadControl.Builder()
+                .setBufferDurationsMs(
+                    if (constrainedHeap) 6_000 else 10_000,
+                    if (constrainedHeap) 14_000 else 24_000,
+                    250,
+                    500
+                )
+                .setTargetBufferBytes(if (constrainedHeap) 16 * 1024 * 1024 else 32 * 1024 * 1024)
+                .setPrioritizeTimeOverSizeThresholds(true)
+                .setBackBuffer(if (constrainedHeap) 5_000 else 10_000, true)
+                .build()
+        } else {
+            DefaultLoadControl.Builder()
+                .setAllocator(DefaultAllocator(true, 64 * 1024))
+                .setBufferDurationsMs(
+                    if (constrainedHeap) 5_000 else 8_000,
+                    if (constrainedHeap) 12_000 else 20_000,
+                    180,
+                    550
+                )
+                .setTargetBufferBytes(if (constrainedHeap) 12 * 1024 * 1024 else 24 * 1024 * 1024)
+                .setPrioritizeTimeOverSizeThresholds(true)
+                .setBackBuffer(0, false)
+                .build()
+        }
 
         val trackSelector = DefaultTrackSelector(context).apply {
             val builder = buildUponParameters()
@@ -250,6 +322,9 @@ class ZeroStreamEngine(
             setAllowedVideoJoiningTimeMs(5000L)
             setEnableDecoderFallback(true)
             setMediaCodecSelector(buildCodecSelector())
+            if (!isVodContent && !settings.amlogicFix && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                forceEnableMediaCodecAsynchronousQueueing()
+            }
         }
 
         val bandwidthMeter = DefaultBandwidthMeter.Builder(context)
@@ -261,7 +336,7 @@ class ZeroStreamEngine(
             .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
             .build()
 
-        val exo = ExoPlayer.Builder(context, renderersFactory)
+        val exoBuilder = ExoPlayer.Builder(context, renderersFactory)
             .setTrackSelector(trackSelector)
             .setLoadControl(loadControl)
             .setMediaSourceFactory(mediaSourceFactory)
@@ -279,7 +354,17 @@ class ZeroStreamEngine(
             )
             .setSeekBackIncrementMs(10_000L)
             .setSeekForwardIncrementMs(10_000L)
-            .build()
+
+        if (!isVodContent) {
+            exoBuilder.setLivePlaybackSpeedControl(
+                DefaultLivePlaybackSpeedControl.Builder()
+                    .setFallbackMinPlaybackSpeed(1.0f)
+                    .setFallbackMaxPlaybackSpeed(1.0f)
+                    .build()
+            )
+        }
+
+        val exo = exoBuilder.build()
 
         silentAudioWatchdog = SilentAudioWatchdog(
             player = exo,
@@ -374,12 +459,13 @@ class ZeroStreamEngine(
 
     fun buildMediaItem(uri: Uri): MediaItem {
         currentStreamUri = uri
-        detectedContainerMimeType = null
+        latestResolvedHost = uri.host
         uri.host?.let { FastDns.prewarm(it) }
 
         val uriStr = uri.toString().lowercase(Locale.US)
         val builder = MediaItem.Builder().setUri(uri)
 
+        var resolvedMimeType: String? = null
         when {
             uriStr.endsWith(".m3u8") ||
                 uriStr.contains(".m3u8?") ||
@@ -387,18 +473,35 @@ class ZeroStreamEngine(
                 uriStr.contains("extension=m3u8") ||
                 uriStr.contains("output=m3u8") ||
                 uriStr.contains("type=m3u8") -> {
-                builder.setMimeType(MimeTypes.APPLICATION_M3U8)
+                resolvedMimeType = MimeTypes.APPLICATION_M3U8
+                builder.setMimeType(resolvedMimeType)
             }
             uriStr.endsWith(".mpd") ||
                 uriStr.contains(".mpd?") ||
                 uriStr.contains("/dash/") ||
                 uriStr.contains("extension=mpd") ||
                 uriStr.contains("output=mpd") -> {
-                builder.setMimeType(MimeTypes.APPLICATION_MPD)
+                resolvedMimeType = MimeTypes.APPLICATION_MPD
+                builder.setMimeType(resolvedMimeType)
             }
             uriStr.startsWith("rtsp://") -> {
-                builder.setMimeType(MimeTypes.APPLICATION_RTSP)
+                resolvedMimeType = MimeTypes.APPLICATION_RTSP
+                builder.setMimeType(resolvedMimeType)
             }
+        }
+
+        if (!isVodContent &&
+            (resolvedMimeType == MimeTypes.APPLICATION_M3U8 || resolvedMimeType == MimeTypes.APPLICATION_MPD)
+        ) {
+            builder.setLiveConfiguration(
+                MediaItem.LiveConfiguration.Builder()
+                    .setTargetOffsetMs(LIVE_TARGET_OFFSET_MS)
+                    .setMinOffsetMs(LIVE_MIN_OFFSET_MS)
+                    .setMaxOffsetMs(LIVE_MAX_OFFSET_MS)
+                    .setMinPlaybackSpeed(1.0f)
+                    .setMaxPlaybackSpeed(1.0f)
+                    .build()
+            )
         }
 
         return builder.build()
@@ -639,21 +742,6 @@ class ZeroStreamEngine(
         })
 
         exo.addListener(object : Player.Listener {
-            override fun onTracksChanged(tracks: Tracks) {
-                if (detectedContainerMimeType == null) {
-                    for (group in tracks.groups) {
-                        for (i in 0 until group.length) {
-                            val fmt: Format = group.getTrackFormat(i)
-                            if (!fmt.containerMimeType.isNullOrBlank()) {
-                                detectedContainerMimeType = fmt.containerMimeType
-                                break
-                            }
-                        }
-                        if (detectedContainerMimeType != null) break
-                    }
-                }
-            }
-
             override fun onPlaybackStateChanged(playbackState: Int) {
                 when (playbackState) {
                     Player.STATE_ENDED -> {
@@ -665,8 +753,11 @@ class ZeroStreamEngine(
                         }
                     }
                     Player.STATE_READY -> {
+                        val now = SystemClock.elapsedRealtime()
                         lastObservedPositionMs = exo.currentPosition
-                        positionStallCount = 0
+                        lastObservedBufferedMs = exo.bufferedPosition
+                        lastPlaybackAdvanceElapsedMs = now
+                        lastBufferAdvanceElapsedMs = now
                         consecutiveErrorCount = 0
                         if (!isVodContent && !exo.playWhenReady) {
                             exo.playWhenReady = true
@@ -691,13 +782,35 @@ class ZeroStreamEngine(
                 Log.w(tag, "Player error (${error.errorCodeName}): ${error.message}", error)
 
                 if (error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
-                    error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT
+                    error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
+                    error.cause is IOException
                 ) {
-                    FastDns.invalidate(currentStreamUri?.host)
+                    currentStreamUri?.host?.let {
+                        FastDns.invalidate(it)
+                        FastDns.prewarm(it)
+                    }
+                    latestResolvedHost?.let { host ->
+                        if (host != currentStreamUri?.host) {
+                            FastDns.invalidate(host)
+                            FastDns.prewarm(host)
+                        }
+                    }
                 }
 
                 if (isVodContent || isStaticLongVod(exo)) {
                     handleVodPlaybackError(exo, error)
+                    return
+                }
+
+                if (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) {
+                    Log.w(tag, "Behind live window — snapping back to live edge immediately")
+                    consecutiveErrorCount = 0
+                    val now = SystemClock.elapsedRealtime()
+                    lastPlaybackAdvanceElapsedMs = now
+                    lastBufferAdvanceElapsedMs = now
+                    exo.seekToDefaultPosition()
+                    exo.prepare()
+                    exo.playWhenReady = true
                     return
                 }
 
@@ -711,20 +824,33 @@ class ZeroStreamEngine(
                 }
 
                 if (settings.zeroRefreshEngine) {
-                    val now = System.currentTimeMillis()
-                    if (now - lastErrorTimestamp < 1500L) {
+                    val now = SystemClock.elapsedRealtime()
+                    if (now - lastErrorTimestamp < 2500L) {
                         consecutiveErrorCount++
                     } else {
                         consecutiveErrorCount = 1
                     }
                     lastErrorTimestamp = now
 
-                    val delayMs = if (consecutiveErrorCount > 5) 450L else 60L
-                    handler.postDelayed({
+                    val delayMs = when {
+                        consecutiveErrorCount <= 1 -> 0L
+                        consecutiveErrorCount == 2 -> 40L
+                        consecutiveErrorCount == 3 -> 120L
+                        else -> 300L
+                    }
+                    pendingErrorRetryRunnable?.let { handler.removeCallbacks(it) }
+                    val retryTask = Runnable {
+                        pendingErrorRetryRunnable = null
                         if (player == exo) {
                             triggerZeroMsRefresh(forceImmediate = true)
                         }
-                    }, delayMs)
+                    }
+                    pendingErrorRetryRunnable = retryTask
+                    if (delayMs == 0L) {
+                        handler.post(retryTask)
+                    } else {
+                        handler.postDelayed(retryTask, delayMs)
+                    }
                 }
             }
         })
@@ -788,13 +914,29 @@ class ZeroStreamEngine(
         }
     }
 
+    private fun createConfiguredMediaSource(item: MediaItem): MediaSource {
+        val hlsFactory = hlsMediaSourceFactory
+        if (!isVodContent &&
+            hlsFactory != null &&
+            item.localConfiguration?.mimeType == MimeTypes.APPLICATION_M3U8
+        ) {
+            return hlsFactory.createMediaSource(item)
+        }
+        return mediaSourceFactory.createMediaSource(item)
+    }
+
     fun playStream(mediaItem: MediaItem, startPositionMs: Long = 0L) {
         currentMediaItem = mediaItem
         lastStaticResumePosMs = startPositionMs.coerceAtLeast(0L)
         consecutiveErrorCount = 0
         recoveryTriggered = false
+        val now = SystemClock.elapsedRealtime()
+        lastObservedPositionMs = -1L
+        lastObservedBufferedMs = -1L
+        lastPlaybackAdvanceElapsedMs = now
+        lastBufferAdvanceElapsedMs = now
         player?.let { exo ->
-            val mediaSource = mediaSourceFactory.createMediaSource(mediaItem)
+            val mediaSource = createConfiguredMediaSource(mediaItem)
             if (startPositionMs > 0L) {
                 exo.setMediaSource(mediaSource, startPositionMs)
             } else {
@@ -812,12 +954,14 @@ class ZeroStreamEngine(
         val exo = player ?: return
         val item = currentMediaItem ?: return
 
-        if (!forceImmediate) {
-            val now = System.currentTimeMillis()
-            if (now - lastWatchdogRefreshTs < 2000L) {
-                return
-            }
-            lastWatchdogRefreshTs = now
+        val now = SystemClock.elapsedRealtime()
+        if (!forceImmediate && now - lastRefreshElapsedMs < MIN_WATCHDOG_REFRESH_GAP_MS) {
+            return
+        }
+        lastRefreshElapsedMs = now
+        pendingErrorRetryRunnable?.let {
+            handler.removeCallbacks(it)
+            pendingErrorRetryRunnable = null
         }
 
         if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -830,13 +974,14 @@ class ZeroStreamEngine(
     private fun executeSeamlessRefresh(exo: ExoPlayer, item: MediaItem) {
         try {
             if (player == null || player != exo) return
-            val effectiveItem = if (item.localConfiguration?.mimeType == null && !detectedContainerMimeType.isNullOrBlank()) {
-                item.buildUpon().setMimeType(detectedContainerMimeType).build()
-            } else {
-                item
-            }
+            val now = SystemClock.elapsedRealtime()
+            lastObservedPositionMs = -1L
+            lastObservedBufferedMs = -1L
+            lastPlaybackAdvanceElapsedMs = now
+            lastBufferAdvanceElapsedMs = now
 
-            exo.setMediaSource(mediaSourceFactory.createMediaSource(effectiveItem), true)
+            // Keep existing ExoPlayer + attached Surface untouched so last rendered frame stays visible (0 black screen)
+            exo.setMediaSource(createConfiguredMediaSource(item), true)
             exo.prepare()
             exo.playWhenReady = true
         } catch (e: Exception) {
@@ -847,8 +992,11 @@ class ZeroStreamEngine(
     private fun startWatchdog() {
         if (!settings.zeroRefreshEngine) return
         isWatchdogActive = true
+        val now = SystemClock.elapsedRealtime()
+        if (lastPlaybackAdvanceElapsedMs == 0L) lastPlaybackAdvanceElapsedMs = now
+        if (lastBufferAdvanceElapsedMs == 0L) lastBufferAdvanceElapsedMs = now
         handler.removeCallbacks(watchdogRunnable)
-        handler.postDelayed(watchdogRunnable, 1000L)
+        handler.postDelayed(watchdogRunnable, WATCHDOG_INTERVAL_MS)
     }
 
     private fun stopWatchdog() {
@@ -864,26 +1012,44 @@ class ZeroStreamEngine(
         }
 
         if (isStaticLongVod(exo)) {
-            positionStallCount = 0
             return
         }
 
-        if (exo.isPlaying) {
-            positionStallCount = 0
-            lastObservedPositionMs = exo.currentPosition
-            return
-        }
+        val now = SystemClock.elapsedRealtime()
+        if (lastPlaybackAdvanceElapsedMs == 0L) lastPlaybackAdvanceElapsedMs = now
+        if (lastBufferAdvanceElapsedMs == 0L) lastBufferAdvanceElapsedMs = now
 
         val currentPos = exo.currentPosition
-        if (currentPos == lastObservedPositionMs && currentPos > 0) {
-            positionStallCount++
-            if (positionStallCount >= 4) {
-                positionStallCount = 0
-                triggerZeroMsRefresh(forceImmediate = false)
-            }
-        } else {
-            positionStallCount = 0
+        val bufferedPos = exo.bufferedPosition
+
+        if (currentPos != lastObservedPositionMs) {
             lastObservedPositionMs = currentPos
+            lastPlaybackAdvanceElapsedMs = now
+        }
+        if (bufferedPos != lastObservedBufferedMs) {
+            lastObservedBufferedMs = bufferedPos
+            lastBufferAdvanceElapsedMs = now
+        }
+
+        val playStalledMs = now - lastPlaybackAdvanceElapsedMs
+        val bufStalledMs = now - lastBufferAdvanceElapsedMs
+
+        when (exo.playbackState) {
+            Player.STATE_BUFFERING -> {
+                // Dead socket / hung segment (including position 0 after connect/reconnect)
+                if ((playStalledMs >= DEAD_BUFFERING_STALL_MS && bufStalledMs >= DEAD_BUFFERING_STALL_MS) ||
+                    playStalledMs >= MAX_BUFFERING_STALL_MS
+                ) {
+                    triggerZeroMsRefresh(forceImmediate = false)
+                }
+            }
+            Player.STATE_READY -> {
+                // AudioTrack / decoder clock freeze while reporting STATE_READY
+                if (playStalledMs >= READY_FREEZE_STALL_MS) {
+                    triggerZeroMsRefresh(forceImmediate = false)
+                }
+            }
+            else -> {}
         }
     }
 
@@ -891,9 +1057,11 @@ class ZeroStreamEngine(
         silentAudioWatchdog?.stop()
         silentAudioWatchdog = null
         stopWatchdog()
+        pendingErrorRetryRunnable = null
         handler.removeCallbacksAndMessages(null)
         runCatching { player?.release() }
         player = null
+        hlsMediaSourceFactory = null
         currentMediaItem = null
     }
 
@@ -941,9 +1109,15 @@ class ZeroStreamEngine(
             enableFloatOutput: Boolean,
             enableAudioTrackPlaybackParams: Boolean
         ): AudioSink {
+            val bufferSizeProvider = DefaultAudioTrackBufferSizeProvider.Builder()
+                .setMinPcmBufferDurationUs(350_000)
+                .setMaxPcmBufferDurationUs(1_200_000)
+                .setPcmBufferMultiplicationFactor(6)
+                .build()
             return DefaultAudioSink.Builder(context)
                 .setEnableFloatOutput(enableFloatOutput)
                 .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                .setAudioTrackBufferSizeProvider(bufferSizeProvider)
                 .setAudioProcessors(arrayOf(silentAudioProcessor))
                 .build()
         }
@@ -959,7 +1133,7 @@ class ZeroStreamEngine(
         ) {
             val compatRenderer = object : MediaCodecVideoRenderer(
                 context,
-                MediaCodecAdapter.Factory.getDefault(context),
+                codecAdapterFactory,
                 mediaCodecSelector,
                 allowedVideoJoiningTimeMs,
                 enableDecoderFallback,
@@ -1003,7 +1177,37 @@ class ZeroStreamEngine(
 
     companion object {
         private const val MAX_RECOVERY_TIERS = 2
+        private const val WATCHDOG_INTERVAL_MS = 350L
+        private const val MIN_WATCHDOG_REFRESH_GAP_MS = 900L
+        private const val DEAD_BUFFERING_STALL_MS = 1_300L
+        private const val MAX_BUFFERING_STALL_MS = 2_600L
+        private const val READY_FREEZE_STALL_MS = 1_400L
+        private const val LIVE_TARGET_OFFSET_MS = 2_500L
+        private const val LIVE_MIN_OFFSET_MS = 1_000L
+        private const val LIVE_MAX_OFFSET_MS = 12_000L
+
         private val CODEC_NAME_REGEX = Regex("""Decoder(?:\s+init)?\s+failed:\s*([^\s,]+)""", RegexOption.IGNORE_CASE)
+
+        private val liveConnectionPool by lazy {
+            ConnectionPool(10, 60, TimeUnit.SECONDS)
+        }
+        private val liveDispatcher by lazy {
+            Dispatcher().apply {
+                maxRequests = 32
+                maxRequestsPerHost = 10
+            }
+        }
+        private val liveSharedBaseClient: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .dns(FastDns)
+                .dispatcher(liveDispatcher)
+                .connectionPool(liveConnectionPool)
+                .retryOnConnectionFailure(true)
+                .followRedirects(true)
+                .followSslRedirects(true)
+                .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
+                .build()
+        }
 
         val sessionBlacklistedCodecs: MutableSet<String> = ConcurrentHashMap.newKeySet()
 

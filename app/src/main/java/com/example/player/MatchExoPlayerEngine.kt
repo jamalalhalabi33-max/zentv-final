@@ -18,8 +18,10 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.DefaultLivePlaybackSpeedControl
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
@@ -27,6 +29,8 @@ import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioTrackBufferSizeProvider
+import androidx.media3.exoplayer.hls.DefaultHlsExtractorFactory
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -35,12 +39,15 @@ import androidx.media3.exoplayer.upstream.DefaultAllocator
 import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
 import androidx.media3.exoplayer.video.VideoRendererEventListener
 import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
 import com.example.data.matches.MatchRepository
 import com.example.data.matches.MatchServer
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
+import java.io.IOException
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -85,11 +92,19 @@ class MatchExoPlayerEngine(
     private val silentAudioProcessor = SilentAudioDetectorProcessor()
     private var silentAudioWatchdog: SilentAudioWatchdog? = null
 
+    @Volatile
+    private var latestResolvedHost: String? = null
+
     private var hlsMediaSourceFactory: HlsMediaSource.Factory? = null
     private var defaultMediaSourceFactory: DefaultMediaSourceFactory? = null
 
     fun initPlayer(): ExoPlayer {
         val matchOkHttp: OkHttpClient = MatchRepository.getHttpClient().newBuilder()
+            .dns(FastDns)
+            .connectTimeout(3_000, TimeUnit.MILLISECONDS)
+            .readTimeout(5_500, TimeUnit.MILLISECONDS)
+            .writeTimeout(3_000, TimeUnit.MILLISECONDS)
+            .retryOnConnectionFailure(true)
             .protocols(listOf(Protocol.HTTP_1_1, Protocol.HTTP_2))
             .addInterceptor { chain ->
                 val hdrs = activeHeadersRef.get()
@@ -103,28 +118,59 @@ class MatchExoPlayerEngine(
                 }
                 chain.proceed(reqBuilder.build())
             }
+            .addNetworkInterceptor { chain ->
+                val req = chain.request()
+                val host = req.url.host
+                latestResolvedHost = host
+                FastDns.prewarm(host)
+                chain.proceed(req)
+            }
             .build()
 
         val httpDataSourceFactory = OkHttpDataSource.Factory(matchOkHttp)
             .setUserAgent(MatchRepository.DEFAULT_USER_AGENT)
 
-        val dataSourceFactory = DefaultDataSource.Factory(context, httpDataSourceFactory)
-        val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory, DefaultExtractorsFactory())
+        val baseUpstreamFactory: DataSource.Factory = DefaultDataSource.Factory(context, httpDataSourceFactory)
+        val dataSourceFactory: DataSource.Factory = LiveBufferedDataSource.Factory(baseUpstreamFactory)
+        val liveLoadErrorPolicy = LiveLoadErrorHandlingPolicy()
+        val extractorsFactory = DefaultExtractorsFactory()
+            .setTsExtractorFlags(
+                DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
+                    DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS
+            )
+            .setTsExtractorTimestampSearchBytes(350 * 188)
+
+        val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory)
+            .setLoadErrorHandlingPolicy(liveLoadErrorPolicy)
+            .setLiveTargetOffsetMs(2_500L)
+            .setLiveMinOffsetMs(1_000L)
+            .setLiveMaxOffsetMs(12_000L)
+            .setLiveMinSpeed(1.0f)
+            .setLiveMaxSpeed(1.0f)
         defaultMediaSourceFactory = mediaSourceFactory
         hlsMediaSourceFactory = HlsMediaSource.Factory(dataSourceFactory)
             .setAllowChunklessPreparation(true)
+            .setExtractorFactory(
+                DefaultHlsExtractorFactory(
+                    DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
+                        DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS,
+                    true
+                )
+            )
+            .setLoadErrorHandlingPolicy(liveLoadErrorPolicy)
 
         val constrained = isLowMemoryDevice()
         val loadControl = DefaultLoadControl.Builder()
             .setAllocator(DefaultAllocator(true, 64 * 1024))
             .setBufferDurationsMs(
-                if (constrained) 6_000 else 10_000,
-                if (constrained) 15_000 else 24_000,
-                400,
-                900
+                if (constrained) 5_000 else 8_000,
+                if (constrained) 12_000 else 20_000,
+                200,
+                600
             )
             .setTargetBufferBytes(if (constrained) 12 * 1024 * 1024 else 24 * 1024 * 1024)
-            .setPrioritizeTimeOverSizeThresholds(false)
+            .setPrioritizeTimeOverSizeThresholds(true)
+            .setBackBuffer(0, false)
             .build()
 
         val trackSelector = DefaultTrackSelector(context).apply {
@@ -143,6 +189,9 @@ class MatchExoPlayerEngine(
             setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF)
             setEnableDecoderFallback(true)
             setMediaCodecSelector(buildCodecSelector())
+            if (!forceSoftwareVideo && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                forceEnableMediaCodecAsynchronousQueueing()
+            }
         }
 
         val audioAttributes = AudioAttributes.Builder()
@@ -157,6 +206,12 @@ class MatchExoPlayerEngine(
             .setAudioAttributes(audioAttributes, false)
             .setWakeMode(C.WAKE_MODE_NETWORK)
             .setUsePlatformDiagnostics(false)
+            .setLivePlaybackSpeedControl(
+                DefaultLivePlaybackSpeedControl.Builder()
+                    .setFallbackMinPlaybackSpeed(1.0f)
+                    .setFallbackMaxPlaybackSpeed(1.0f)
+                    .build()
+            )
             .build()
 
         exo.addAnalyticsListener(object : AnalyticsListener {
@@ -273,9 +328,11 @@ class MatchExoPlayerEngine(
             builder.setMimeType(MimeTypes.APPLICATION_M3U8)
                 .setLiveConfiguration(
                     MediaItem.LiveConfiguration.Builder()
-                        .setTargetOffsetMs(4_000)
-                        .setMinOffsetMs(2_000)
+                        .setTargetOffsetMs(2_500)
+                        .setMinOffsetMs(1_000)
                         .setMaxOffsetMs(12_000)
+                        .setMinPlaybackSpeed(1.0f)
+                        .setMaxPlaybackSpeed(1.0f)
                         .build()
                 )
         }
@@ -311,11 +368,13 @@ class MatchExoPlayerEngine(
         }
 
         if (error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
-            error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT
+            error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
+            error.cause is IOException
         ) {
             candidateUrls.getOrNull(candidateIdx)?.let { u ->
                 FastDns.invalidate(Uri.parse(u).host)
             }
+            latestResolvedHost?.let { FastDns.invalidate(it) }
         }
 
         ZeroStreamEngine.extractFailedCodecName(error, activeVideoDecoderName, activeAudioDecoderName)?.let { codec ->
@@ -413,9 +472,15 @@ class MatchExoPlayerEngine(
             enableFloatOutput: Boolean,
             enableAudioTrackPlaybackParams: Boolean
         ): AudioSink {
+            val bufferSizeProvider = DefaultAudioTrackBufferSizeProvider.Builder()
+                .setMinPcmBufferDurationUs(350_000)
+                .setMaxPcmBufferDurationUs(1_200_000)
+                .setPcmBufferMultiplicationFactor(6)
+                .build()
             return DefaultAudioSink.Builder(context)
                 .setEnableFloatOutput(enableFloatOutput)
                 .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                .setAudioTrackBufferSizeProvider(bufferSizeProvider)
                 .setAudioProcessors(arrayOf(silentAudioProcessor))
                 .build()
         }

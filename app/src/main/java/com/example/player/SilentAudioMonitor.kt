@@ -49,14 +49,15 @@ class SilentAudioDetectorProcessor : BaseAudioProcessor() {
         val remaining = inputBuffer.remaining()
         if (remaining <= 0) return
 
-        totalBytesQueued += remaining
-        val bytesPerSecond = inputAudioFormat.bytesPerFrame.toLong() * inputAudioFormat.sampleRate.toLong()
-        if (bytesPerSecond > 0L) {
-            totalPcmMs += (remaining * 1000L) / bytesPerSecond
-        }
-
-        if (!nonZeroAudioObserved && hasAudibleSignal(inputBuffer, inputAudioFormat.encoding)) {
-            nonZeroAudioObserved = true
+        if (!nonZeroAudioObserved) {
+            totalBytesQueued += remaining
+            val bytesPerSecond = inputAudioFormat.bytesPerFrame.toLong() * inputAudioFormat.sampleRate.toLong()
+            if (bytesPerSecond > 0L) {
+                totalPcmMs += (remaining * 1000L) / bytesPerSecond
+            }
+            if (hasAudibleSignal(inputBuffer, inputAudioFormat.encoding)) {
+                nonZeroAudioObserved = true
+            }
         }
 
         val outputBuffer = replaceOutputBuffer(remaining)
