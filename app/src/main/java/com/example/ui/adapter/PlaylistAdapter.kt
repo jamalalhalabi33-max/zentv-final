@@ -29,6 +29,10 @@ class PlaylistAdapter(
         }
     }
 
+    fun findPositionByPlaylistId(playlistId: String): Int {
+        return currentList.indexOfFirst { it.id == playlistId }
+    }
+
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): PlaylistViewHolder {
         val view = LayoutInflater.from(parent.context).inflate(R.layout.item_playlist_card, parent, false)
         return PlaylistViewHolder(view)

@@ -156,6 +156,22 @@ class StalkerBrowseAdapter(
         return RecyclerView.NO_POSITION
     }
 
+    fun findPositionByCategoryId(categoryId: String): Int {
+        for (i in items.indices) {
+            val row = items[i]
+            if (row is StalkerListItem.CategoryRow && row.category.id == categoryId) return i
+        }
+        return RecyclerView.NO_POSITION
+    }
+
+    fun findPositionBySection(mediaType: StalkerMediaType): Int {
+        for (i in items.indices) {
+            val row = items[i]
+            if (row is StalkerListItem.SectionRow && row.mediaType == mediaType) return i
+        }
+        return RecyclerView.NO_POSITION
+    }
+
     fun updateCategoryFavorite(position: Int, isFavorite: Boolean, categoryId: String? = null) {
         var resolvedPos = if (position in items.indices) {
             val atPos = items[position] as? StalkerListItem.CategoryRow

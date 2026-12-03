@@ -57,6 +57,9 @@ class StalkerController(
     private val onReturnToFavorites: () -> Unit,
     private val onFavoritesDirty: () -> Unit,
     private val onStateChanged: (() -> Unit)? = null,
+    private val unifiedHomeMode: Boolean = false,
+    private val onExitPortalToRoot: ((portalId: String?) -> Unit)? = null,
+    private val onPortalsChanged: ((addedPortalId: String?) -> Unit)? = null,
     private val onLaunchPlayback: (
         streamUrl: String,
         headers: Map<String, String>,
@@ -100,6 +103,16 @@ class StalkerController(
     private var pageJob: Job? = null
     private var loadGeneration: Int = 0
     private var latestConfig: Configuration? = null
+
+    private var lastPortalPos: Int = RecyclerView.NO_POSITION
+    private var lastPortalId: String? = null
+    private var lastSectionType: StalkerMediaType? = null
+    private var lastCategoryPos: Int = RecyclerView.NO_POSITION
+    private var lastCategoryId: String? = null
+    private var lastShowPos: Int = RecyclerView.NO_POSITION
+    private var lastShowId: String? = null
+    private var lastSeasonPos: Int = RecyclerView.NO_POSITION
+    private var lastSeasonId: String? = null
 
     val adapter: StalkerBrowseAdapter = StalkerBrowseAdapter(
         onPortalClick = { portal -> openPortal(portal) },
@@ -192,7 +205,7 @@ class StalkerController(
     fun getTopBarTitle(): String {
         val portalName = activePortal?.name ?: ""
         return when (level) {
-            0 -> activity.getString(R.string.nav_stalker)
+            0 -> activity.getString(if (unifiedHomeMode) R.string.nav_home else R.string.nav_stalker)
             1 -> portalName
             2 -> "$portalName • ${activeMediaType.label}"
             3 -> {
@@ -209,12 +222,30 @@ class StalkerController(
             return activity.getString(R.string.nav_favorites)
         }
         return when (level) {
-            1 -> activity.getString(R.string.nav_stalker)
+            1 -> activity.getString(if (unifiedHomeMode) R.string.nav_home else R.string.nav_stalker)
             2 -> activePortal?.name ?: "Portal"
             3 -> activeMediaType.label
             4 -> activeCategory?.title ?: activeMediaType.label
             else -> activeShow?.name ?: "Seasons"
         }
+    }
+
+    fun resetToRoot() {
+        loadGeneration++
+        fetchJob?.cancel()
+        pageJob?.cancel()
+        level = 0
+        showingCachedFavCategoryId = null
+        adapter.showCachedChannelLogos = false
+        returnToFavoritesOnBack = false
+        activePortal = null
+        activeCategory = null
+        activeShow = null
+        activeSeason = null
+        hasMore = false
+        loadingMore = false
+        rvStalker.visibility = View.GONE
+        onBadgeUpdate(null)
     }
 
     private fun restorePortalUiFocus() {
@@ -268,7 +299,11 @@ class StalkerController(
                 progressLoading.visibility = View.GONE
                 Toast.makeText(activity, "Added '${verified.name}'", Toast.LENGTH_SHORT).show()
                 returnToFavoritesOnBack = false
-                loadPortals(focusGrid = true)
+                if (unifiedHomeMode) {
+                    onPortalsChanged?.invoke(verified.id)
+                } else {
+                    loadPortals(focusGrid = true)
+                }
             } catch (e: Throwable) {
                 if (e is CancellationException) throw e
                 progressLoading.visibility = View.GONE
@@ -284,7 +319,11 @@ class StalkerController(
                             cachedPortals = null
                             Toast.makeText(activity, "Saved '${tempPortal.name}'", Toast.LENGTH_SHORT).show()
                             returnToFavoritesOnBack = false
-                            loadPortals(focusGrid = true)
+                            if (unifiedHomeMode) {
+                                onPortalsChanged?.invoke(tempPortal.id)
+                            } else {
+                                loadPortals(focusGrid = true)
+                            }
                         }
                     }
                     .setNegativeButton("Edit") { d, _ ->
@@ -317,7 +356,11 @@ class StalkerController(
         }
     }
 
-    fun loadPortals(focusGrid: Boolean = true) {
+    fun loadPortals(
+        focusGrid: Boolean = true,
+        restorePortalId: String? = null,
+        restorePortalPos: Int = RecyclerView.NO_POSITION
+    ) {
         loadGeneration++
         fetchJob?.cancel()
         pageJob?.cancel()
@@ -355,15 +398,36 @@ class StalkerController(
                 rvStalker.visibility = View.VISIBLE
                 onTopBarUpdate()
                 adapter.submitList(portals.map { StalkerListItem.PortalRow(it) }) {
-                    if (focusGrid && !activity.isFinishing && !activity.isDestroyed && rvStalker.isAttachedToWindow) {
-                        rvStalker.requestFocus()
+                    if (expectedGen == loadGeneration &&
+                        !activity.isFinishing &&
+                        !activity.isDestroyed &&
+                        rvStalker.isAttachedToWindow
+                    ) {
+                        val targetPos = when {
+                            restorePortalId != null -> adapter.findPositionByItemId(restorePortalId)
+                                .takeIf { it >= 0 } ?: restorePortalPos
+                            else -> restorePortalPos
+                        }
+                        if (targetPos in portals.indices) {
+                            restoreFocus(targetPos, restorePortalId)
+                        } else if (focusGrid) {
+                            rvStalker.requestFocus()
+                        }
                     }
                 }
             }
         }
     }
 
-    fun openPortal(portal: StalkerPortal) {
+    fun openPortal(
+        portal: StalkerPortal,
+        restoreSectionType: StalkerMediaType? = null
+    ) {
+        lastPortalId = portal.id
+        if (level == 0 && !unifiedHomeMode) {
+            val pos = adapter.findPositionByItemId(portal.id)
+            if (pos >= 0) lastPortalPos = pos
+        }
         loadGeneration++
         fetchJob?.cancel()
         pageJob?.cancel()
@@ -390,16 +454,30 @@ class StalkerController(
         rvStalker.visibility = View.VISIBLE
         adapter.submitList(sections) {
             if (!activity.isFinishing && !activity.isDestroyed && rvStalker.isAttachedToWindow) {
-                rvStalker.scrollToPosition(0)
-                rvStalker.requestFocus()
+                val targetPos = restoreSectionType?.let { adapter.findPositionBySection(it) } ?: 0
+                val safePos = if (targetPos in sections.indices) targetPos else 0
+                rvStalker.scrollToPosition(safePos)
+                rvStalker.post {
+                    if (!activity.isFinishing && !activity.isDestroyed && rvStalker.isAttachedToWindow) {
+                        rvStalker.findViewHolderForAdapterPosition(safePos)?.itemView?.requestFocus()
+                            ?: rvStalker.requestFocus()
+                    }
+                }
             }
         }
         onTopBarUpdate()
         onStateChanged?.invoke()
     }
 
-    fun openSection(mediaType: StalkerMediaType) {
+    fun openSection(
+        mediaType: StalkerMediaType,
+        restoreCategoryId: String? = null,
+        restoreCategoryPos: Int = RecyclerView.NO_POSITION
+    ) {
         val portal = activePortal ?: return
+        if (level == 1) {
+            lastSectionType = mediaType
+        }
         loadGeneration++
         fetchJob?.cancel()
         pageJob?.cancel()
@@ -478,8 +556,25 @@ class StalkerController(
                         !activity.isDestroyed &&
                         rvStalker.isAttachedToWindow
                     ) {
-                        rvStalker.scrollToPosition(0)
-                        rvStalker.requestFocus()
+                        val targetPos = when {
+                            restoreCategoryId != null -> adapter.findPositionByCategoryId(restoreCategoryId)
+                                .takeIf { it >= 0 }
+                                ?: restoreCategoryPos.takeIf { it in parsed.indices }
+                                ?: 0
+                            restoreCategoryPos in parsed.indices -> restoreCategoryPos
+                            else -> 0
+                        }
+                        rvStalker.scrollToPosition(targetPos)
+                        rvStalker.post {
+                            if (expectedGen == loadGeneration &&
+                                !activity.isFinishing &&
+                                !activity.isDestroyed &&
+                                rvStalker.isAttachedToWindow
+                            ) {
+                                rvStalker.findViewHolderForAdapterPosition(targetPos)?.itemView?.requestFocus()
+                                    ?: rvStalker.requestFocus()
+                            }
+                        }
                     }
                 }
             } catch (e: Throwable) {
@@ -501,6 +596,11 @@ class StalkerController(
         focusGrid: Boolean = true,
         cachedMode: Boolean = false
     ) {
+        if (level == 2) {
+            lastCategoryId = category.id
+            val catPos = adapter.findPositionByCategoryId(category.id)
+            if (catPos >= 0) lastCategoryPos = catPos
+        }
         val portalId = activePortal?.id ?: ""
         val isFav = category.isFavorite || (portalId.isNotEmpty() && db.isStalkerFavorite(portalId, category.mediaType, StalkerItemKind.CATEGORY, category.id))
         val favId = if (portalId.isNotEmpty()) db.buildStalkerFavoriteId(portalId, category.mediaType, StalkerItemKind.CATEGORY, category.id) else null
@@ -540,7 +640,7 @@ class StalkerController(
         }
 
         if (level == 0) {
-            if (clean.isEmpty()) return
+            if (unifiedHomeMode || clean.isEmpty()) return
             activity.lifecycleScope.launch {
                 val targetPortal = activePortal ?: cachedPortals?.firstOrNull()
                     ?: withContext(Dispatchers.IO) { db.getStalkerPortals().firstOrNull() }
@@ -798,6 +898,15 @@ class StalkerController(
     private fun openContainerItem(item: StalkerMediaItem, fromFavorites: Boolean = false) {
         if (fromFavorites) {
             returnToFavoritesOnBack = true
+        } else {
+            val pos = adapter.findPositionByItemId(item.id)
+            if (level <= 3) {
+                lastShowId = item.id
+                if (pos >= 0) lastShowPos = pos
+            } else {
+                lastSeasonId = item.id
+                if (pos >= 0) lastSeasonPos = pos
+            }
         }
         val portal = activePortal ?: return
         adapter.setImageHeaders(StalkerPortalClient.buildImageHeaders(portal))
@@ -1030,7 +1139,12 @@ class StalkerController(
         }
     }
 
-    private fun displayCachedFavoriteCategory(favCatId: String, focusGrid: Boolean) {
+    private fun displayCachedFavoriteCategory(
+        favCatId: String,
+        focusGrid: Boolean,
+        restoreId: String? = null,
+        restoreScrollPos: Int = RecyclerView.NO_POSITION
+    ) {
         val expectedGen = ++loadGeneration
         fetchJob?.cancel()
         pageJob?.cancel()
@@ -1065,9 +1179,32 @@ class StalkerController(
                 rvStalker.visibility = View.VISIBLE
                 (rvStalker.layoutManager as? GridLayoutManager)?.spanSizeLookup?.invalidateSpanIndexCache()
                 adapter.submitList(cached.map { StalkerListItem.MediaRow(it) }) {
-                    if (focusGrid && !activity.isFinishing && !activity.isDestroyed && rvStalker.isAttachedToWindow) {
-                        rvStalker.scrollToPosition(0)
-                        rvStalker.requestFocus()
+                    if (expectedGen == loadGeneration &&
+                        !activity.isFinishing &&
+                        !activity.isDestroyed &&
+                        rvStalker.isAttachedToWindow
+                    ) {
+                        val targetPos = when {
+                            restoreId != null -> adapter.findPositionByItemId(restoreId)
+                                .takeIf { it >= 0 }
+                                ?: restoreScrollPos.takeIf { it in cached.indices }
+                                ?: 0
+                            restoreScrollPos in cached.indices -> restoreScrollPos
+                            else -> 0
+                        }
+                        if (focusGrid || restoreId != null || restoreScrollPos >= 0) {
+                            rvStalker.scrollToPosition(targetPos)
+                            rvStalker.post {
+                                if (expectedGen == loadGeneration &&
+                                    !activity.isFinishing &&
+                                    !activity.isDestroyed &&
+                                    rvStalker.isAttachedToWindow
+                                ) {
+                                    rvStalker.findViewHolderForAdapterPosition(targetPos)?.itemView?.requestFocus()
+                                        ?: rvStalker.requestFocus()
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1293,6 +1430,10 @@ class StalkerController(
         }
     }
 
+    fun deletePortalPublic(portal: StalkerPortal) = deletePortal(portal)
+
+    fun showRenamePortalDialogPublic(portal: StalkerPortal) = showRenamePortalDialog(portal)
+
     private fun deletePortal(portal: StalkerPortal) {
         activity.lifecycleScope.launch {
             val removedLogos = withContext(Dispatchers.IO) {
@@ -1310,7 +1451,11 @@ class StalkerController(
             cachedPortals = null
             onFavoritesDirty()
             Toast.makeText(activity, "Deleted '${portal.name}'", Toast.LENGTH_SHORT).show()
-            loadPortals(focusGrid = true)
+            if (unifiedHomeMode) {
+                onPortalsChanged?.invoke(null)
+            } else {
+                loadPortals(focusGrid = true)
+            }
         }
     }
 
@@ -1338,7 +1483,11 @@ class StalkerController(
                         cachedPortals = null
                         onFavoritesDirty()
                         Toast.makeText(activity, "Renamed to '$newName'", Toast.LENGTH_SHORT).show()
-                        loadPortals(focusGrid = true)
+                        if (unifiedHomeMode) {
+                            onPortalsChanged?.invoke(portal.id)
+                        } else {
+                            loadPortals(focusGrid = true)
+                        }
                     }
                 }
                 d.dismiss()
@@ -1379,6 +1528,8 @@ class StalkerController(
         when (level) {
             5 -> {
                 level = 4
+                val restoreId = activeSeason?.id ?: lastSeasonId
+                val restorePos = lastSeasonPos
                 activeSeason = null
                 val show = activeShow
                 onTopBarUpdate()
@@ -1388,34 +1539,75 @@ class StalkerController(
                         append = false,
                         focusGrid = true,
                         movieIdOverride = show.movieId.ifBlank { show.id },
-                        seasonIdOverride = "0"
+                        seasonIdOverride = "0",
+                        restoreId = restoreId,
+                        restoreScrollPos = restorePos
                     )
                 }
             }
             4 -> {
+                val restoreId = activeShow?.id ?: lastShowId
+                val restorePos = lastShowPos
                 activeShow = null
                 activeSeason = null
                 level = 3
                 onTopBarUpdate()
                 val cachedFavId = showingCachedFavCategoryId
                 if (cachedFavId != null) {
-                    displayCachedFavoriteCategory(cachedFavId, focusGrid = true)
+                    displayCachedFavoriteCategory(
+                        favCatId = cachedFavId,
+                        focusGrid = true,
+                        restoreId = restoreId,
+                        restoreScrollPos = restorePos
+                    )
                 } else {
-                    loadItemsPage(page = 1, append = false, focusGrid = true)
+                    loadItemsPage(
+                        page = 1,
+                        append = false,
+                        focusGrid = true,
+                        restoreId = restoreId,
+                        restoreScrollPos = restorePos
+                    )
                 }
             }
             3 -> {
                 showingCachedFavCategoryId = null
                 adapter.showCachedChannelLogos = false
                 val mediaType = activeMediaType
+                val prevCatId = activeCategory?.id ?: lastCategoryId
                 activeCategory = null
-                openSection(mediaType)
+                openSection(
+                    mediaType = mediaType,
+                    restoreCategoryId = prevCatId,
+                    restoreCategoryPos = lastCategoryPos
+                )
             }
             2 -> {
                 val portal = activePortal
-                if (portal != null) openPortal(portal) else loadPortals(focusGrid = true)
+                val prevSection = lastSectionType ?: activeMediaType
+                if (portal != null) {
+                    openPortal(portal, restoreSectionType = prevSection)
+                } else {
+                    loadPortals(
+                        focusGrid = true,
+                        restorePortalId = lastPortalId,
+                        restorePortalPos = lastPortalPos
+                    )
+                }
             }
-            1 -> loadPortals(focusGrid = true)
+            1 -> {
+                val exitId = activePortal?.id ?: lastPortalId
+                if (unifiedHomeMode && onExitPortalToRoot != null) {
+                    resetToRoot()
+                    onExitPortalToRoot.invoke(exitId)
+                } else {
+                    loadPortals(
+                        focusGrid = true,
+                        restorePortalId = exitId,
+                        restorePortalPos = lastPortalPos
+                    )
+                }
+            }
         }
         onStateChanged?.invoke()
         return true
@@ -1428,6 +1620,15 @@ class StalkerController(
         obj.put("mediaType", activeMediaType.name)
         obj.put("returnToFavoritesOnBack", returnToFavoritesOnBack)
         obj.put("searchQuery", activeSearchQuery)
+        obj.put("lastPortalPos", lastPortalPos)
+        obj.put("lastPortalId", lastPortalId ?: "")
+        obj.put("lastSectionType", lastSectionType?.name ?: "")
+        obj.put("lastCategoryPos", lastCategoryPos)
+        obj.put("lastCategoryId", lastCategoryId ?: "")
+        obj.put("lastShowPos", lastShowPos)
+        obj.put("lastShowId", lastShowId ?: "")
+        obj.put("lastSeasonPos", lastSeasonPos)
+        obj.put("lastSeasonId", lastSeasonId ?: "")
 
         val lm = rvStalker.layoutManager as? GridLayoutManager
         val focusedChild = rvStalker.focusedChild
@@ -1461,21 +1662,48 @@ class StalkerController(
         fallbackId: String? = null
     ) {
         if (jsonText.isNullOrBlank()) {
-            loadPortals(focusGrid = focusGrid)
+            if (unifiedHomeMode && onExitPortalToRoot != null) {
+                resetToRoot()
+                onExitPortalToRoot.invoke(null)
+            } else {
+                loadPortals(focusGrid = focusGrid)
+            }
             return
         }
         val obj = runCatching { org.json.JSONObject(jsonText) }.getOrNull()
         if (obj == null) {
-            loadPortals(focusGrid = focusGrid)
+            if (unifiedHomeMode && onExitPortalToRoot != null) {
+                resetToRoot()
+                onExitPortalToRoot.invoke(null)
+            } else {
+                loadPortals(focusGrid = focusGrid)
+            }
             return
         }
 
         val targetLevel = obj.optInt("level", 0)
         val portalId = obj.optString("portalId", "")
         if (targetLevel <= 0 || portalId.isBlank()) {
-            loadPortals(focusGrid = focusGrid)
+            if (unifiedHomeMode && onExitPortalToRoot != null) {
+                resetToRoot()
+                onExitPortalToRoot.invoke(null)
+            } else {
+                loadPortals(focusGrid = focusGrid)
+            }
             return
         }
+
+        lastPortalPos = obj.optInt("lastPortalPos", RecyclerView.NO_POSITION)
+        lastPortalId = obj.optString("lastPortalId", "").takeIf { it.isNotBlank() } ?: portalId
+        lastSectionType = obj.optString("lastSectionType", "").takeIf { it.isNotBlank() }?.let {
+            runCatching { StalkerMediaType.valueOf(it) }.getOrNull()
+        }
+        lastCategoryPos = obj.optInt("lastCategoryPos", RecyclerView.NO_POSITION)
+        lastCategoryId = obj.optString("lastCategoryId", "").takeIf { it.isNotBlank() }
+        lastShowPos = obj.optInt("lastShowPos", RecyclerView.NO_POSITION)
+        lastShowId = obj.optString("lastShowId", "").takeIf { it.isNotBlank() }
+        lastSeasonPos = obj.optInt("lastSeasonPos", RecyclerView.NO_POSITION)
+        lastSeasonId = obj.optString("lastSeasonId", "").takeIf { it.isNotBlank() }
 
         val mediaType = runCatching {
             StalkerMediaType.valueOf(obj.optString("mediaType", StalkerMediaType.ITV.name))
@@ -1497,6 +1725,9 @@ class StalkerController(
                 isFavorite = it.optBoolean("isFavorite", false)
             )
         }
+        if (lastCategoryId == null && restoredCategory != null) {
+            lastCategoryId = restoredCategory.id
+        }
         val restoredShow = obj.optJSONObject("show")?.let { jsonToMediaItem(it) }
         val restoredSeason = obj.optJSONObject("season")?.let { jsonToMediaItem(it) }
 
@@ -1511,7 +1742,12 @@ class StalkerController(
             }
             if (expectedGen != loadGeneration) return@launch
             if (portal == null) {
-                loadPortals(focusGrid = focusGrid)
+                if (unifiedHomeMode && onExitPortalToRoot != null) {
+                    resetToRoot()
+                    onExitPortalToRoot.invoke(null)
+                } else {
+                    loadPortals(focusGrid = focusGrid)
+                }
                 return@launch
             }
 
@@ -1525,8 +1761,12 @@ class StalkerController(
             adapter.setImageHeaders(StalkerPortalClient.buildImageHeaders(portal))
 
             when (targetLevel) {
-                1 -> openPortal(portal)
-                2 -> openSection(mediaType)
+                1 -> openPortal(portal, restoreSectionType = lastSectionType)
+                2 -> openSection(
+                    mediaType = mediaType,
+                    restoreCategoryId = lastCategoryId,
+                    restoreCategoryPos = if (lastCategoryPos >= 0) lastCategoryPos else effectivePos
+                )
                 3 -> {
                     level = 3
                     onTopBarUpdate()

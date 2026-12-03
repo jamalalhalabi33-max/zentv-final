@@ -97,6 +97,16 @@ class FavoritesAdapter(
         return RecyclerView.NO_POSITION
     }
 
+    fun findPositionByFavoriteCategoryId(categoryId: String): Int {
+        for (i in 0 until itemCount) {
+            val item = getItem(i)
+            if (item is FavoriteListItem.CategoryItem && item.category.id == categoryId) {
+                return i
+            }
+        }
+        return RecyclerView.NO_POSITION
+    }
+
     fun findPositionByStalkerFavoriteId(favId: String): Int {
         for (i in 0 until itemCount) {
             when (val item = getItem(i)) {

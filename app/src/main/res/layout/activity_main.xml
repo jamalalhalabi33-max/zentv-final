@@ -1,11 +1,21 @@
 <?xml version="1.0" encoding="utf-8"?>
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
     android:id="@+id/root_main_container"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="@drawable/bg_cinema_atmosphere"
     android:layoutDirection="ltr"
     android:orientation="horizontal">
+
+    <!-- MOBILE PORTRAIT TOP CHROME (HIDDEN ON TV & LANDSCAPE) -->
+    <LinearLayout
+        android:id="@+id/mobile_top_chrome"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:background="@drawable/bg_mobile_top_bar"
+        android:orientation="vertical"
+        android:visibility="gone" />
 
     <!-- SIDE NAVIGATION RAIL (ALWAYS LEFT IN ALL LOCALES) -->
     <LinearLayout
@@ -42,7 +52,7 @@
                     android:layout_height="wrap_content"
                     android:fontFamily="@font/unbounded"
                     android:letterSpacing="0.03"
-                    android:text="ZenTV"
+                    android:text="@string/app_name"
                     android:textColor="#FFFFFF"
                     android:textSize="24sp"
                     android:textStyle="bold" />
@@ -97,8 +107,8 @@
 
             <ImageView
                 android:id="@+id/btn_clear_search"
-                android:layout_width="24dp"
-                android:layout_height="24dp"
+                android:layout_width="28dp"
+                android:layout_height="28dp"
                 android:clickable="true"
                 android:contentDescription="Clear"
                 android:focusable="true"
@@ -107,7 +117,7 @@
                 android:visibility="gone" />
         </LinearLayout>
 
-        <!-- NAVIGATION ITEMS CONTAINER -->
+        <!-- 4 CONSOLIDATED NAVIGATION ITEMS -->
         <LinearLayout
             android:id="@+id/ll_nav_tabs_container"
             android:layout_width="match_parent"
@@ -115,7 +125,7 @@
             android:orientation="vertical">
 
             <LinearLayout
-                android:id="@+id/nav_tab_playlists"
+                android:id="@+id/nav_tab_home"
                 android:layout_width="match_parent"
                 android:layout_height="48dp"
                 android:layout_marginBottom="6dp"
@@ -128,20 +138,20 @@
                 android:paddingEnd="12dp">
 
                 <ImageView
-                    android:id="@+id/iv_nav_playlists"
+                    android:id="@+id/iv_nav_home"
                     android:layout_width="25dp"
                     android:layout_height="25dp"
-                    android:contentDescription="Channels"
+                    android:contentDescription="@string/nav_home"
                     android:scaleType="fitCenter"
-                    android:src="@drawable/ic_nav_playlists" />
+                    android:src="@drawable/ic_nav_home" />
 
                 <TextView
-                    android:id="@+id/tv_nav_playlists"
+                    android:id="@+id/tv_nav_home"
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
                     android:layout_marginStart="12dp"
                     android:layout_weight="1"
-                    android:text="@string/nav_playlists"
+                    android:text="@string/nav_home"
                     android:textColor="@color/zen_text_primary"
                     android:textSize="13.5sp"
                     android:textStyle="bold" />
@@ -164,7 +174,7 @@
                     android:id="@+id/iv_nav_favorites"
                     android:layout_width="25dp"
                     android:layout_height="25dp"
-                    android:contentDescription="Favorites"
+                    android:contentDescription="@string/nav_favorites"
                     android:scaleType="fitCenter"
                     android:src="@drawable/ic_nav_favorites" />
 
@@ -175,39 +185,6 @@
                     android:layout_marginStart="12dp"
                     android:layout_weight="1"
                     android:text="@string/nav_favorites"
-                    android:textColor="@color/zen_text_primary"
-                    android:textSize="13.5sp"
-                    android:textStyle="bold" />
-            </LinearLayout>
-
-            <LinearLayout
-                android:id="@+id/nav_tab_stalker"
-                android:layout_width="match_parent"
-                android:layout_height="48dp"
-                android:layout_marginBottom="6dp"
-                android:background="@drawable/bg_nav_item"
-                android:clickable="true"
-                android:focusable="true"
-                android:gravity="center_vertical"
-                android:orientation="horizontal"
-                android:paddingStart="12dp"
-                android:paddingEnd="12dp">
-
-                <ImageView
-                    android:id="@+id/iv_nav_stalker"
-                    android:layout_width="25dp"
-                    android:layout_height="25dp"
-                    android:contentDescription="Stalker"
-                    android:scaleType="fitCenter"
-                    android:src="@drawable/ic_nav_stalker" />
-
-                <TextView
-                    android:id="@+id/tv_nav_stalker"
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_marginStart="12dp"
-                    android:layout_weight="1"
-                    android:text="@string/nav_stalker"
                     android:textColor="@color/zen_text_primary"
                     android:textSize="13.5sp"
                     android:textStyle="bold" />
@@ -263,7 +240,7 @@
                     android:id="@+id/iv_nav_settings"
                     android:layout_width="25dp"
                     android:layout_height="25dp"
-                    android:contentDescription="Players"
+                    android:contentDescription="@string/nav_settings"
                     android:scaleType="fitCenter"
                     android:src="@drawable/ic_nav_settings" />
 
@@ -287,11 +264,11 @@
             android:layout_height="0dp"
             android:layout_weight="1" />
 
-        <!-- BOTTOM ACTION: ADD PLAYLIST -->
+        <!-- BOTTOM ACTION: ADD SOURCE (OPENS M3U / STALKER PICKER) -->
         <Button
             android:id="@+id/btn_add_playlist"
             android:layout_width="match_parent"
-            android:layout_height="44dp"
+            android:layout_height="46dp"
             android:background="@drawable/bg_button"
             android:drawableStart="@drawable/ic_add"
             android:drawablePadding="8dp"
@@ -324,25 +301,26 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:gravity="center_vertical"
-            android:minHeight="42dp"
+            android:minHeight="44dp"
             android:orientation="horizontal">
 
             <LinearLayout
                 android:id="@+id/btn_playlist_back"
                 android:layout_width="wrap_content"
-                android:layout_height="34dp"
+                android:layout_height="38dp"
                 android:layout_marginEnd="12dp"
                 android:background="@drawable/bg_button_secondary"
                 android:clickable="true"
                 android:focusable="true"
                 android:gravity="center_vertical"
-                android:paddingStart="10dp"
-                android:paddingEnd="12dp"
+                android:minHeight="38dp"
+                android:paddingStart="12dp"
+                android:paddingEnd="14dp"
                 android:visibility="gone">
 
                 <ImageView
-                    android:layout_width="15dp"
-                    android:layout_height="15dp"
+                    android:layout_width="16dp"
+                    android:layout_height="16dp"
                     android:contentDescription="Back"
                     android:src="@drawable/ic_back" />
 
@@ -364,7 +342,7 @@
                 android:ellipsize="end"
                 android:fontFamily="@font/unbounded"
                 android:maxLines="1"
-                android:text="@string/nav_playlists"
+                android:text="@string/nav_home"
                 android:textColor="@color/zen_text_primary"
                 android:textSize="18sp"
                 android:textStyle="bold" />
@@ -381,27 +359,6 @@
                 android:textColor="#121212"
                 android:textSize="11sp"
                 android:textStyle="bold"
-                android:visibility="gone" />
-
-            <Button
-                android:id="@+id/btn_add_stalker_portal"
-                android:layout_width="wrap_content"
-                android:layout_height="42dp"
-                android:layout_marginStart="10dp"
-                android:background="@drawable/bg_button"
-                android:drawableStart="@drawable/ic_add"
-                android:drawablePadding="6dp"
-                android:focusable="true"
-                android:fontFamily="@font/unbounded_extrabold"
-                android:letterSpacing="0.03"
-                android:nextFocusDown="@id/rv_stalker"
-                android:nextFocusLeft="@id/nav_tab_stalker"
-                android:paddingStart="14dp"
-                android:paddingEnd="14dp"
-                android:text="@string/action_add_portal"
-                android:textAllCaps="false"
-                android:textColor="#121212"
-                android:textSize="12sp"
                 android:visibility="gone" />
 
             <LinearLayout
@@ -429,7 +386,7 @@
                     android:layout_height="18dp"
                     android:contentDescription="@null"
                     android:src="@drawable/ic_refresh"
-                    android:tint="@color/zen_gold" />
+                    app:tint="@color/zen_gold" />
 
                 <TextView
                     android:id="@+id/tv_refresh_matches_label"
@@ -454,7 +411,7 @@
             android:indeterminate="true"
             android:visibility="gone" />
 
-        <!-- VIEW FLIPPER WITH SMOOTH CROSS-FADE TRANSITIONS -->
+        <!-- VIEW FLIPPER: 0=HOME, 1=FAVORITES, 2=MATCHES, 3=SETTINGS -->
         <ViewFlipper
             android:id="@+id/content_flipper"
             android:layout_width="match_parent"
@@ -462,12 +419,11 @@
             android:layout_marginTop="8dp"
             android:layout_weight="1">
 
-            <!-- 0: CHANNELS & PLAYLISTS VIEW -->
+            <!-- 0: UNIFIED HOME VIEW (M3U PLAYLISTS + STALKER PORTALS) -->
             <FrameLayout
                 android:layout_width="match_parent"
                 android:layout_height="match_parent">
 
-                <!-- SOULFUL EMPTY STATE FOR PLAYLISTS -->
                 <LinearLayout
                     android:id="@+id/layout_playlist_empty"
                     android:layout_width="match_parent"
@@ -479,15 +435,16 @@
                     <FrameLayout
                         android:layout_width="72dp"
                         android:layout_height="72dp"
-                        android:background="@drawable/bg_card_channel">
+                        android:background="@drawable/bg_settings_icon_box">
 
                         <ImageView
-                            android:layout_width="40dp"
-                            android:layout_height="40dp"
+                            android:layout_width="38dp"
+                            android:layout_height="38dp"
                             android:layout_gravity="center"
-                            android:contentDescription="TV"
+                            android:contentDescription="@string/nav_home"
                             android:scaleType="fitCenter"
-                            android:src="@drawable/ic_tv_placeholder" />
+                            android:src="@drawable/ic_nav_home"
+                            app:tint="@color/zen_gold" />
                     </FrameLayout>
 
                     <TextView
@@ -496,7 +453,7 @@
                         android:layout_height="wrap_content"
                         android:layout_marginTop="16dp"
                         android:fontFamily="@font/unbounded"
-                        android:text="Your Personal Cinema"
+                        android:text="@string/empty_home_title"
                         android:textColor="@color/zen_text_primary"
                         android:textSize="16sp"
                         android:textStyle="bold" />
@@ -508,14 +465,14 @@
                         android:layout_marginTop="6dp"
                         android:gravity="center"
                         android:maxWidth="360dp"
-                        android:text="Add your M3U playlist URL or local file to explore live channels."
+                        android:text="@string/empty_home_sub"
                         android:textColor="@color/zen_text_secondary"
                         android:textSize="13sp" />
 
                     <Button
                         android:id="@+id/btn_empty_add_playlist"
                         android:layout_width="wrap_content"
-                        android:layout_height="42dp"
+                        android:layout_height="48dp"
                         android:layout_marginTop="18dp"
                         android:background="@drawable/bg_button"
                         android:drawableStart="@drawable/ic_add"
@@ -523,8 +480,9 @@
                         android:focusable="true"
                         android:fontFamily="@font/unbounded_extrabold"
                         android:letterSpacing="0.04"
-                        android:paddingStart="18dp"
-                        android:paddingEnd="18dp"
+                        android:minHeight="48dp"
+                        android:paddingStart="20dp"
+                        android:paddingEnd="20dp"
                         android:text="@string/action_add_playlist"
                         android:textAllCaps="false"
                         android:textColor="#121212"
@@ -566,6 +524,18 @@
                     android:overScrollMode="never"
                     android:requiresFadingEdge="vertical"
                     android:visibility="gone" />
+
+                <androidx.recyclerview.widget.RecyclerView
+                    android:id="@+id/rv_stalker"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:clipChildren="true"
+                    android:clipToPadding="true"
+                    android:descendantFocusability="afterDescendants"
+                    android:fadingEdgeLength="14dp"
+                    android:overScrollMode="never"
+                    android:requiresFadingEdge="vertical"
+                    android:visibility="gone" />
             </FrameLayout>
 
             <!-- 1: FAVORITES VIEW -->
@@ -573,7 +543,6 @@
                 android:layout_width="match_parent"
                 android:layout_height="match_parent">
 
-                <!-- SOULFUL EMPTY STATE FOR FAVORITES -->
                 <LinearLayout
                     android:id="@+id/layout_favorites_empty"
                     android:layout_width="match_parent"
@@ -585,15 +554,16 @@
                     <FrameLayout
                         android:layout_width="72dp"
                         android:layout_height="72dp"
-                        android:background="@drawable/bg_card_channel">
+                        android:background="@drawable/bg_settings_icon_box">
 
                         <ImageView
                             android:layout_width="38dp"
                             android:layout_height="38dp"
                             android:layout_gravity="center"
-                            android:contentDescription="Favorites"
+                            android:contentDescription="@string/nav_favorites"
                             android:scaleType="fitCenter"
-                            android:src="@drawable/ic_nav_favorites" />
+                            android:src="@drawable/ic_nav_favorites"
+                            app:tint="@color/zen_gold" />
                     </FrameLayout>
 
                     <TextView
@@ -631,111 +601,7 @@
                     android:visibility="gone" />
             </FrameLayout>
 
-            <!-- 2: STALKER PORTALS VIEW -->
-            <FrameLayout
-                android:layout_width="match_parent"
-                android:layout_height="match_parent">
-
-                <LinearLayout
-                    android:id="@+id/layout_stalker_empty"
-                    android:layout_width="match_parent"
-                    android:layout_height="match_parent"
-                    android:gravity="center"
-                    android:orientation="vertical"
-                    android:padding="24dp">
-
-                    <FrameLayout
-                        android:layout_width="72dp"
-                        android:layout_height="72dp"
-                        android:background="@drawable/bg_card_channel">
-
-                        <ImageView
-                            android:layout_width="38dp"
-                            android:layout_height="38dp"
-                            android:layout_gravity="center"
-                            android:contentDescription="Stalker"
-                            android:scaleType="fitCenter"
-                            android:src="@drawable/ic_nav_stalker" />
-                    </FrameLayout>
-
-                    <TextView
-                        android:id="@+id/tv_stalker_empty"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="16dp"
-                        android:fontFamily="@font/unbounded"
-                        android:text="No Stalker Portals"
-                        android:textColor="@color/zen_text_primary"
-                        android:textSize="16sp"
-                        android:textStyle="bold" />
-
-                    <TextView
-                        android:id="@+id/tv_stalker_empty_sub"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="6dp"
-                        android:gravity="center"
-                        android:maxWidth="380dp"
-                        android:text="Add a Stalker, Ministra, or STB portal URL and MAC address to stream Live TV, Movies, and Shows."
-                        android:textColor="@color/zen_text_secondary"
-                        android:textSize="13sp" />
-
-                    <Button
-                        android:id="@+id/btn_empty_add_stalker_portal"
-                        android:layout_width="wrap_content"
-                        android:layout_height="48dp"
-                        android:layout_marginTop="18dp"
-                        android:background="@drawable/bg_button"
-                        android:drawableStart="@drawable/ic_add"
-                        android:drawablePadding="8dp"
-                        android:focusable="true"
-                        android:fontFamily="@font/unbounded_extrabold"
-                        android:letterSpacing="0.04"
-                        android:nextFocusLeft="@id/nav_tab_stalker"
-                        android:nextFocusUp="@id/btn_add_stalker_portal"
-                        android:paddingStart="18dp"
-                        android:paddingEnd="18dp"
-                        android:text="@string/action_add_portal"
-                        android:textAllCaps="false"
-                        android:textColor="#121212"
-                        android:textSize="13sp" />
-                </LinearLayout>
-
-                <androidx.recyclerview.widget.RecyclerView
-                    android:id="@+id/rv_stalker"
-                    android:layout_width="match_parent"
-                    android:layout_height="match_parent"
-                    android:clipChildren="true"
-                    android:clipToPadding="true"
-                    android:descendantFocusability="afterDescendants"
-                    android:fadingEdgeLength="14dp"
-                    android:overScrollMode="never"
-                    android:requiresFadingEdge="vertical"
-                    android:visibility="gone" />
-            </FrameLayout>
-
-            <!-- 3: PLAYERS SETTINGS VIEW -->
-            <FrameLayout
-                android:layout_width="match_parent"
-                android:layout_height="match_parent"
-                android:paddingStart="6dp"
-                android:paddingEnd="10dp">
-
-                <androidx.recyclerview.widget.RecyclerView
-                    android:id="@+id/rv_players"
-                    android:layout_width="match_parent"
-                    android:layout_height="match_parent"
-                    android:clipChildren="true"
-                    android:clipToPadding="true"
-                    android:descendantFocusability="afterDescendants"
-                    android:fadingEdgeLength="14dp"
-                    android:overScrollMode="never"
-                    android:paddingTop="4dp"
-                    android:paddingBottom="14dp"
-                    android:requiresFadingEdge="vertical" />
-            </FrameLayout>
-
-            <!-- 4: TODAY'S MATCHES VIEW -->
+            <!-- 2: TODAY'S MATCHES VIEW -->
             <FrameLayout
                 android:layout_width="match_parent"
                 android:layout_height="match_parent">
@@ -751,7 +617,7 @@
                     <FrameLayout
                         android:layout_width="72dp"
                         android:layout_height="72dp"
-                        android:background="@drawable/bg_card_channel">
+                        android:background="@drawable/bg_settings_icon_box">
 
                         <ImageView
                             android:layout_width="38dp"
@@ -759,7 +625,8 @@
                             android:layout_gravity="center"
                             android:contentDescription="@string/nav_matches"
                             android:scaleType="fitCenter"
-                            android:src="@drawable/ic_nav_matches" />
+                            android:src="@drawable/ic_nav_matches"
+                            app:tint="@color/zen_gold" />
                     </FrameLayout>
 
                     <TextView
@@ -788,6 +655,27 @@
                     android:paddingBottom="14dp"
                     android:requiresFadingEdge="vertical"
                     android:visibility="gone" />
+            </FrameLayout>
+
+            <!-- 3: SETTINGS VIEW -->
+            <FrameLayout
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:paddingStart="4dp"
+                android:paddingEnd="4dp">
+
+                <androidx.recyclerview.widget.RecyclerView
+                    android:id="@+id/rv_players"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:clipChildren="true"
+                    android:clipToPadding="true"
+                    android:descendantFocusability="afterDescendants"
+                    android:fadingEdgeLength="14dp"
+                    android:overScrollMode="never"
+                    android:paddingTop="4dp"
+                    android:paddingBottom="16dp"
+                    android:requiresFadingEdge="vertical" />
             </FrameLayout>
 
         </ViewFlipper>

@@ -5,57 +5,98 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.ImageView
 import android.widget.TextView
+import androidx.annotation.StringRes
 import androidx.core.content.ContextCompat
 import androidx.recyclerview.widget.RecyclerView
 import com.example.R
 import com.example.data.model.VideoPlayerApp
+import com.example.data.settings.LiveFrameMotionMode
+import com.example.data.settings.StarterTab
 import com.example.ui.util.FocusUtils
 
 sealed class PlayerListRow {
+    data class SectionHeader(@param:StringRes val titleRes: Int) : PlayerListRow()
     data class PlayerOption(val app: VideoPlayerApp) : PlayerListRow()
     data class LiveM3u8Setting(val enabled: Boolean) : PlayerListRow()
+    data class FrameBlendingSetting(val enabled: Boolean) : PlayerListRow()
+    data class FrameInterpolationSetting(val enabled: Boolean) : PlayerListRow()
+    data class StarterTabSetting(val starterTab: StarterTab) : PlayerListRow()
     data class GeminiApiKeySetting(val apiKey: String) : PlayerListRow()
 }
 
 class PlayerAdapter(
     private val onPlayerSelected: (VideoPlayerApp) -> Unit,
     private val onLiveM3u8Toggled: (Boolean) -> Unit = {},
+    private val onLiveFrameMotionChanged: (LiveFrameMotionMode) -> Unit = {},
+    private val onStarterTabClick: () -> Unit = {},
     private val onGeminiApiKeyClick: () -> Unit = {}
 ) : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
 
     private val items = mutableListOf<PlayerListRow>()
     private var selectedPackage: String? = null
     private var liveM3u8Enabled: Boolean = false
+    private var motionMode: LiveFrameMotionMode = LiveFrameMotionMode.OFF
+    private var starterTab: StarterTab = StarterTab.FAVORITES
     private var geminiApiKey: String = ""
 
     companion object {
         private const val VIEW_TYPE_PLAYER = 0
         private const val VIEW_TYPE_SETTING_M3U8 = 1
         private const val VIEW_TYPE_SETTING_GEMINI = 2
-
-        internal fun maskApiKey(rawKey: String): String {
-            val clean = rawKey.trim()
-            if (clean.length <= 4) return clean
-            return "••••" + clean.takeLast(4)
-        }
+        private const val VIEW_TYPE_SETTING_FRAME_BLENDING = 3
+        private const val VIEW_TYPE_SETTING_FRAME_INTERPOLATION = 4
+        private const val VIEW_TYPE_SETTING_STARTER_TAB = 5
+        private const val VIEW_TYPE_HEADER = 6
     }
 
     fun submitData(
         newList: List<VideoPlayerApp>,
         currentPrefPackage: String?,
         liveM3u8Enabled: Boolean = false,
+        liveFrameMotionMode: LiveFrameMotionMode = LiveFrameMotionMode.OFF,
+        starterTab: StarterTab = StarterTab.FAVORITES,
         geminiApiKey: String = ""
     ) {
         items.clear()
-        for (app in newList) {
-            items.add(PlayerListRow.PlayerOption(app))
+        if (newList.isNotEmpty()) {
+            items.add(PlayerListRow.SectionHeader(R.string.settings_section_playback))
+            for (app in newList) {
+                items.add(PlayerListRow.PlayerOption(app))
+            }
         }
+        items.add(PlayerListRow.SectionHeader(R.string.settings_section_motion))
         items.add(PlayerListRow.LiveM3u8Setting(liveM3u8Enabled))
+        items.add(
+            PlayerListRow.FrameBlendingSetting(
+                liveFrameMotionMode == LiveFrameMotionMode.FRAME_BLENDING
+            )
+        )
+        items.add(
+            PlayerListRow.FrameInterpolationSetting(
+                liveFrameMotionMode == LiveFrameMotionMode.FRAME_INTERPOLATION_60FPS
+            )
+        )
+        items.add(PlayerListRow.SectionHeader(R.string.settings_section_general))
+        items.add(PlayerListRow.StarterTabSetting(starterTab))
         items.add(PlayerListRow.GeminiApiKeySetting(geminiApiKey))
+
         selectedPackage = currentPrefPackage
         this.liveM3u8Enabled = liveM3u8Enabled
+        this.motionMode = liveFrameMotionMode
+        this.starterTab = starterTab
         this.geminiApiKey = geminiApiKey
         notifyDataSetChanged()
+    }
+
+    fun updateStarterTab(newTab: StarterTab) {
+        this.starterTab = newTab
+        val idx = items.indexOfFirst { it is PlayerListRow.StarterTabSetting }
+        if (idx >= 0) {
+            items[idx] = PlayerListRow.StarterTabSetting(newTab)
+            notifyItemChanged(idx)
+        } else {
+            notifyDataSetChanged()
+        }
     }
 
     fun updateGeminiApiKey(newKey: String) {
@@ -70,18 +111,49 @@ class PlayerAdapter(
         }
     }
 
+    private fun applyLiveFrameMotionMode(nextMode: LiveFrameMotionMode) {
+        this.motionMode = nextMode
+        val blendIdx = items.indexOfFirst { it is PlayerListRow.FrameBlendingSetting }
+        if (blendIdx >= 0) {
+            items[blendIdx] = PlayerListRow.FrameBlendingSetting(
+                nextMode == LiveFrameMotionMode.FRAME_BLENDING
+            )
+            notifyItemChanged(blendIdx)
+        }
+        val interpIdx = items.indexOfFirst { it is PlayerListRow.FrameInterpolationSetting }
+        if (interpIdx >= 0) {
+            items[interpIdx] = PlayerListRow.FrameInterpolationSetting(
+                nextMode == LiveFrameMotionMode.FRAME_INTERPOLATION_60FPS
+            )
+            notifyItemChanged(interpIdx)
+        }
+        onLiveFrameMotionChanged(nextMode)
+    }
+
     override fun getItemViewType(position: Int): Int {
         return when (items[position]) {
+            is PlayerListRow.SectionHeader -> VIEW_TYPE_HEADER
             is PlayerListRow.PlayerOption -> VIEW_TYPE_PLAYER
             is PlayerListRow.LiveM3u8Setting -> VIEW_TYPE_SETTING_M3U8
+            is PlayerListRow.FrameBlendingSetting -> VIEW_TYPE_SETTING_FRAME_BLENDING
+            is PlayerListRow.FrameInterpolationSetting -> VIEW_TYPE_SETTING_FRAME_INTERPOLATION
+            is PlayerListRow.StarterTabSetting -> VIEW_TYPE_SETTING_STARTER_TAB
             is PlayerListRow.GeminiApiKeySetting -> VIEW_TYPE_SETTING_GEMINI
         }
     }
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder {
-        val view = LayoutInflater.from(parent.context).inflate(R.layout.item_player_row, parent, false)
+        val inflater = LayoutInflater.from(parent.context)
+        if (viewType == VIEW_TYPE_HEADER) {
+            val headerView = inflater.inflate(R.layout.item_settings_header, parent, false)
+            return HeaderViewHolder(headerView)
+        }
+        val view = inflater.inflate(R.layout.item_player_row, parent, false)
         return when (viewType) {
             VIEW_TYPE_SETTING_M3U8 -> SettingToggleViewHolder(view)
+            VIEW_TYPE_SETTING_FRAME_BLENDING -> FrameMotionToggleViewHolder(view, isInterpolation = false)
+            VIEW_TYPE_SETTING_FRAME_INTERPOLATION -> FrameMotionToggleViewHolder(view, isInterpolation = true)
+            VIEW_TYPE_SETTING_STARTER_TAB -> StarterTabViewHolder(view)
             VIEW_TYPE_SETTING_GEMINI -> GeminiKeyViewHolder(view)
             else -> PlayerViewHolder(view)
         }
@@ -89,19 +161,35 @@ class PlayerAdapter(
 
     override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
         when (val row = items[position]) {
+            is PlayerListRow.SectionHeader -> (holder as HeaderViewHolder).bind(row.titleRes)
             is PlayerListRow.PlayerOption -> (holder as PlayerViewHolder).bind(row.app)
             is PlayerListRow.LiveM3u8Setting -> (holder as SettingToggleViewHolder).bind(liveM3u8Enabled)
+            is PlayerListRow.FrameBlendingSetting -> (holder as FrameMotionToggleViewHolder).bind(
+                motionMode == LiveFrameMotionMode.FRAME_BLENDING
+            )
+            is PlayerListRow.FrameInterpolationSetting -> (holder as FrameMotionToggleViewHolder).bind(
+                motionMode == LiveFrameMotionMode.FRAME_INTERPOLATION_60FPS
+            )
+            is PlayerListRow.StarterTabSetting -> (holder as StarterTabViewHolder).bind(starterTab)
             is PlayerListRow.GeminiApiKeySetting -> (holder as GeminiKeyViewHolder).bind(geminiApiKey)
         }
     }
 
     override fun getItemCount(): Int = items.size
 
+    inner class HeaderViewHolder(itemView: View) : RecyclerView.ViewHolder(itemView) {
+        private val tvHeader: TextView = itemView.findViewById(R.id.tv_settings_section_header)
+        fun bind(@StringRes titleRes: Int) {
+            tvHeader.setText(titleRes)
+        }
+    }
+
     inner class PlayerViewHolder(itemView: View) : RecyclerView.ViewHolder(itemView) {
         private val ivIcon: ImageView = itemView.findViewById(R.id.iv_player_icon)
         private val tvName: TextView = itemView.findViewById(R.id.tv_player_name)
-        private val tvPkg: TextView = itemView.findViewById(R.id.tv_player_pkg)
         private val tvSelected: TextView = itemView.findViewById(R.id.tv_player_selected)
+        private val ivCheck: ImageView = itemView.findViewById(R.id.iv_setting_check)
+        private val ivChevron: ImageView = itemView.findViewById(R.id.iv_setting_chevron)
 
         init {
             FocusUtils.applyFocusHighlight(itemView, scale = 1.0f, elevationDp = 0f)
@@ -109,17 +197,23 @@ class PlayerAdapter(
         }
 
         fun bind(player: VideoPlayerApp) {
+            val ctx = itemView.context
             tvName.text = player.label
-            tvPkg.text = when {
-                player.isBuiltIn -> itemView.context.getString(R.string.player_built_in_desc)
-                player.isSystemDefault -> "System Intent Chooser"
-                else -> player.packageName
-            }
+            itemView.tag = if (player.isBuiltIn) "setting_player_builtin" else null
 
-            if (player.icon != null) {
-                ivIcon.setImageDrawable(player.icon)
-            } else {
-                ivIcon.setImageResource(R.drawable.ic_play)
+            when {
+                player.icon != null -> {
+                    ivIcon.clearColorFilter()
+                    ivIcon.setImageDrawable(player.icon)
+                }
+                player.isSystemDefault -> {
+                    ivIcon.setImageResource(R.drawable.ic_tune)
+                    ivIcon.setColorFilter(ContextCompat.getColor(ctx, R.color.zen_gold))
+                }
+                else -> {
+                    ivIcon.setImageResource(R.drawable.ic_play)
+                    ivIcon.setColorFilter(ContextCompat.getColor(ctx, R.color.zen_gold))
+                }
             }
 
             val isSelected = if (player.isSystemDefault) {
@@ -128,10 +222,9 @@ class PlayerAdapter(
                 player.packageName == selectedPackage
             }
 
-            tvSelected.text = "ACTIVE"
-            tvSelected.setBackgroundResource(R.drawable.bg_badge)
-            tvSelected.setTextColor(ContextCompat.getColor(itemView.context, R.color.zen_gold))
-            tvSelected.visibility = if (isSelected) View.VISIBLE else View.GONE
+            tvSelected.visibility = View.GONE
+            ivChevron.visibility = View.GONE
+            ivCheck.visibility = if (isSelected) View.VISIBLE else View.GONE
 
             itemView.setOnClickListener {
                 selectedPackage = if (player.isSystemDefault) null else player.packageName
@@ -144,8 +237,9 @@ class PlayerAdapter(
     inner class SettingToggleViewHolder(itemView: View) : RecyclerView.ViewHolder(itemView) {
         private val ivIcon: ImageView = itemView.findViewById(R.id.iv_player_icon)
         private val tvName: TextView = itemView.findViewById(R.id.tv_player_name)
-        private val tvPkg: TextView = itemView.findViewById(R.id.tv_player_pkg)
         private val tvBadge: TextView = itemView.findViewById(R.id.tv_player_selected)
+        private val ivCheck: ImageView = itemView.findViewById(R.id.iv_setting_check)
+        private val ivChevron: ImageView = itemView.findViewById(R.id.iv_setting_chevron)
 
         init {
             FocusUtils.applyFocusHighlight(itemView, scale = 1.0f, elevationDp = 0f)
@@ -155,8 +249,12 @@ class PlayerAdapter(
         fun bind(enabled: Boolean) {
             val ctx = itemView.context
             ivIcon.setImageResource(R.drawable.ic_stalker_live)
+            ivIcon.setColorFilter(ContextCompat.getColor(ctx, R.color.zen_gold))
             tvName.text = ctx.getString(R.string.setting_live_m3u8_title)
-            tvPkg.text = ctx.getString(R.string.setting_live_m3u8_desc)
+            itemView.tag = "setting_live_m3u8"
+
+            ivCheck.visibility = View.GONE
+            ivChevron.visibility = View.GONE
             tvBadge.visibility = View.VISIBLE
             if (enabled) {
                 tvBadge.text = "ON"
@@ -164,7 +262,7 @@ class PlayerAdapter(
                 tvBadge.setTextColor(0xFF121212.toInt())
             } else {
                 tvBadge.text = "OFF"
-                tvBadge.setBackgroundResource(R.drawable.bg_badge)
+                tvBadge.setBackgroundResource(R.drawable.bg_badge_neutral)
                 tvBadge.setTextColor(ContextCompat.getColor(ctx, R.color.zen_text_secondary))
             }
 
@@ -183,11 +281,110 @@ class PlayerAdapter(
         }
     }
 
+    inner class FrameMotionToggleViewHolder(
+        itemView: View,
+        private val isInterpolation: Boolean
+    ) : RecyclerView.ViewHolder(itemView) {
+        private val ivIcon: ImageView = itemView.findViewById(R.id.iv_player_icon)
+        private val tvName: TextView = itemView.findViewById(R.id.tv_player_name)
+        private val tvBadge: TextView = itemView.findViewById(R.id.tv_player_selected)
+        private val ivCheck: ImageView = itemView.findViewById(R.id.iv_setting_check)
+        private val ivChevron: ImageView = itemView.findViewById(R.id.iv_setting_chevron)
+
+        init {
+            FocusUtils.applyFocusHighlight(itemView, scale = 1.0f, elevationDp = 0f)
+            FocusUtils.applyPressFeedback(itemView)
+        }
+
+        fun bind(enabled: Boolean) {
+            val ctx = itemView.context
+            ivIcon.setImageResource(R.drawable.ic_play)
+            ivIcon.setColorFilter(ContextCompat.getColor(ctx, R.color.zen_gold))
+            if (isInterpolation) {
+                tvName.text = ctx.getString(R.string.setting_frame_interpolation_title)
+                itemView.tag = "setting_frame_interpolation"
+            } else {
+                tvName.text = ctx.getString(R.string.setting_frame_blending_title)
+                itemView.tag = "setting_frame_blending"
+            }
+
+            ivCheck.visibility = View.GONE
+            ivChevron.visibility = View.GONE
+            tvBadge.visibility = View.VISIBLE
+            if (enabled) {
+                tvBadge.text = if (isInterpolation) "60FPS ON" else "ON"
+                tvBadge.setBackgroundResource(R.drawable.bg_badge_gold)
+                tvBadge.setTextColor(0xFF121212.toInt())
+            } else {
+                tvBadge.text = "OFF"
+                tvBadge.setBackgroundResource(R.drawable.bg_badge_neutral)
+                tvBadge.setTextColor(ContextCompat.getColor(ctx, R.color.zen_text_secondary))
+            }
+
+            itemView.setOnClickListener {
+                val targetMode = if (isInterpolation) {
+                    if (motionMode == LiveFrameMotionMode.FRAME_INTERPOLATION_60FPS) {
+                        LiveFrameMotionMode.OFF
+                    } else {
+                        LiveFrameMotionMode.FRAME_INTERPOLATION_60FPS
+                    }
+                } else {
+                    if (motionMode == LiveFrameMotionMode.FRAME_BLENDING) {
+                        LiveFrameMotionMode.OFF
+                    } else {
+                        LiveFrameMotionMode.FRAME_BLENDING
+                    }
+                }
+                applyLiveFrameMotionMode(targetMode)
+            }
+        }
+    }
+
+    inner class StarterTabViewHolder(itemView: View) : RecyclerView.ViewHolder(itemView) {
+        private val ivIcon: ImageView = itemView.findViewById(R.id.iv_player_icon)
+        private val tvName: TextView = itemView.findViewById(R.id.tv_player_name)
+        private val tvBadge: TextView = itemView.findViewById(R.id.tv_player_selected)
+        private val ivCheck: ImageView = itemView.findViewById(R.id.iv_setting_check)
+        private val ivChevron: ImageView = itemView.findViewById(R.id.iv_setting_chevron)
+
+        init {
+            FocusUtils.applyFocusHighlight(itemView, scale = 1.0f, elevationDp = 0f)
+            FocusUtils.applyPressFeedback(itemView)
+        }
+
+        fun bind(tab: StarterTab) {
+            val ctx = itemView.context
+            val tabIconRes = when (tab) {
+                StarterTab.HOME -> R.drawable.ic_nav_home
+                StarterTab.FAVORITES -> R.drawable.ic_nav_favorites
+                StarterTab.MATCHES -> R.drawable.ic_nav_matches
+                StarterTab.SETTINGS -> R.drawable.ic_nav_settings
+            }
+            val label = tab.getDisplayName(ctx)
+            ivIcon.setImageResource(tabIconRes)
+            ivIcon.setColorFilter(ContextCompat.getColor(ctx, R.color.zen_gold))
+            tvName.text = ctx.getString(R.string.setting_starter_tab_title)
+            itemView.tag = "setting_starter_tab"
+
+            ivCheck.visibility = View.GONE
+            ivChevron.visibility = View.VISIBLE
+            tvBadge.visibility = View.VISIBLE
+            tvBadge.text = label.uppercase()
+            tvBadge.setBackgroundResource(R.drawable.bg_badge_gold)
+            tvBadge.setTextColor(0xFF121212.toInt())
+
+            itemView.setOnClickListener {
+                onStarterTabClick()
+            }
+        }
+    }
+
     inner class GeminiKeyViewHolder(itemView: View) : RecyclerView.ViewHolder(itemView) {
         private val ivIcon: ImageView = itemView.findViewById(R.id.iv_player_icon)
         private val tvName: TextView = itemView.findViewById(R.id.tv_player_name)
-        private val tvPkg: TextView = itemView.findViewById(R.id.tv_player_pkg)
         private val tvBadge: TextView = itemView.findViewById(R.id.tv_player_selected)
+        private val ivCheck: ImageView = itemView.findViewById(R.id.iv_setting_check)
+        private val ivChevron: ImageView = itemView.findViewById(R.id.iv_setting_chevron)
 
         init {
             FocusUtils.applyFocusHighlight(itemView, scale = 1.0f, elevationDp = 0f)
@@ -197,13 +394,13 @@ class PlayerAdapter(
         fun bind(key: String) {
             val ctx = itemView.context
             val hasKey = key.isNotBlank()
-            ivIcon.setImageResource(R.drawable.ic_star_filled)
+            ivIcon.setImageResource(R.drawable.ic_auto_awesome)
+            ivIcon.setColorFilter(ContextCompat.getColor(ctx, R.color.zen_gold))
             tvName.text = ctx.getString(R.string.setting_gemini_title)
-            tvPkg.text = if (hasKey) {
-                ctx.getString(R.string.setting_gemini_desc_configured, maskApiKey(key))
-            } else {
-                ctx.getString(R.string.setting_gemini_desc_empty)
-            }
+            itemView.tag = "setting_gemini_key"
+
+            ivCheck.visibility = View.GONE
+            ivChevron.visibility = View.VISIBLE
             tvBadge.visibility = View.VISIBLE
             if (hasKey) {
                 tvBadge.text = "CONFIGURED"
@@ -211,7 +408,7 @@ class PlayerAdapter(
                 tvBadge.setTextColor(0xFF121212.toInt())
             } else {
                 tvBadge.text = "SET KEY"
-                tvBadge.setBackgroundResource(R.drawable.bg_badge)
+                tvBadge.setBackgroundResource(R.drawable.bg_badge_neutral)
                 tvBadge.setTextColor(ContextCompat.getColor(ctx, R.color.zen_gold))
             }
 

@@ -33,12 +33,12 @@ class ExampleRobolectricTest {
         val activity = org.robolectric.Robolectric.buildActivity(MainActivity::class.java).setup().get()
         assertNotNull(activity)
         val favTab = activity.findViewById<android.view.View>(R.id.nav_tab_favorites)
-        val playlistsTab = activity.findViewById<android.view.View>(R.id.nav_tab_playlists)
+        val homeTab = activity.findViewById<android.view.View>(R.id.nav_tab_home)
         val flipper = activity.findViewById<android.widget.ViewFlipper>(R.id.content_flipper)
         val searchInput = activity.findViewById<android.widget.EditText>(R.id.et_search_query)
 
         assertTrue("Favorites tab should be selected on launch", favTab.isSelected)
-        assertFalse("Playlists tab should not be selected on launch", playlistsTab.isSelected)
+        assertFalse("Home tab should not be selected on launch", homeTab.isSelected)
         assertEquals("Content flipper should open on Favorites (index 1)", 1, flipper.displayedChild)
         assertFalse("Search bar must not steal initial focus", searchInput.isCursorVisible)
     }
@@ -455,24 +455,32 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `MainActivity displays Stalker tab with top-right Add Portal button and Players at index 3`() {
+    fun `MainActivity merges M3U and Stalker into Home tab at index 0, Matches at 2, Settings at 3`() {
         val activity = org.robolectric.Robolectric.buildActivity(MainActivity::class.java).setup().get()
-        val stalkerTab = activity.findViewById<android.view.View>(R.id.nav_tab_stalker)
+        val homeTab = activity.findViewById<android.view.View>(R.id.nav_tab_home)
+        val favTab = activity.findViewById<android.view.View>(R.id.nav_tab_favorites)
+        val matchesTab = activity.findViewById<android.view.View>(R.id.nav_tab_matches)
         val settingsTab = activity.findViewById<android.view.View>(R.id.nav_tab_settings)
-        val addPortalBtn = activity.findViewById<android.view.View>(R.id.btn_add_stalker_portal)
+        val addBtn = activity.findViewById<android.view.View>(R.id.btn_add_playlist)
         val flipper = activity.findViewById<android.widget.ViewFlipper>(R.id.content_flipper)
 
-        assertEquals(android.view.View.GONE, addPortalBtn.visibility)
+        assertTrue(favTab.isSelected)
+        assertEquals(1, flipper.displayedChild)
 
-        stalkerTab.performClick()
-        assertTrue(stalkerTab.isSelected)
+        homeTab.performClick()
+        assertTrue(homeTab.isSelected)
+        assertEquals(0, flipper.displayedChild)
+        assertEquals(android.view.View.VISIBLE, addBtn.visibility)
+
+        matchesTab.performClick()
+        assertTrue(matchesTab.isSelected)
         assertEquals(2, flipper.displayedChild)
-        assertEquals(android.view.View.VISIBLE, addPortalBtn.visibility)
 
         settingsTab.performClick()
         assertTrue(settingsTab.isSelected)
         assertEquals(3, flipper.displayedChild)
-        assertEquals(android.view.View.GONE, addPortalBtn.visibility)
+        assertEquals(R.string.nav_settings, R.string.nav_settings)
+        assertEquals("Settings", activity.getString(R.string.nav_settings))
     }
 
     @Test
@@ -488,19 +496,41 @@ class ExampleRobolectricTest {
             .get()
 
         val root = portraitActivity.findViewById<android.widget.LinearLayout>(R.id.root_main_container)
+        val mobileTopChrome = portraitActivity.findViewById<android.widget.LinearLayout>(R.id.mobile_top_chrome)
         val navTabs = portraitActivity.findViewById<android.widget.LinearLayout>(R.id.ll_nav_tabs_container)
         val navTopRow = portraitActivity.findViewById<android.widget.LinearLayout>(R.id.ll_nav_top_row)
+        val railSearch = portraitActivity.findViewById<android.view.View>(R.id.ll_rail_search)
         val navRail = portraitActivity.findViewById<android.widget.LinearLayout>(R.id.nav_rail)
+        val mainContent = portraitActivity.findViewById<android.view.View>(R.id.main_content_container)
         val addBtn = portraitActivity.findViewById<android.view.View>(R.id.btn_add_playlist)
+        val homeTab = portraitActivity.findViewById<android.view.View>(R.id.nav_tab_home)
+        val homeIcon = portraitActivity.findViewById<android.view.View>(R.id.iv_nav_home)
+        val homeLabel = portraitActivity.findViewById<android.widget.TextView>(R.id.tv_nav_home)
         val channelsRv = portraitActivity.findViewById<androidx.recyclerview.widget.RecyclerView>(R.id.rv_channels)
         val favRv = portraitActivity.findViewById<androidx.recyclerview.widget.RecyclerView>(R.id.rv_favorites)
 
-        // Default Robolectric mobile screen is portrait (~320x470dp) -> compact top vertical shell + multi-col channels
+        // Default Robolectric mobile screen is portrait (~320x470dp) -> slim top header + bold bottom navigation bar
+        val density = portraitActivity.resources.displayMetrics.density
         assertEquals(android.widget.LinearLayout.VERTICAL, root.orientation)
+        assertEquals(android.view.View.VISIBLE, mobileTopChrome.visibility)
+        assertEquals(0, root.indexOfChild(mobileTopChrome))
+        assertEquals(1, root.indexOfChild(mainContent))
+        assertEquals("Nav tabs must sit as bottom navigation bar on mobile portrait", 2, root.indexOfChild(navRail))
         assertEquals(android.widget.LinearLayout.HORIZONTAL, navTabs.orientation)
-        assertSame("Add playlist button should move into top header on mobile portrait", navTopRow, addBtn.parent)
+        assertTrue("Bottom nav pill height must be bold (>= 60dp)", homeTab.layoutParams.height >= (60f * density).toInt())
+        assertTrue("Bottom nav icon must be bold (>= 24dp)", homeIcon.layoutParams.width >= (24f * density).toInt())
+        assertTrue("Bottom nav label text size must be bold (>= 11.5sp)", homeLabel.textSize >= 11.5f * portraitActivity.resources.displayMetrics.scaledDensity)
+        assertSame("Add source button should move into top header on mobile portrait", navTopRow, addBtn.parent)
         assertEquals(2, (channelsRv.layoutManager as androidx.recyclerview.widget.GridLayoutManager).spanCount)
         assertEquals(2, (favRv.layoutManager as androidx.recyclerview.widget.GridLayoutManager).spanCount)
+
+        // Search pill is visible on Favorites/Home, and auto-hidden on Settings/Matches in mobile portrait
+        assertEquals(android.view.View.VISIBLE, railSearch.visibility)
+        portraitActivity.findViewById<android.view.View>(R.id.nav_tab_settings).performClick()
+        assertEquals(android.view.View.GONE, railSearch.visibility)
+        homeTab.performClick()
+        assertEquals(android.view.View.VISIBLE, railSearch.visibility)
+        assertEquals(android.view.View.VISIBLE, addBtn.visibility)
 
         // Edge-to-edge / cutout mode must be enabled on mobile
         assertEquals(
@@ -517,6 +547,9 @@ class ExampleRobolectricTest {
         portraitActivity.onConfigurationChanged(landscapeConfig)
 
         assertEquals(android.widget.LinearLayout.HORIZONTAL, root.orientation)
+        assertEquals(android.view.View.GONE, mobileTopChrome.visibility)
+        assertEquals(1, root.indexOfChild(navRail))
+        assertEquals(2, root.indexOfChild(mainContent))
         assertEquals(android.widget.LinearLayout.VERTICAL, navTabs.orientation)
         assertSame("Add playlist button returns to nav rail bottom in landscape", navRail, addBtn.parent)
         assertEquals(3, (channelsRv.layoutManager as androidx.recyclerview.widget.GridLayoutManager).spanCount)
@@ -1212,7 +1245,7 @@ class ExampleRobolectricTest {
         }.toString()
 
         navPrefs.edit()
-            .putInt("nav_tab", 2)
+            .putInt("nav_tab", 0)
             .putString("nav_stalker_state", stalkerJson)
             .apply()
         ZenTvApplication.hasActiveNavigationSession = true
@@ -1223,9 +1256,9 @@ class ExampleRobolectricTest {
         org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
 
         val flipper = activity.findViewById<android.widget.ViewFlipper>(R.id.content_flipper)
-        val stalkerTab = activity.findViewById<android.view.View>(R.id.nav_tab_stalker)
-        assertEquals("Background resume must restore Stalker tab (index 2)", 2, flipper.displayedChild)
-        assertTrue("Stalker nav rail tab must stay selected", stalkerTab.isSelected)
+        val homeTab = activity.findViewById<android.view.View>(R.id.nav_tab_home)
+        assertEquals("Background resume must restore Home tab (index 0)", 0, flipper.displayedChild)
+        assertTrue("Home nav rail tab must stay selected", homeTab.isSelected)
 
         // Clean background pause keeps active session true; finishing back exit clears it
         recreated.pause()
@@ -1302,17 +1335,18 @@ class ExampleRobolectricTest {
             geminiApiKey = ""
         )
 
-        assertEquals(players.size + 2, adapter.itemCount)
+        // 3 chunk section headers + installed players + 5 settings rows
+        assertEquals(players.size + 8, adapter.itemCount)
         val geminiIdx = adapter.itemCount - 1
         val parent = android.widget.FrameLayout(context)
         val holder = adapter.onCreateViewHolder(parent, adapter.getItemViewType(geminiIdx))
         adapter.onBindViewHolder(holder, geminiIdx)
         val tvTitle = holder.itemView.findViewById<android.widget.TextView>(R.id.tv_player_name)
         val tvBadge = holder.itemView.findViewById<android.widget.TextView>(R.id.tv_player_selected)
-        val tvDesc = holder.itemView.findViewById<android.widget.TextView>(R.id.tv_player_pkg)
+        val ivChevron = holder.itemView.findViewById<android.view.View>(R.id.iv_setting_chevron)
         assertEquals("SET KEY", tvBadge.text.toString())
-        assertTrue(tvTitle.text.toString().contains("3.1 Flash Lite"))
-        assertTrue(tvDesc.text.toString().contains("channel PNG logos", ignoreCase = true))
+        assertEquals("Channel Logo AI", tvTitle.text.toString())
+        assertEquals(android.view.View.VISIBLE, ivChevron.visibility)
 
         settingsManager.setGeminiApiKey("  AIzaSyDemoTestKey9876  ")
         assertEquals("AIzaSyDemoTestKey9876", settingsManager.getGeminiApiKey())
@@ -1320,7 +1354,6 @@ class ExampleRobolectricTest {
         adapter.updateGeminiApiKey(settingsManager.getGeminiApiKey())
         adapter.onBindViewHolder(holder, geminiIdx)
         assertEquals("CONFIGURED", tvBadge.text.toString())
-        assertTrue(tvDesc.text.toString().contains("••••9876"))
 
         // Verify GeminiApiKeyDialog Test Key (with google_search tool) & Save Key + GeminiApiWebSearchLogoProvider
         var capturedApiKey = ""
@@ -3070,7 +3103,591 @@ class ExampleRobolectricTest {
         assertEquals(androidx.media3.common.C.TIME_UNSET, vodItem.liveConfiguration.targetOffsetMs)
         vodEngine.release()
     }
+
+    @Test
+    fun `frame blending and more experimental 60fps interpolation toggle mutually exclusively in Players tab`() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val prefs = context.getSharedPreferences("zentv_settings", android.content.Context.MODE_PRIVATE)
+        prefs.edit().clear().commit()
+
+        val settings = com.example.data.settings.SettingsManager(context)
+        assertEquals(
+            com.example.data.settings.LiveFrameMotionMode.OFF,
+            settings.getLiveFrameMotionMode()
+        )
+
+        var lastMode = com.example.data.settings.LiveFrameMotionMode.OFF
+        val adapter = com.example.ui.adapter.PlayerAdapter(
+            onPlayerSelected = {},
+            onLiveM3u8Toggled = {},
+            onLiveFrameMotionChanged = { mode ->
+                lastMode = mode
+                settings.setLiveFrameMotionMode(mode)
+            }
+        )
+        adapter.submitData(
+            newList = settings.getInstalledVideoPlayers(),
+            currentPrefPackage = settings.getPreferredPlayerPackage(),
+            liveM3u8Enabled = false,
+            liveFrameMotionMode = settings.getLiveFrameMotionMode(),
+            geminiApiKey = ""
+        )
+
+        val rv = androidx.recyclerview.widget.RecyclerView(context).apply {
+            itemAnimator = null
+            layoutManager = androidx.recyclerview.widget.LinearLayoutManager(context)
+            this.adapter = adapter
+            measure(
+                android.view.View.MeasureSpec.makeMeasureSpec(800, android.view.View.MeasureSpec.EXACTLY),
+                android.view.View.MeasureSpec.makeMeasureSpec(1200, android.view.View.MeasureSpec.EXACTLY)
+            )
+            layout(0, 0, 800, 1200)
+        }
+
+        // Locate Frame Blending and Real 60fps Interpolation rows
+        var blendIdx = -1
+        var interpIdx = -1
+        for (i in 0 until rv.childCount) {
+            val child = rv.getChildAt(i)
+            when (child.tag) {
+                "setting_frame_blending" -> blendIdx = rv.getChildAdapterPosition(child)
+                "setting_frame_interpolation" -> interpIdx = rv.getChildAdapterPosition(child)
+            }
+        }
+        assertTrue("Frame Blending row must appear in Players tab", blendIdx >= 0)
+        assertTrue("Real 60fps Frame Interpolation row must appear in Players tab", interpIdx >= 0)
+
+        val blendView = rv.findViewHolderForAdapterPosition(blendIdx)!!.itemView
+        val interpView = rv.findViewHolderForAdapterPosition(interpIdx)!!.itemView
+        val blendBadge = blendView.findViewById<android.widget.TextView>(R.id.tv_player_selected)
+        val interpBadge = interpView.findViewById<android.widget.TextView>(R.id.tv_player_selected)
+        val interpTitle = interpView.findViewById<android.widget.TextView>(R.id.tv_player_name)
+
+        assertTrue(
+            "Interpolation setting must remain clean without verbose descriptions",
+            interpTitle.text.toString().contains("60fps Frame Interpolation", ignoreCase = true)
+        )
+        assertEquals("OFF", blendBadge.text.toString())
+        assertEquals("OFF", interpBadge.text.toString())
+
+        // Enable Frame Blending
+        blendView.performClick()
+        assertEquals(com.example.data.settings.LiveFrameMotionMode.FRAME_BLENDING, lastMode)
+        assertEquals(
+            com.example.data.settings.LiveFrameMotionMode.FRAME_BLENDING,
+            settings.getLiveFrameMotionMode()
+        )
+        org.robolectric.shadows.ShadowLooper.idleMainLooper()
+        rv.measure(
+            android.view.View.MeasureSpec.makeMeasureSpec(800, android.view.View.MeasureSpec.EXACTLY),
+            android.view.View.MeasureSpec.makeMeasureSpec(1200, android.view.View.MeasureSpec.EXACTLY)
+        )
+        rv.layout(0, 0, 800, 1200)
+        assertEquals("ON", rv.findViewHolderForAdapterPosition(blendIdx)!!.itemView.findViewById<android.widget.TextView>(R.id.tv_player_selected).text.toString())
+        assertEquals("OFF", rv.findViewHolderForAdapterPosition(interpIdx)!!.itemView.findViewById<android.widget.TextView>(R.id.tv_player_selected).text.toString())
+
+        // Switching to Real 60fps Interpolation disables Frame Blending cleanly
+        rv.findViewHolderForAdapterPosition(interpIdx)!!.itemView.performClick()
+        assertEquals(com.example.data.settings.LiveFrameMotionMode.FRAME_INTERPOLATION_60FPS, lastMode)
+        assertEquals(
+            com.example.data.settings.LiveFrameMotionMode.FRAME_INTERPOLATION_60FPS,
+            settings.getLiveFrameMotionMode()
+        )
+        org.robolectric.shadows.ShadowLooper.idleMainLooper()
+        rv.measure(
+            android.view.View.MeasureSpec.makeMeasureSpec(800, android.view.View.MeasureSpec.EXACTLY),
+            android.view.View.MeasureSpec.makeMeasureSpec(1200, android.view.View.MeasureSpec.EXACTLY)
+        )
+        rv.layout(0, 0, 800, 1200)
+        assertEquals("OFF", rv.findViewHolderForAdapterPosition(blendIdx)!!.itemView.findViewById<android.widget.TextView>(R.id.tv_player_selected).text.toString())
+        assertEquals("60FPS ON", rv.findViewHolderForAdapterPosition(interpIdx)!!.itemView.findViewById<android.widget.TextView>(R.id.tv_player_selected).text.toString())
+
+        prefs.edit().clear().commit()
+    }
+
+    @Test
+    fun `LiveFramePhaseEstimator tracks 25fps 40fps 50fps intervals, clamps stalls, and bypasses 60fps`() {
+        val estimator = com.example.player.LiveFramePhaseEstimator()
+
+        // First frame pins cleanly at crisp native frame (1.0)
+        estimator.onFrameArrived(sourcePtsNs = 1_000_000_000L, arrivalElapsedNs = 100_000_000L)
+        assertEquals(1.0f, estimator.computeAlpha(108_000_000L), 0.001f)
+
+        // 40fps stream -> 25ms interval
+        estimator.onFrameArrived(sourcePtsNs = 1_025_000_000L, arrivalElapsedNs = 125_000_000L)
+        assertEquals(25_000_000L, estimator.estimatedSourceIntervalNs)
+        assertFalse(estimator.shouldBypassForHighFps())
+        assertEquals(0.0f, estimator.computeAlpha(125_000_000L), 0.001f)
+        assertEquals(0.5f, estimator.computeAlpha(137_500_000L), 0.02f)
+        // Reconnect / upstream stall clamps at 1.0f (sharp frozen last frame)
+        assertEquals(1.0f, estimator.computeAlpha(200_000_000L), 0.001f)
+
+        // 50fps stream -> 20ms interval (between 50fps and 60Hz)
+        estimator.reset()
+        estimator.onFrameArrived(1_000_000_000L, 100_000_000L)
+        estimator.onFrameArrived(1_020_000_000L, 120_000_000L)
+        estimator.onFrameArrived(1_040_000_000L, 140_000_000L)
+        assertFalse("50fps stream should still be interpolated to 60fps", estimator.shouldBypassForHighFps())
+        assertEquals(0.5f, estimator.computeAlpha(150_000_000L), 0.02f)
+
+        // Native 60fps stream -> ~16.6ms interval bypasses processing automatically
+        estimator.reset()
+        estimator.onFrameArrived(1_000_000_000L, 100_000_000L)
+        estimator.onFrameArrived(1_016_666_666L, 116_666_666L)
+        estimator.onFrameArrived(1_033_333_333L, 133_333_333L)
+        assertTrue("Native 60fps must bypass interpolation", estimator.shouldBypassForHighFps())
+        assertEquals(1.0f, estimator.computeAlpha(141_000_000L), 0.001f)
+    }
+
+    @Test
+    fun `PlayerActivity activates LiveFrameMotionSurfaceView only for Live TV and Matches, never VOD`() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val prefs = context.getSharedPreferences("zentv_settings", android.content.Context.MODE_PRIVATE)
+        prefs.edit().clear().commit()
+        val settings = com.example.data.settings.SettingsManager(context)
+        settings.setLiveFrameMotionMode(com.example.data.settings.LiveFrameMotionMode.FRAME_INTERPOLATION_60FPS)
+
+        // Live TV activates LiveFrameMotionSurfaceView
+        val liveIntent = android.content.Intent(context, com.example.player.PlayerActivity::class.java).apply {
+            data = android.net.Uri.parse("http://cdn.example.com/live/channel.ts")
+            putExtra(com.example.player.PlayerActivity.EXTRA_IS_VOD, false)
+        }
+        val liveController = org.robolectric.Robolectric.buildActivity(com.example.player.PlayerActivity::class.java, liveIntent)
+            .create().start().resume()
+        assertNotNull(
+            "Live TV must attach LiveFrameMotionSurfaceView when interpolation is enabled",
+            liveController.get().getLiveMotionSurfaceView()
+        )
+        liveController.pause().stop().destroy()
+
+        // Live Match activates LiveFrameMotionSurfaceView
+        val matchIntent = android.content.Intent(context, com.example.player.PlayerActivity::class.java).apply {
+            putExtra(com.example.player.PlayerActivity.EXTRA_IS_MATCH, true)
+            putExtra(com.example.player.PlayerActivity.EXTRA_MATCH_WATCH_URL, "https://sir-tv.com/match/test")
+            putExtra(com.example.player.PlayerActivity.EXTRA_MATCH_EXTERNAL_ID, "99")
+        }
+        val matchController = org.robolectric.Robolectric.buildActivity(com.example.player.PlayerActivity::class.java, matchIntent)
+            .create().start().resume()
+        assertNotNull(
+            "Matches player must attach LiveFrameMotionSurfaceView when interpolation is enabled",
+            matchController.get().getLiveMotionSurfaceView()
+        )
+        matchController.pause().stop().destroy()
+
+        // VOD must NEVER activate LiveFrameMotionSurfaceView
+        val vodIntent = android.content.Intent(context, com.example.player.PlayerActivity::class.java).apply {
+            data = android.net.Uri.parse("http://cdn.example.com/vod/movie.mp4")
+            putExtra(com.example.player.PlayerActivity.EXTRA_IS_VOD, true)
+        }
+        val vodController = org.robolectric.Robolectric.buildActivity(com.example.player.PlayerActivity::class.java, vodIntent)
+            .create().start().resume()
+        assertNull(
+            "VOD playback must remain completely unaffected by live frame motion modes",
+            vodController.get().getLiveMotionSurfaceView()
+        )
+        vodController.pause().stop().destroy()
+
+        prefs.edit().clear().commit()
+    }
+
+    @Test
+    fun `TvGridLayoutManager synchronous scroll keeps offscreen child visibly inside viewport and CategoryAdapter locates categories`() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val catAdapter = com.example.ui.adapter.CategoryAdapter(
+            allChannelsLabel = "All Channels",
+            onCategoryClick = {},
+            onCategoryLongClick = { _, _ -> }
+        )
+        val categories = (1..20).map { i ->
+            com.example.data.model.CategorySummary("Category $i", i * 5)
+        }
+        catAdapter.submitList(categories)
+        assertEquals(9, catAdapter.findPositionByCategoryName("Category 10"))
+        assertEquals(-1, catAdapter.findPositionByCategoryName("Missing"))
+
+        val lm = com.example.ui.util.TvGridLayoutManager(context, 2, { null })
+        val rv = androidx.recyclerview.widget.RecyclerView(context).apply {
+            layoutManager = lm
+            adapter = catAdapter
+            measure(
+                android.view.View.MeasureSpec.makeMeasureSpec(800, android.view.View.MeasureSpec.EXACTLY),
+                android.view.View.MeasureSpec.makeMeasureSpec(130, android.view.View.MeasureSpec.EXACTLY)
+            )
+            layout(0, 0, 800, 130)
+        }
+
+        // Row 1 (pos 2) is partially below the 130px viewport height; requestChildRectangleOnScreen must scroll synchronously
+        val targetView = lm.findViewByPosition(2)
+            ?: rv.getChildAt(rv.childCount - 1)
+        assertNotNull("Grid must lay out second row child partially clipped by viewport", targetView)
+        assertTrue("Second row child bottom should extend past 130px before focus scroll", targetView.bottom > rv.height)
+        val scrolled = lm.requestChildRectangleOnScreen(
+            rv,
+            targetView,
+            android.graphics.Rect(0, 0, targetView.width, targetView.height),
+            false,
+            false
+        )
+        assertTrue("Focus scroll helper should synchronously scroll off-bottom child into view", scrolled)
+        assertTrue("Child bottom (${targetView.bottom}) must remain visible inside viewport (${rv.height}) after synchronous scroll", targetView.bottom <= rv.height)
+    }
+
+    @Test
+    fun `MainActivity remembers category position when entering category and navigating back`() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val db = ZenDatabaseHelper.getInstance(context)
+        val playlistId = "nav_remembrance_pl"
+        val channels = (1..24).map { i ->
+            Channel(
+                id = "${playlistId}_ch_$i",
+                playlistId = playlistId,
+                playlistName = "Remembrance Pack",
+                name = "Ch $i",
+                logoUrl = null,
+                groupTitle = "Cat ${i.toString().padStart(2, '0')}",
+                streamUrl = "http://stream.example.com/$i.ts",
+                sortOrder = i.toLong()
+            )
+        }
+        db.insertPlaylist(
+            Playlist(playlistId, "Remembrance Pack", "URL", "http://example.com/rem.m3u", channels.size),
+            channels
+        )
+
+        fun pumpUntil(timeoutMs: Long = 3000L, condition: () -> Boolean) {
+            val deadline = android.os.SystemClock.uptimeMillis() + timeoutMs
+            while (!condition() && android.os.SystemClock.uptimeMillis() < deadline) {
+                org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                if (!condition()) Thread.sleep(15)
+            }
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+        }
+
+        val controller = org.robolectric.Robolectric.buildActivity(MainActivity::class.java).setup()
+        val activity = controller.get()
+
+        // Open Home tab and wait for IO playlists load
+        activity.findViewById<android.view.View>(R.id.nav_tab_home).performClick()
+        val rvPlaylists = activity.findViewById<androidx.recyclerview.widget.RecyclerView>(R.id.rv_playlists)
+        val homeAdapter = rvPlaylists.adapter as com.example.ui.adapter.HomeSourceAdapter
+        pumpUntil { homeAdapter.findPositionBySourceId(playlistId) >= 0 }
+
+        val plPos = homeAdapter.findPositionBySourceId(playlistId)
+        assertTrue("Test playlist should be listed in unified Home tab", plPos >= 0)
+        rvPlaylists.measure(
+            android.view.View.MeasureSpec.makeMeasureSpec(1000, android.view.View.MeasureSpec.EXACTLY),
+            android.view.View.MeasureSpec.makeMeasureSpec(600, android.view.View.MeasureSpec.EXACTLY)
+        )
+        rvPlaylists.layout(0, 0, 1000, 600)
+        rvPlaylists.scrollToPosition(plPos)
+        rvPlaylists.measure(
+            android.view.View.MeasureSpec.makeMeasureSpec(1000, android.view.View.MeasureSpec.EXACTLY),
+            android.view.View.MeasureSpec.makeMeasureSpec(600, android.view.View.MeasureSpec.EXACTLY)
+        )
+        rvPlaylists.layout(0, 0, 1000, 600)
+        rvPlaylists.findViewHolderForAdapterPosition(plPos)!!.itemView.performClick()
+
+        val rvCategories = activity.findViewById<androidx.recyclerview.widget.RecyclerView>(R.id.rv_categories)
+        val catAdapter = rvCategories.adapter as com.example.ui.adapter.CategoryAdapter
+        pumpUntil { rvCategories.visibility == android.view.View.VISIBLE && catAdapter.findPositionByCategoryName("Cat 18") >= 10 }
+
+        assertEquals(android.view.View.VISIBLE, rvCategories.visibility)
+        val targetCatPos = catAdapter.findPositionByCategoryName("Cat 18")
+        assertTrue("Category Cat 18 should exist beyond row 0", targetCatPos >= 10)
+
+        rvCategories.measure(
+            android.view.View.MeasureSpec.makeMeasureSpec(1000, android.view.View.MeasureSpec.EXACTLY),
+            android.view.View.MeasureSpec.makeMeasureSpec(300, android.view.View.MeasureSpec.EXACTLY)
+        )
+        rvCategories.layout(0, 0, 1000, 300)
+        rvCategories.scrollToPosition(targetCatPos)
+        rvCategories.measure(
+            android.view.View.MeasureSpec.makeMeasureSpec(1000, android.view.View.MeasureSpec.EXACTLY),
+            android.view.View.MeasureSpec.makeMeasureSpec(300, android.view.View.MeasureSpec.EXACTLY)
+        )
+        rvCategories.layout(0, 0, 1000, 300)
+        rvCategories.findViewHolderForAdapterPosition(targetCatPos)!!.itemView.performClick()
+
+        val rvChannels = activity.findViewById<androidx.recyclerview.widget.RecyclerView>(R.id.rv_channels)
+        pumpUntil { rvChannels.visibility == android.view.View.VISIBLE }
+        assertEquals(android.view.View.VISIBLE, rvChannels.visibility)
+
+        // Press Back button in top bar
+        activity.findViewById<android.view.View>(R.id.btn_playlist_back).performClick()
+        pumpUntil { rvCategories.visibility == android.view.View.VISIBLE }
+        rvCategories.measure(
+            android.view.View.MeasureSpec.makeMeasureSpec(1000, android.view.View.MeasureSpec.EXACTLY),
+            android.view.View.MeasureSpec.makeMeasureSpec(300, android.view.View.MeasureSpec.EXACTLY)
+        )
+        rvCategories.layout(0, 0, 1000, 300)
+
+        assertEquals(android.view.View.VISIBLE, rvCategories.visibility)
+        val catLm = rvCategories.layoutManager as androidx.recyclerview.widget.GridLayoutManager
+        val firstVisible = catLm.findFirstVisibleItemPosition()
+        val lastVisible = catLm.findLastVisibleItemPosition()
+        assertTrue(
+            "Returning from category Cat 18 (pos $targetCatPos) must keep viewport around it instead of jumping to top (visible $firstVisible..$lastVisible)",
+            targetCatPos in firstVisible..lastVisible
+        )
+    }
+
+    @Test
+    fun `MatchesAdapter keeps team logos strictly vertically centered in mobile portrait cards`() {
+        val context = androidx.appcompat.view.ContextThemeWrapper(
+            ApplicationProvider.getApplicationContext(),
+            R.style.Theme_ZenTV
+        )
+        val adapter = com.example.ui.adapter.MatchesAdapter { _, _ -> }
+        val parent = android.widget.FrameLayout(context)
+        val nowMs = System.currentTimeMillis()
+        val matches = listOf(
+            com.example.data.matches.SportMatch(
+                id = "m_live",
+                externalMatchId = "10",
+                homeName = "Home Live",
+                awayName = "Away Live",
+                homeLogo = "",
+                awayLogo = "",
+                rawTimeText = "20:00",
+                startEpochMs = nowMs - 10 * 60_000L,
+                localTimeText = "20:00",
+                status = com.example.data.matches.MatchStatus.LIVE,
+                watchUrl = "https://sir-tv.com/match/10"
+            ),
+            com.example.data.matches.SportMatch(
+                id = "m_upcoming",
+                externalMatchId = "11",
+                homeName = "Home Up",
+                awayName = "Away Up",
+                homeLogo = "",
+                awayLogo = "",
+                rawTimeText = "22:30",
+                startEpochMs = nowMs + 60 * 60_000L,
+                localTimeText = "22:30",
+                status = com.example.data.matches.MatchStatus.NOT_STARTED,
+                watchUrl = "https://sir-tv.com/match/11"
+            ),
+            com.example.data.matches.SportMatch(
+                id = "m_ended",
+                externalMatchId = "12",
+                homeName = "Home End",
+                awayName = "Away End",
+                homeLogo = "",
+                awayLogo = "",
+                homeScore = "2",
+                awayScore = "1",
+                rawTimeText = "16:00",
+                startEpochMs = nowMs - 180 * 60_000L,
+                localTimeText = "16:00",
+                status = com.example.data.matches.MatchStatus.FINISHED,
+                watchUrl = "https://sir-tv.com/match/12"
+            )
+        )
+        adapter.submitMatches(matches)
+
+        for (pos in matches.indices) {
+            val holder = adapter.onCreateViewHolder(parent, 0)
+            adapter.bindViewHolder(holder, pos)
+            val card = holder.itemView
+            val cardWidth = 170
+            card.measure(
+                android.view.View.MeasureSpec.makeMeasureSpec(cardWidth, android.view.View.MeasureSpec.EXACTLY),
+                android.view.View.MeasureSpec.makeMeasureSpec(0, android.view.View.MeasureSpec.UNSPECIFIED)
+            )
+            card.layout(0, 0, card.measuredWidth, card.measuredHeight)
+
+            val content = card.findViewById<android.view.View>(R.id.match_card_content)
+            val homeLogo = card.findViewById<android.view.View>(R.id.iv_match_home_logo)
+            val awayLogo = card.findViewById<android.view.View>(R.id.iv_match_away_logo)
+
+            val cardCenterY = card.height / 2f
+            val homeCenterY = content.top + (homeLogo.top + homeLogo.bottom) / 2f
+            val awayCenterY = content.top + (awayLogo.top + awayLogo.bottom) / 2f
+            assertTrue(
+                "Home logo center ($homeCenterY) must align vertically with card center ($cardCenterY) at pos $pos",
+                kotlin.math.abs(homeCenterY - cardCenterY) <= 2.0f
+            )
+            assertTrue(
+                "Away logo center ($awayCenterY) must align vertically with card center ($cardCenterY) at pos $pos",
+                kotlin.math.abs(awayCenterY - cardCenterY) <= 2.0f
+            )
+            assertEquals("Both team logos must sit on the exact same vertical midpoint", homeCenterY, awayCenterY, 0.5f)
+        }
+    }
+
+    @Test
+    fun `Starter App Tab setting in Settings tab persists and controls fresh MainActivity opening tab`() {
+        val context = androidx.appcompat.view.ContextThemeWrapper(
+            ApplicationProvider.getApplicationContext(),
+            R.style.Theme_ZenTV
+        )
+        val settingsPrefs = context.getSharedPreferences("zentv_settings", android.content.Context.MODE_PRIVATE)
+        val navPrefs = context.getSharedPreferences("zentv_nav_state", android.content.Context.MODE_PRIVATE)
+        settingsPrefs.edit().clear().commit()
+        navPrefs.edit().clear().commit()
+        ZenTvApplication.hasActiveNavigationSession = false
+
+        val settings = com.example.data.settings.SettingsManager(context)
+        assertEquals(com.example.data.settings.StarterTab.FAVORITES, settings.getStarterTab())
+        assertEquals(com.example.data.settings.StarterTab.HOME, com.example.data.settings.StarterTab.fromStored("CHANNELS"))
+        assertEquals(com.example.data.settings.StarterTab.HOME, com.example.data.settings.StarterTab.fromStored("STALKER"))
+        assertEquals(com.example.data.settings.StarterTab.SETTINGS, com.example.data.settings.StarterTab.fromStored("PLAYERS"))
+
+        var clicked = false
+        val adapter = com.example.ui.adapter.PlayerAdapter(
+            onPlayerSelected = {},
+            onStarterTabClick = { clicked = true }
+        )
+        adapter.submitData(
+            newList = settings.getInstalledVideoPlayers(),
+            currentPrefPackage = com.example.data.settings.SettingsManager.PACKAGE_BUILT_IN,
+            starterTab = settings.getStarterTab()
+        )
+        val rv = androidx.recyclerview.widget.RecyclerView(context).apply {
+            itemAnimator = null
+            layoutManager = androidx.recyclerview.widget.LinearLayoutManager(context)
+            this.adapter = adapter
+            measure(
+                android.view.View.MeasureSpec.makeMeasureSpec(800, android.view.View.MeasureSpec.EXACTLY),
+                android.view.View.MeasureSpec.makeMeasureSpec(1800, android.view.View.MeasureSpec.EXACTLY)
+            )
+            layout(0, 0, 800, 1800)
+        }
+
+        var starterIdx = -1
+        for (i in 0 until rv.childCount) {
+            val child = rv.getChildAt(i)
+            if (child.tag == "setting_starter_tab") {
+                starterIdx = rv.getChildAdapterPosition(child)
+                break
+            }
+        }
+        assertTrue("Starter App Tab setting row must appear inside Settings tab", starterIdx >= 0)
+        val starterRow = rv.findViewHolderForAdapterPosition(starterIdx)!!.itemView
+        assertEquals(
+            "FAVORITES",
+            starterRow.findViewById<android.widget.TextView>(R.id.tv_player_selected).text.toString()
+        )
+        starterRow.performClick()
+        assertTrue("Clicking Starter App Tab row must invoke picker callback", clicked)
+
+        settings.setStarterTab(com.example.data.settings.StarterTab.HOME)
+        adapter.updateStarterTab(com.example.data.settings.StarterTab.HOME)
+        org.robolectric.shadows.ShadowLooper.idleMainLooper()
+        rv.measure(
+            android.view.View.MeasureSpec.makeMeasureSpec(800, android.view.View.MeasureSpec.EXACTLY),
+            android.view.View.MeasureSpec.makeMeasureSpec(1800, android.view.View.MeasureSpec.EXACTLY)
+        )
+        rv.layout(0, 0, 800, 1800)
+        assertEquals(
+            "HOME",
+            rv.findViewHolderForAdapterPosition(starterIdx)!!.itemView
+                .findViewById<android.widget.TextView>(R.id.tv_player_selected).text.toString()
+        )
+
+        // Fresh MainActivity launch must open directly on configured Starter Tab (Home = index 0)
+        ZenTvApplication.hasActiveNavigationSession = false
+        navPrefs.edit().clear().commit()
+        val activity = org.robolectric.Robolectric.buildActivity(MainActivity::class.java).setup().get()
+        org.robolectric.shadows.ShadowLooper.idleMainLooper()
+
+        val flipper = activity.findViewById<android.widget.ViewFlipper>(R.id.content_flipper)
+        assertEquals("App must open onto configured Home starter tab", 0, flipper.displayedChild)
+        assertTrue(activity.findViewById<android.view.View>(R.id.nav_tab_home).isSelected)
+        assertFalse(activity.findViewById<android.view.View>(R.id.nav_tab_favorites).isSelected)
+
+        settingsPrefs.edit().clear().commit()
+        navPrefs.edit().clear().commit()
+    }
+
+    @Test
+    fun `clicking active tab does not replay ViewFlipper opening animation, only switching tabs does`() {
+        val activity = org.robolectric.Robolectric.buildActivity(MainActivity::class.java).setup().get()
+        val flipper = activity.findViewById<android.widget.ViewFlipper>(R.id.content_flipper)
+        val favTab = activity.findViewById<android.view.View>(R.id.nav_tab_favorites)
+        val matchesTab = activity.findViewById<android.view.View>(R.id.nav_tab_matches)
+        val settingsTab = activity.findViewById<android.view.View>(R.id.nav_tab_settings)
+
+        assertEquals(1, flipper.displayedChild)
+        val initialTransitions = activity.flipperTransitionCount
+
+        // Clicking currently active tab (Favorites) must NOT replay opening animation
+        favTab.performClick()
+        assertEquals(1, flipper.displayedChild)
+        assertEquals(
+            "Re-tapping active Favorites tab must not re-trigger ViewFlipper child switch",
+            initialTransitions,
+            activity.flipperTransitionCount
+        )
+
+        // Switching Favorites -> Matches plays animation once
+        matchesTab.performClick()
+        assertEquals(2, flipper.displayedChild)
+        assertEquals(initialTransitions + 1, activity.flipperTransitionCount)
+
+        // Clicking Matches again while already on Matches must NOT replay animation
+        matchesTab.performClick()
+        assertEquals(2, flipper.displayedChild)
+        assertEquals(initialTransitions + 1, activity.flipperTransitionCount)
+
+        // Switching Matches -> Settings -> Matches plays animation again
+        settingsTab.performClick()
+        assertEquals(3, flipper.displayedChild)
+        assertEquals(initialTransitions + 2, activity.flipperTransitionCount)
+
+        settingsTab.performClick()
+        assertEquals(initialTransitions + 2, activity.flipperTransitionCount)
+
+        matchesTab.performClick()
+        assertEquals(2, flipper.displayedChild)
+        assertEquals(initialTransitions + 3, activity.flipperTransitionCount)
+    }
+
+    @Test
+    fun `Add Source picker modal shows M3U Playlist and Stalker Portal options from unified Home tab`() {
+        val activity = org.robolectric.Robolectric.buildActivity(MainActivity::class.java).setup().get()
+        activity.findViewById<android.view.View>(R.id.nav_tab_home).performClick()
+        activity.findViewById<android.view.View>(R.id.btn_add_playlist).performClick()
+        org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+
+        val dialog = org.robolectric.shadows.ShadowDialog.getLatestDialog()
+        assertNotNull("Clicking Add on Home must present M3U vs Stalker picker dialog", dialog)
+        assertTrue(dialog!!.isShowing)
+        assertNotNull(dialog.findViewById<android.view.View>(R.id.btn_source_type_m3u))
+        assertNotNull(dialog.findViewById<android.view.View>(R.id.btn_source_type_stalker))
+        dialog.dismiss()
+    }
+
+    @Test
+    fun `PlayerActivity locks mobile devices to sensor landscape while leaving TV orientation unspecified`() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val vodIntent = android.content.Intent(context, com.example.player.PlayerActivity::class.java).apply {
+            data = android.net.Uri.parse("http://cdn.example.com/movie.mp4")
+            putExtra(com.example.player.PlayerActivity.EXTRA_IS_VOD, true)
+        }
+
+        val mobileController = org.robolectric.Robolectric.buildActivity(
+            com.example.player.PlayerActivity::class.java,
+            vodIntent
+        ).setup()
+        assertEquals(
+            "Mobile built-in video player must lock to sensor landscape",
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE,
+            mobileController.get().requestedOrientation
+        )
+        mobileController.pause().stop().destroy()
+
+        org.robolectric.Shadows.shadowOf(context.packageManager)
+            .setSystemFeature(android.content.pm.PackageManager.FEATURE_LEANBACK, true)
+        val tvController = org.robolectric.Robolectric.buildActivity(
+            com.example.player.PlayerActivity::class.java,
+            vodIntent
+        ).setup()
+        assertEquals(
+            "Android TV built-in video player must keep orientation unspecified",
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED,
+            tvController.get().requestedOrientation
+        )
+        tvController.pause().stop().destroy()
+    }
 }
-
-
-

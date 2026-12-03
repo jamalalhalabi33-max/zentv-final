@@ -65,6 +65,10 @@ class CategoryAdapter(
         super.submitList(list, commitCallback)
     }
 
+    fun findPositionByCategoryName(categoryName: String): Int {
+        return currentList.indexOfFirst { it.name == categoryName }
+    }
+
     fun updateFavorite(position: Int, isFav: Boolean) {
         if (position !in 0 until itemCount) return
         val item = getItem(position)

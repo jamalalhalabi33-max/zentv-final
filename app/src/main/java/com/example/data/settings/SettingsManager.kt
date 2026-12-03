@@ -9,6 +9,42 @@ import android.widget.Toast
 import com.example.R
 import com.example.data.model.VideoPlayerApp
 
+enum class StarterTab(val tabIndex: Int) {
+    HOME(0),
+    FAVORITES(1),
+    MATCHES(2),
+    SETTINGS(3);
+
+    fun getDisplayName(context: Context): String = when (this) {
+        HOME -> context.getString(R.string.nav_home)
+        FAVORITES -> context.getString(R.string.nav_favorites)
+        MATCHES -> context.getString(R.string.nav_matches)
+        SETTINGS -> context.getString(R.string.nav_settings)
+    }
+
+    companion object {
+        fun fromStored(value: String?): StarterTab = when (value) {
+            HOME.name, "CHANNELS", "STALKER" -> HOME
+            FAVORITES.name -> FAVORITES
+            MATCHES.name -> MATCHES
+            SETTINGS.name, "PLAYERS" -> SETTINGS
+            else -> FAVORITES
+        }
+    }
+}
+
+enum class LiveFrameMotionMode {
+    OFF,
+    FRAME_BLENDING,
+    FRAME_INTERPOLATION_60FPS;
+
+    companion object {
+        fun fromStored(value: String?): LiveFrameMotionMode {
+            return entries.firstOrNull { it.name == value } ?: OFF
+        }
+    }
+}
+
 class SettingsManager(private val context: Context) {
 
     private val prefs: SharedPreferences =
@@ -19,6 +55,8 @@ class SettingsManager(private val context: Context) {
         private const val KEY_PLAYER_ACTIVITY = "preferred_player_activity"
         private const val KEY_PLAYER_LABEL = "preferred_player_label"
         private const val KEY_LIVE_M3U8_ENABLED = "live_tv_use_m3u8"
+        private const val KEY_LIVE_FRAME_MOTION_MODE = "live_frame_motion_mode"
+        private const val KEY_STARTER_TAB = "starter_app_tab"
         private const val KEY_GEMINI_API_KEY = "gemini_api_key"
         const val PACKAGE_BUILT_IN = "zentv_built_in_player"
 
@@ -52,6 +90,32 @@ class SettingsManager(private val context: Context) {
     fun getPreferredPlayerLabel(): String? = prefs.getString(KEY_PLAYER_LABEL, null)
     fun isBuiltInPlayerSelected(): Boolean = getPreferredPlayerPackage() == PACKAGE_BUILT_IN
     fun isLiveM3u8Enabled(): Boolean = prefs.getBoolean(KEY_LIVE_M3U8_ENABLED, false)
+    fun getLiveFrameMotionMode(): LiveFrameMotionMode =
+        LiveFrameMotionMode.fromStored(prefs.getString(KEY_LIVE_FRAME_MOTION_MODE, null))
+
+    fun setLiveFrameMotionMode(mode: LiveFrameMotionMode) {
+        prefs.edit().putString(KEY_LIVE_FRAME_MOTION_MODE, mode.name).apply()
+    }
+
+    fun setFrameBlendingEnabled(enabled: Boolean): LiveFrameMotionMode {
+        val next = if (enabled) LiveFrameMotionMode.FRAME_BLENDING else LiveFrameMotionMode.OFF
+        setLiveFrameMotionMode(next)
+        return next
+    }
+
+    fun setFrameInterpolationEnabled(enabled: Boolean): LiveFrameMotionMode {
+        val next = if (enabled) LiveFrameMotionMode.FRAME_INTERPOLATION_60FPS else LiveFrameMotionMode.OFF
+        setLiveFrameMotionMode(next)
+        return next
+    }
+
+    fun getStarterTab(): StarterTab =
+        StarterTab.fromStored(prefs.getString(KEY_STARTER_TAB, null))
+
+    fun setStarterTab(tab: StarterTab) {
+        prefs.edit().putString(KEY_STARTER_TAB, tab.name).apply()
+    }
+
     fun getGeminiApiKey(): String = prefs.getString(KEY_GEMINI_API_KEY, "")?.trim().orEmpty()
 
     fun setGeminiApiKey(key: String) {
