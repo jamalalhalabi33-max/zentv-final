@@ -6,7 +6,6 @@ import android.net.Uri
 import android.view.LayoutInflater
 import android.widget.Button
 import android.widget.EditText
-import android.widget.Toast
 import com.example.R
 import com.example.ui.util.FocusUtils
 import com.example.ui.util.MobileScreenHelper
@@ -42,7 +41,8 @@ class AddPlaylistDialog(
         btnAddUrl.setOnClickListener {
             val url = etUrl.text.toString().trim()
             if (url.isEmpty()) {
-                Toast.makeText(context, "Please enter M3U URL", Toast.LENGTH_SHORT).show()
+                etUrl.error = "Please enter M3U URL"
+                etUrl.requestFocus()
                 return@setOnClickListener
             }
 

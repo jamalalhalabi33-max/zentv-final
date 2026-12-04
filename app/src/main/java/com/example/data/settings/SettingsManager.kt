@@ -5,7 +5,6 @@ import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.net.Uri
-import android.widget.Toast
 import com.example.R
 import com.example.data.model.VideoPlayerApp
 
@@ -333,16 +332,11 @@ class SettingsManager(private val context: Context) {
     }
 
     fun launchStream(streamUrl: String): Boolean {
-        val intent = buildStreamIntent(streamUrl)
-        if (intent == null) {
-            Toast.makeText(context, R.string.error_playback, Toast.LENGTH_LONG).show()
-            return false
-        }
+        val intent = buildStreamIntent(streamUrl) ?: return false
         return try {
             context.startActivity(intent)
             true
         } catch (_: Exception) {
-            Toast.makeText(context, R.string.error_playback, Toast.LENGTH_LONG).show()
             false
         }
     }

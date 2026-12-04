@@ -9,6 +9,7 @@ import com.example.data.model.CategorySummary
 import com.example.data.model.Channel
 import com.example.data.model.FavoriteCategory
 import com.example.data.model.Playlist
+import com.example.data.search.SearchMatcher
 import com.example.data.stalker.StalkerFavorite
 import com.example.data.stalker.StalkerItemKind
 import com.example.data.stalker.StalkerMediaType
@@ -1368,19 +1369,12 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
     ): List<Channel> {
         val db = readableDatabase
         val favIds = getFavoriteChannelIdsLocked(db)
-        val selection = StringBuilder("fav_category_id = ? AND source_type = 'M3U'")
-        val args = mutableListOf(favCategoryId)
-        val cleanQuery = searchQuery?.trim()
-        if (!cleanQuery.isNullOrEmpty()) {
-            selection.append(" AND name LIKE ?")
-            args.add("%$cleanQuery%")
-        }
         val list = ArrayList<Channel>()
         val cursor = db.query(
             TABLE_CACHED_FAV_CAT_ITEMS,
             arrayOf("item_id", "portal_or_playlist_id", "portal_or_playlist_name", "sort_order", "name", "logo_url", "group_title", "stream_url"),
-            selection.toString(),
-            args.toTypedArray(),
+            "fav_category_id = ? AND source_type = 'M3U'",
+            arrayOf(favCategoryId),
             null,
             null,
             "sort_order ASC"
@@ -1403,7 +1397,7 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
                 )
             }
         }
-        return list
+        return SearchMatcher.filterAndRank(list, searchQuery) { it.name }
     }
 
     fun hasCachedFavoriteCategoryItems(favCategoryId: String): Boolean {
@@ -1497,13 +1491,6 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
         searchQuery: String? = null
     ): List<com.example.data.stalker.StalkerMediaItem> {
         val db = readableDatabase
-        val selection = StringBuilder("fav_category_id = ? AND source_type = 'STALKER'")
-        val args = mutableListOf(favCategoryId)
-        val cleanQuery = searchQuery?.trim()
-        if (!cleanQuery.isNullOrEmpty()) {
-            selection.append(" AND name LIKE ?")
-            args.add("%$cleanQuery%")
-        }
         val portalFavIds = HashSet<String>()
         val list = ArrayList<com.example.data.stalker.StalkerMediaItem>()
         val cursor = db.query(
@@ -1514,8 +1501,8 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
                 "movie_id", "season_id", "series_number", "has_files", "stream_id",
                 "container_extension", "subtitle_url", "series_numbers_json"
             ),
-            selection.toString(),
-            args.toTypedArray(),
+            "fav_category_id = ? AND source_type = 'STALKER'",
+            arrayOf(favCategoryId),
             null,
             null,
             "sort_order ASC"
@@ -1565,7 +1552,7 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
                 )
             }
         }
-        return list
+        return SearchMatcher.filterAndRank(list, searchQuery) { it.name }
     }
 
     /**

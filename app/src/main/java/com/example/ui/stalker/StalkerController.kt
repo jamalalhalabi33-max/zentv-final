@@ -1,13 +1,12 @@
 package com.example.ui.stalker
 
 import android.content.res.Configuration
+import android.util.Log
 import android.view.View
 import android.view.ViewGroup
-import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ProgressBar
-import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
@@ -18,6 +17,7 @@ import com.example.R
 import com.example.ai.ChannelLogoEnricher
 import com.example.data.db.ZenDatabaseHelper
 import com.example.data.image.TvImageLoader
+import com.example.data.search.SearchMatcher
 import com.example.data.stalker.StalkerCategory
 import com.example.data.stalker.StalkerFavorite
 import com.example.data.stalker.StalkerItemKind
@@ -47,7 +47,6 @@ class StalkerController(
     private val stalkerClient: StalkerPortalClient,
     private val rvStalker: RecyclerView,
     private val layoutEmpty: View,
-    private val btnEmptyAdd: Button,
     private val progressLoading: ProgressBar,
     private val sidebarProvider: () -> View?,
     private val topBarTargetProvider: (() -> View?)? = null,
@@ -60,6 +59,7 @@ class StalkerController(
     private val unifiedHomeMode: Boolean = false,
     private val onExitPortalToRoot: ((portalId: String?) -> Unit)? = null,
     private val onPortalsChanged: ((addedPortalId: String?) -> Unit)? = null,
+    private val onClearSearchForNavigation: (() -> Unit)? = null,
     private val onLaunchPlayback: (
         streamUrl: String,
         headers: Map<String, String>,
@@ -88,8 +88,19 @@ class StalkerController(
         private set
 
     private var cachedPortals: List<StalkerPortal>? = null
+    private var unfilteredPortals: List<StalkerPortal> = emptyList()
+    private var unfilteredSections: List<StalkerListItem.SectionRow> = emptyList()
+    private var unfilteredCategories: List<StalkerCategory> = emptyList()
     private val loadedItems = ArrayList<StalkerMediaItem>()
     private val loadedItemKeys = HashSet<String>()
+    private val unfilteredLevel3Items = ArrayList<StalkerMediaItem>()
+    private var unfilteredLevel3HasMore = false
+    private var unfilteredLevel3TotalItems = 0
+    private var unfilteredLevel3ContextKey = ""
+    private val unfilteredContainerItems = ArrayList<StalkerMediaItem>()
+    private var unfilteredContainerHasMore = false
+    private var unfilteredContainerTotalItems = 0
+    private var unfilteredContainerContextKey = ""
     private val portalFavoriteIdsCache = HashMap<String, MutableSet<String>>()
     private val inFlightFavKeys = HashSet<String>()
     private val categoryCacheJobs = HashMap<String, Job>()
@@ -230,6 +241,23 @@ class StalkerController(
         }
     }
 
+    private fun buildLevel3ContextKey(): String =
+        "${activePortal?.id}|${activeMediaType.name}|${activeCategory?.id}"
+
+    private fun buildContainerContextKey(): String =
+        "$level|${activePortal?.id}|${activeMediaType.name}|${activeShow?.id}|${activeSeason?.id}"
+
+    private fun resetSearchForNavigation() {
+        if (activeSearchQuery.isNotEmpty()) {
+            activeSearchQuery = ""
+        }
+        onClearSearchForNavigation?.invoke()
+    }
+
+    fun syncSearchQuerySilently(query: String) {
+        activeSearchQuery = query.trim()
+    }
+
     fun resetToRoot() {
         loadGeneration++
         fetchJob?.cancel()
@@ -251,7 +279,6 @@ class StalkerController(
     private fun restorePortalUiFocus() {
         if (activity.isFinishing || activity.isDestroyed) return
         when {
-            btnEmptyAdd.visibility == View.VISIBLE -> btnEmptyAdd.requestFocus()
             rvStalker.visibility == View.VISIBLE && adapter.itemCount > 0 -> rvStalker.requestFocus()
             else -> topBarTargetProvider?.invoke()?.requestFocus()
         }
@@ -297,7 +324,6 @@ class StalkerController(
                 }
                 cachedPortals = null
                 progressLoading.visibility = View.GONE
-                Toast.makeText(activity, "Added '${verified.name}'", Toast.LENGTH_SHORT).show()
                 returnToFavoritesOnBack = false
                 if (unifiedHomeMode) {
                     onPortalsChanged?.invoke(verified.id)
@@ -317,7 +343,6 @@ class StalkerController(
                         activity.lifecycleScope.launch {
                             withContext(Dispatchers.IO) { db.insertStalkerPortal(tempPortal) }
                             cachedPortals = null
-                            Toast.makeText(activity, "Saved '${tempPortal.name}'", Toast.LENGTH_SHORT).show()
                             returnToFavoritesOnBack = false
                             if (unifiedHomeMode) {
                                 onPortalsChanged?.invoke(tempPortal.id)
@@ -386,18 +411,21 @@ class StalkerController(
             }.also { cachedPortals = it }
             if (expectedGen != loadGeneration) return@launch
 
-            if (portals.isEmpty()) {
+            unfilteredPortals = portals
+            val displayPortals = SearchMatcher.filterAndRank(portals, activeSearchQuery) {
+                "${it.name} ${it.portalUrl}"
+            }
+
+            if (displayPortals.isEmpty()) {
                 layoutEmpty.visibility = View.VISIBLE
-                btnEmptyAdd.visibility = View.VISIBLE
                 rvStalker.visibility = View.GONE
                 onTopBarUpdate()
-                if (focusGrid) btnEmptyAdd.requestFocus()
+                if (focusGrid && activeSearchQuery.isEmpty()) topBarTargetProvider?.invoke()?.requestFocus()
             } else {
                 layoutEmpty.visibility = View.GONE
-                btnEmptyAdd.visibility = View.GONE
                 rvStalker.visibility = View.VISIBLE
                 onTopBarUpdate()
-                adapter.submitList(portals.map { StalkerListItem.PortalRow(it) }) {
+                adapter.submitList(displayPortals.map { StalkerListItem.PortalRow(it) }) {
                     if (expectedGen == loadGeneration &&
                         !activity.isFinishing &&
                         !activity.isDestroyed &&
@@ -408,7 +436,7 @@ class StalkerController(
                                 .takeIf { it >= 0 } ?: restorePortalPos
                             else -> restorePortalPos
                         }
-                        if (targetPos in portals.indices) {
+                        if (targetPos in displayPortals.indices) {
                             restoreFocus(targetPos, restorePortalId)
                         } else if (focusGrid) {
                             rvStalker.requestFocus()
@@ -421,8 +449,12 @@ class StalkerController(
 
     fun openPortal(
         portal: StalkerPortal,
-        restoreSectionType: StalkerMediaType? = null
+        restoreSectionType: StalkerMediaType? = null,
+        preserveSearch: Boolean = false
     ) {
+        if (!preserveSearch) {
+            resetSearchForNavigation()
+        }
         lastPortalId = portal.id
         if (level == 0 && !unifiedHomeMode) {
             val pos = adapter.findPositionByItemId(portal.id)
@@ -450,17 +482,27 @@ class StalkerController(
             StalkerListItem.SectionRow(StalkerMediaType.VOD, "On-Demand Feature Films"),
             StalkerListItem.SectionRow(StalkerMediaType.SERIES, "Series, Seasons & Episodes")
         )
-        layoutEmpty.visibility = View.GONE
-        rvStalker.visibility = View.VISIBLE
-        adapter.submitList(sections) {
-            if (!activity.isFinishing && !activity.isDestroyed && rvStalker.isAttachedToWindow) {
-                val targetPos = restoreSectionType?.let { adapter.findPositionBySection(it) } ?: 0
-                val safePos = if (targetPos in sections.indices) targetPos else 0
-                rvStalker.scrollToPosition(safePos)
-                rvStalker.post {
-                    if (!activity.isFinishing && !activity.isDestroyed && rvStalker.isAttachedToWindow) {
-                        rvStalker.findViewHolderForAdapterPosition(safePos)?.itemView?.requestFocus()
-                            ?: rvStalker.requestFocus()
+        unfilteredSections = sections
+        val displaySections = SearchMatcher.filterAndRank(sections, activeSearchQuery) {
+            "${it.mediaType.label} ${it.subtitle}"
+        }
+        if (displaySections.isEmpty()) {
+            layoutEmpty.visibility = View.VISIBLE
+            rvStalker.visibility = View.GONE
+            adapter.submitList(emptyList())
+        } else {
+            layoutEmpty.visibility = View.GONE
+            rvStalker.visibility = View.VISIBLE
+            adapter.submitList(displaySections) {
+                if (!activity.isFinishing && !activity.isDestroyed && rvStalker.isAttachedToWindow && activeSearchQuery.isEmpty()) {
+                    val targetPos = restoreSectionType?.let { adapter.findPositionBySection(it) } ?: 0
+                    val safePos = if (targetPos in displaySections.indices) targetPos else 0
+                    rvStalker.scrollToPosition(safePos)
+                    rvStalker.post {
+                        if (!activity.isFinishing && !activity.isDestroyed && rvStalker.isAttachedToWindow) {
+                            rvStalker.findViewHolderForAdapterPosition(safePos)?.itemView?.requestFocus()
+                                ?: rvStalker.requestFocus()
+                        }
                     }
                 }
             }
@@ -472,9 +514,13 @@ class StalkerController(
     fun openSection(
         mediaType: StalkerMediaType,
         restoreCategoryId: String? = null,
-        restoreCategoryPos: Int = RecyclerView.NO_POSITION
+        restoreCategoryPos: Int = RecyclerView.NO_POSITION,
+        preserveSearch: Boolean = false
     ) {
         val portal = activePortal ?: return
+        if (!preserveSearch) {
+            resetSearchForNavigation()
+        }
         if (level == 1) {
             lastSectionType = mediaType
         }
@@ -546,33 +592,44 @@ class StalkerController(
 
                 if (expectedGen != loadGeneration) return@launch
                 progressLoading.visibility = View.GONE
-                onBadgeUpdate("${parsed.size} CAT")
-                layoutEmpty.visibility = View.GONE
-                rvStalker.visibility = View.VISIBLE
+                unfilteredCategories = parsed
+                val displayCats = SearchMatcher.filterAndRank(parsed, activeSearchQuery) {
+                    "${it.title} ${it.alias}".trim()
+                }
+                onBadgeUpdate("${displayCats.size} CAT")
                 adapter.setImageHeaders(StalkerPortalClient.buildImageHeaders(latestPortal))
-                adapter.submitList(parsed.map { StalkerListItem.CategoryRow(it) }) {
-                    if (expectedGen == loadGeneration &&
-                        !activity.isFinishing &&
-                        !activity.isDestroyed &&
-                        rvStalker.isAttachedToWindow
-                    ) {
-                        val targetPos = when {
-                            restoreCategoryId != null -> adapter.findPositionByCategoryId(restoreCategoryId)
-                                .takeIf { it >= 0 }
-                                ?: restoreCategoryPos.takeIf { it in parsed.indices }
-                                ?: 0
-                            restoreCategoryPos in parsed.indices -> restoreCategoryPos
-                            else -> 0
-                        }
-                        rvStalker.scrollToPosition(targetPos)
-                        rvStalker.post {
-                            if (expectedGen == loadGeneration &&
-                                !activity.isFinishing &&
-                                !activity.isDestroyed &&
-                                rvStalker.isAttachedToWindow
-                            ) {
-                                rvStalker.findViewHolderForAdapterPosition(targetPos)?.itemView?.requestFocus()
-                                    ?: rvStalker.requestFocus()
+                if (displayCats.isEmpty()) {
+                    layoutEmpty.visibility = View.VISIBLE
+                    rvStalker.visibility = View.GONE
+                    adapter.submitList(emptyList())
+                } else {
+                    layoutEmpty.visibility = View.GONE
+                    rvStalker.visibility = View.VISIBLE
+                    adapter.submitList(displayCats.map { StalkerListItem.CategoryRow(it) }) {
+                        if (expectedGen == loadGeneration &&
+                            !activity.isFinishing &&
+                            !activity.isDestroyed &&
+                            rvStalker.isAttachedToWindow &&
+                            activeSearchQuery.isEmpty()
+                        ) {
+                            val targetPos = when {
+                                restoreCategoryId != null -> adapter.findPositionByCategoryId(restoreCategoryId)
+                                    .takeIf { it >= 0 }
+                                    ?: restoreCategoryPos.takeIf { it in displayCats.indices }
+                                    ?: 0
+                                restoreCategoryPos in displayCats.indices -> restoreCategoryPos
+                                else -> 0
+                            }
+                            rvStalker.scrollToPosition(targetPos)
+                            rvStalker.post {
+                                if (expectedGen == loadGeneration &&
+                                    !activity.isFinishing &&
+                                    !activity.isDestroyed &&
+                                    rvStalker.isAttachedToWindow
+                                ) {
+                                    rvStalker.findViewHolderForAdapterPosition(targetPos)?.itemView?.requestFocus()
+                                        ?: rvStalker.requestFocus()
+                                }
                             }
                         }
                     }
@@ -581,11 +638,7 @@ class StalkerController(
                 if (e is CancellationException) throw e
                 if (expectedGen == loadGeneration) {
                     progressLoading.visibility = View.GONE
-                    Toast.makeText(
-                        activity,
-                        "Failed to load ${mediaType.label}: ${e.message ?: "Error"}",
-                        Toast.LENGTH_LONG
-                    ).show()
+                    Log.w("StalkerController", "Failed to load ${mediaType.label}: ${e.message ?: "Error"}")
                 }
             }
         }
@@ -596,6 +649,7 @@ class StalkerController(
         focusGrid: Boolean = true,
         cachedMode: Boolean = false
     ) {
+        resetSearchForNavigation()
         if (level == 2) {
             lastCategoryId = category.id
             val catPos = adapter.findPositionByCategoryId(category.id)
@@ -612,6 +666,10 @@ class StalkerController(
         activeShow = null
         activeSeason = null
         level = 3
+        unfilteredLevel3Items.clear()
+        unfilteredLevel3HasMore = false
+        unfilteredLevel3TotalItems = 0
+        unfilteredLevel3ContextKey = ""
         (rvStalker.layoutManager as? GridLayoutManager)?.spanSizeLookup?.invalidateSpanIndexCache()
         onTopBarUpdate()
         onStateChanged?.invoke()
@@ -628,50 +686,169 @@ class StalkerController(
         loadItemsPage(page = 1, append = false, focusGrid = focusGrid)
     }
 
+    private fun applyInMemoryMediaFilter(
+        source: List<StalkerMediaItem>,
+        query: String,
+        focusGrid: Boolean,
+        isEpisodeContainer: Boolean,
+        totalWhenUnfiltered: Int = source.size,
+        hasMoreWhenUnfiltered: Boolean = false
+    ) {
+        val filtered = SearchMatcher.filterAndRank(source, query) { it.name }
+        loadedItems.clear()
+        loadedItemKeys.clear()
+        loadedItems.addAll(filtered)
+        for (item in filtered) {
+            loadedItemKeys.add("${item.kind.name}:${item.id}:${item.seriesNumber}")
+        }
+        hasMore = if (query.isEmpty()) hasMoreWhenUnfiltered else false
+        loadingMore = false
+        totalItems = if (query.isEmpty()) totalWhenUnfiltered.coerceAtLeast(filtered.size) else filtered.size
+        val badge = when {
+            isEpisodeContainer -> "$totalItems EP"
+            activeMediaType == StalkerMediaType.ITV -> "$totalItems CH"
+            else -> "$totalItems"
+        }
+        onBadgeUpdate(badge)
+        if (filtered.isEmpty()) {
+            layoutEmpty.visibility = View.VISIBLE
+            rvStalker.visibility = View.GONE
+            adapter.submitList(emptyList())
+        } else {
+            layoutEmpty.visibility = View.GONE
+            rvStalker.visibility = View.VISIBLE
+            (rvStalker.layoutManager as? GridLayoutManager)?.spanSizeLookup?.invalidateSpanIndexCache()
+            adapter.submitList(filtered.map { StalkerListItem.MediaRow(it) }) {
+                if (!activity.isFinishing && !activity.isDestroyed && rvStalker.isAttachedToWindow) {
+                    rvStalker.scrollToPosition(0)
+                    if (focusGrid) {
+                        rvStalker.requestFocus()
+                    }
+                }
+            }
+        }
+    }
+
     fun handleSearch(query: String, focusGrid: Boolean) {
         val clean = query.trim()
         if (clean == activeSearchQuery && level >= 3) return
         activeSearchQuery = clean
 
+        when (level) {
+            0 -> {
+                val filtered = SearchMatcher.filterAndRank(unfilteredPortals, clean) {
+                    "${it.name} ${it.portalUrl}"
+                }
+                if (filtered.isEmpty()) {
+                    layoutEmpty.visibility = View.VISIBLE
+                    rvStalker.visibility = View.GONE
+                    adapter.submitList(emptyList())
+                } else {
+                    layoutEmpty.visibility = View.GONE
+                    rvStalker.visibility = View.VISIBLE
+                    adapter.submitList(filtered.map { StalkerListItem.PortalRow(it) }) {
+                        if (focusGrid && !activity.isFinishing && !activity.isDestroyed && rvStalker.isAttachedToWindow) {
+                            rvStalker.scrollToPosition(0)
+                            rvStalker.requestFocus()
+                        }
+                    }
+                }
+                return
+            }
+            1 -> {
+                val filtered = SearchMatcher.filterAndRank(unfilteredSections, clean) {
+                    "${it.mediaType.label} ${it.subtitle}"
+                }
+                if (filtered.isEmpty()) {
+                    layoutEmpty.visibility = View.VISIBLE
+                    rvStalker.visibility = View.GONE
+                    adapter.submitList(emptyList())
+                } else {
+                    layoutEmpty.visibility = View.GONE
+                    rvStalker.visibility = View.VISIBLE
+                    adapter.submitList(filtered) {
+                        if (focusGrid && !activity.isFinishing && !activity.isDestroyed && rvStalker.isAttachedToWindow) {
+                            rvStalker.scrollToPosition(0)
+                            rvStalker.requestFocus()
+                        }
+                    }
+                }
+                return
+            }
+            2 -> {
+                val filtered = SearchMatcher.filterAndRank(unfilteredCategories, clean) {
+                    "${it.title} ${it.alias}".trim()
+                }
+                onBadgeUpdate("${filtered.size} CAT")
+                if (filtered.isEmpty()) {
+                    layoutEmpty.visibility = View.VISIBLE
+                    rvStalker.visibility = View.GONE
+                    adapter.submitList(emptyList())
+                } else {
+                    layoutEmpty.visibility = View.GONE
+                    rvStalker.visibility = View.VISIBLE
+                    adapter.submitList(filtered.map { StalkerListItem.CategoryRow(it) }) {
+                        if (focusGrid && !activity.isFinishing && !activity.isDestroyed && rvStalker.isAttachedToWindow) {
+                            rvStalker.scrollToPosition(0)
+                            rvStalker.requestFocus()
+                        }
+                    }
+                }
+                return
+            }
+            4, 5 -> {
+                val key = buildContainerContextKey()
+                if (unfilteredContainerContextKey == key &&
+                    (!unfilteredContainerHasMore || clean.isEmpty()) &&
+                    unfilteredContainerItems.isNotEmpty()
+                ) {
+                    applyInMemoryMediaFilter(
+                        source = unfilteredContainerItems,
+                        query = clean,
+                        focusGrid = focusGrid,
+                        isEpisodeContainer = true,
+                        totalWhenUnfiltered = unfilteredContainerTotalItems,
+                        hasMoreWhenUnfiltered = unfilteredContainerHasMore
+                    )
+                    return
+                }
+                loadItemsPage(page = 1, append = false, focusGrid = focusGrid)
+                return
+            }
+        }
+
+        // level == 3 (Active Category items)
         val cachedFavId = showingCachedFavCategoryId
-        if (cachedFavId != null && level == 3) {
+        if (cachedFavId != null) {
             displayCachedFavoriteCategory(cachedFavId, focusGrid = focusGrid)
             return
         }
 
-        if (level == 0) {
-            if (unifiedHomeMode || clean.isEmpty()) return
-            activity.lifecycleScope.launch {
-                val targetPortal = activePortal ?: cachedPortals?.firstOrNull()
-                    ?: withContext(Dispatchers.IO) { db.getStalkerPortals().firstOrNull() }
-                if (targetPortal != null) {
-                    activePortal = targetPortal
-                    activeMediaType = StalkerMediaType.ITV
-                    activeCategory = StalkerCategory(
-                        id = "*",
-                        title = activity.getString(R.string.category_all),
-                        mediaType = activeMediaType,
-                        isAllCategory = true
-                    )
-                    adapter.setImageHeaders(StalkerPortalClient.buildImageHeaders(targetPortal))
-                    level = 3
-                    onTopBarUpdate()
-                    loadItemsPage(page = 1, append = false, focusGrid = focusGrid)
-                }
-            }
+        val l3Key = buildLevel3ContextKey()
+        if (clean.isEmpty() && unfilteredLevel3ContextKey == l3Key && unfilteredLevel3Items.isNotEmpty()) {
+            applyInMemoryMediaFilter(
+                source = unfilteredLevel3Items,
+                query = "",
+                focusGrid = focusGrid,
+                isEpisodeContainer = false,
+                totalWhenUnfiltered = unfilteredLevel3TotalItems,
+                hasMoreWhenUnfiltered = unfilteredLevel3HasMore
+            )
             return
         }
 
-        if (level == 1 || level == 2) {
-            if (clean.isEmpty()) return
-            activeCategory = StalkerCategory(
-                id = "*",
-                title = activity.getString(R.string.category_all),
-                mediaType = activeMediaType,
-                isAllCategory = true
+        if (clean.isNotEmpty() &&
+            unfilteredLevel3ContextKey == l3Key &&
+            !unfilteredLevel3HasMore &&
+            unfilteredLevel3Items.isNotEmpty()
+        ) {
+            applyInMemoryMediaFilter(
+                source = unfilteredLevel3Items,
+                query = clean,
+                focusGrid = focusGrid,
+                isEpisodeContainer = false
             )
-            level = 3
-            onTopBarUpdate()
+            return
         }
 
         loadItemsPage(page = 1, append = false, focusGrid = focusGrid)
@@ -699,7 +876,7 @@ class StalkerController(
             level == 5 -> activeSeason?.id ?: ""
             else -> ""
         }
-        val query = if (level == 3) activeSearchQuery else ""
+        val query = if (level == 3 && showingCachedFavCategoryId == null) activeSearchQuery else ""
 
         if (append) {
             if (loadingMore || !hasMore) return
@@ -777,9 +954,24 @@ class StalkerController(
                     ) {
                         items = items.filter { it.categoryId == catId }
                     }
-                    // Handle portals that ignore search parameter on server side
-                    if (query.isNotBlank() && items.any { it.name.contains(query, ignoreCase = true) }) {
-                        items = items.filter { it.name.contains(query, ignoreCase = true) }
+                    // Apply fuzzy + variant-insensitive local search filter (merging already-loaded cached items on page 1)
+                    val activeFilterQuery = if (level >= 4) activeSearchQuery else query
+                    if (activeFilterQuery.isNotBlank()) {
+                        val serverMatched = SearchMatcher.filterAndRank(items, activeFilterQuery) { it.name }
+                        items = if (!append && level == 3 && unfilteredLevel3ContextKey == buildLevel3ContextKey() && unfilteredLevel3Items.isNotEmpty()) {
+                            val localMatched = SearchMatcher.filterAndRank(unfilteredLevel3Items, activeFilterQuery) { it.name }
+                            val merged = ArrayList<StalkerMediaItem>(serverMatched.size + localMatched.size)
+                            val seen = HashSet<String>()
+                            for (it in serverMatched) {
+                                if (seen.add("${it.kind.name}:${it.id}:${it.seriesNumber}")) merged.add(it)
+                            }
+                            for (it in localMatched) {
+                                if (seen.add("${it.kind.name}:${it.id}:${it.seriesNumber}")) merged.add(it)
+                            }
+                            SearchMatcher.filterAndRank(merged, activeFilterQuery) { it.name }
+                        } else {
+                            serverMatched
+                        }
                     }
 
                     val cachedFavs = if (append) {
@@ -819,6 +1011,36 @@ class StalkerController(
                 totalItems = parsedAndMarked.totalItems.coerceAtLeast(loadedItems.size)
                 hasMore = parsedAndMarked.hasMore && parsedAndMarked.items.isNotEmpty()
 
+                if (query.isBlank() && level == 3) {
+                    val l3Key = buildLevel3ContextKey()
+                    if (!append || unfilteredLevel3ContextKey != l3Key) {
+                        unfilteredLevel3Items.clear()
+                        unfilteredLevel3ContextKey = l3Key
+                    }
+                    val existing = unfilteredLevel3Items.mapTo(HashSet()) { "${it.kind.name}:${it.id}:${it.seriesNumber}" }
+                    for (item in newlyAdded) {
+                        if (existing.add("${item.kind.name}:${item.id}:${item.seriesNumber}")) {
+                            unfilteredLevel3Items.add(item)
+                        }
+                    }
+                    unfilteredLevel3HasMore = hasMore
+                    unfilteredLevel3TotalItems = totalItems
+                } else if (activeSearchQuery.isBlank() && level >= 4) {
+                    val cKey = buildContainerContextKey()
+                    if (!append || unfilteredContainerContextKey != cKey) {
+                        unfilteredContainerItems.clear()
+                        unfilteredContainerContextKey = cKey
+                    }
+                    val existing = unfilteredContainerItems.mapTo(HashSet()) { "${it.kind.name}:${it.id}:${it.seriesNumber}" }
+                    for (item in newlyAdded) {
+                        if (existing.add("${item.kind.name}:${item.id}:${item.seriesNumber}")) {
+                            unfilteredContainerItems.add(item)
+                        }
+                    }
+                    unfilteredContainerHasMore = hasMore
+                    unfilteredContainerTotalItems = totalItems
+                }
+
                 val countLabel = if (activeMediaType == StalkerMediaType.ITV) {
                     "$totalItems CH"
                 } else {
@@ -828,8 +1050,8 @@ class StalkerController(
 
                 if (loadedItems.isEmpty()) {
                     layoutEmpty.visibility = View.VISIBLE
-                    btnEmptyAdd.visibility = View.GONE
                     rvStalker.visibility = View.GONE
+                    adapter.submitList(emptyList())
                 } else {
                     layoutEmpty.visibility = View.GONE
                     rvStalker.visibility = View.VISIBLE
@@ -873,7 +1095,7 @@ class StalkerController(
                 if (expectedGen == loadGeneration) {
                     progressLoading.visibility = View.GONE
                     loadingMore = false
-                    Toast.makeText(activity, "Error loading Stalker list: ${e.message}", Toast.LENGTH_LONG).show()
+                    Log.w("StalkerController", "Error loading Stalker list: ${e.message}")
                 }
             }
         }
@@ -896,6 +1118,7 @@ class StalkerController(
     }
 
     private fun openContainerItem(item: StalkerMediaItem, fromFavorites: Boolean = false) {
+        resetSearchForNavigation()
         if (fromFavorites) {
             returnToFavoritesOnBack = true
         } else {
@@ -931,6 +1154,11 @@ class StalkerController(
             loadedItemKeys.clear()
             val episodes = StalkerPortalClient.expandSeriesEpisodesFromNumbers(item, item.seriesNumbers)
             loadedItems.addAll(episodes)
+            unfilteredContainerItems.clear()
+            unfilteredContainerItems.addAll(episodes)
+            unfilteredContainerHasMore = false
+            unfilteredContainerTotalItems = episodes.size
+            unfilteredContainerContextKey = buildContainerContextKey()
             hasMore = false
             loadingMore = false
             onBadgeUpdate("${episodes.size} EP")
@@ -996,7 +1224,7 @@ class StalkerController(
                 }
                 progressLoading.visibility = View.GONE
                 if (streamUrl.isNullOrBlank() || !StalkerPortalClient.isValidPlayableUrl(streamUrl)) {
-                    Toast.makeText(activity, "Could not resolve stream link for '${item.name}'", Toast.LENGTH_LONG).show()
+                    Log.w("StalkerController", "Could not resolve stream link for '${item.name}'")
                     return@launch
                 }
                 val headers = StalkerPortalClient.buildStreamPlaybackHeaders(updatedPortal, streamUrl)
@@ -1016,7 +1244,7 @@ class StalkerController(
             } catch (e: Throwable) {
                 if (e is CancellationException) throw e
                 progressLoading.visibility = View.GONE
-                Toast.makeText(activity, "Playback error: ${e.message ?: "Failed"}", Toast.LENGTH_LONG).show()
+                Log.w("StalkerController", "Playback error: ${e.message ?: "Failed"}")
             }
         }
     }
@@ -1027,7 +1255,6 @@ class StalkerController(
             if (portal == null) {
                 withContext(Dispatchers.IO) { db.removeStalkerFavorite(fav.id) }
                 onFavoritesDirty()
-                Toast.makeText(activity, "Portal was removed", Toast.LENGTH_SHORT).show()
                 return@launch
             }
 
@@ -1172,7 +1399,6 @@ class StalkerController(
 
             if (cached.isEmpty()) {
                 layoutEmpty.visibility = View.VISIBLE
-                btnEmptyAdd.visibility = View.GONE
                 rvStalker.visibility = View.GONE
             } else {
                 layoutEmpty.visibility = View.GONE
@@ -1357,12 +1583,6 @@ class StalkerController(
                     }
                 }
 
-                val msg = if (result.isFavorite) {
-                    activity.getString(R.string.category_favorited_toast)
-                } else {
-                    activity.getString(R.string.category_unfavorited_toast)
-                }
-                Toast.makeText(activity, "${category.title}: $msg", Toast.LENGTH_SHORT).show()
             } finally {
                 inFlightFavKeys.remove(favKey)
             }
@@ -1418,12 +1638,6 @@ class StalkerController(
                     }
                 }
 
-                val msg = if (result.isFavorite) {
-                    activity.getString(R.string.favorited_toast)
-                } else {
-                    activity.getString(R.string.unfavorited_toast)
-                }
-                Toast.makeText(activity, "${item.name}: $msg", Toast.LENGTH_SHORT).show()
             } finally {
                 inFlightFavKeys.remove(favKey)
             }
@@ -1450,7 +1664,6 @@ class StalkerController(
             }
             cachedPortals = null
             onFavoritesDirty()
-            Toast.makeText(activity, "Deleted '${portal.name}'", Toast.LENGTH_SHORT).show()
             if (unifiedHomeMode) {
                 onPortalsChanged?.invoke(null)
             } else {
@@ -1482,7 +1695,6 @@ class StalkerController(
                         withContext(Dispatchers.IO) { db.renameStalkerPortal(portal.id, newName) }
                         cachedPortals = null
                         onFavoritesDirty()
-                        Toast.makeText(activity, "Renamed to '$newName'", Toast.LENGTH_SHORT).show()
                         if (unifiedHomeMode) {
                             onPortalsChanged?.invoke(portal.id)
                         } else {
@@ -1506,6 +1718,7 @@ class StalkerController(
 
     fun handleBack(): Boolean {
         if (level == 0) return false
+        resetSearchForNavigation()
         loadGeneration++
         fetchJob?.cancel()
         pageJob?.cancel()
@@ -1761,11 +1974,12 @@ class StalkerController(
             adapter.setImageHeaders(StalkerPortalClient.buildImageHeaders(portal))
 
             when (targetLevel) {
-                1 -> openPortal(portal, restoreSectionType = lastSectionType)
+                1 -> openPortal(portal, restoreSectionType = lastSectionType, preserveSearch = true)
                 2 -> openSection(
                     mediaType = mediaType,
                     restoreCategoryId = lastCategoryId,
-                    restoreCategoryPos = if (lastCategoryPos >= 0) lastCategoryPos else effectivePos
+                    restoreCategoryPos = if (lastCategoryPos >= 0) lastCategoryPos else effectivePos,
+                    preserveSearch = true
                 )
                 3 -> {
                     level = 3
@@ -1789,14 +2003,20 @@ class StalkerController(
                         loadedItems.clear()
                         loadedItemKeys.clear()
                         val episodes = StalkerPortalClient.expandSeriesEpisodesFromNumbers(show, show.seriesNumbers)
-                        loadedItems.addAll(episodes)
+                        unfilteredContainerItems.clear()
+                        unfilteredContainerItems.addAll(episodes)
+                        unfilteredContainerHasMore = false
+                        unfilteredContainerTotalItems = episodes.size
+                        unfilteredContainerContextKey = buildContainerContextKey()
+                        val visibleEpisodes = SearchMatcher.filterAndRank(episodes, savedSearch) { it.name }
+                        loadedItems.addAll(visibleEpisodes)
                         hasMore = false
                         loadingMore = false
-                        onBadgeUpdate("${episodes.size} EP")
+                        onBadgeUpdate("${visibleEpisodes.size} EP")
                         onTopBarUpdate()
-                        layoutEmpty.visibility = View.GONE
-                        rvStalker.visibility = View.VISIBLE
-                        adapter.submitList(episodes.map { StalkerListItem.MediaRow(it) }) {
+                        layoutEmpty.visibility = if (visibleEpisodes.isEmpty()) View.VISIBLE else View.GONE
+                        rvStalker.visibility = if (visibleEpisodes.isEmpty()) View.GONE else View.VISIBLE
+                        adapter.submitList(visibleEpisodes.map { StalkerListItem.MediaRow(it) }) {
                             restoreFocus(effectivePos, fallbackId)
                         }
                     } else {

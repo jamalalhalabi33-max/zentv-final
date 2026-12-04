@@ -11,7 +11,6 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
-import android.widget.Toast
 import com.example.R
 import com.example.data.stalker.StalkerPortalClient
 import com.example.ui.util.FocusUtils
@@ -124,18 +123,14 @@ class AddStalkerPortalDialog(
     private fun submitPortalForm() {
         val normalizedUrl = StalkerPortalClient.normalizePortalInput(etUrl.text.toString())
         if (normalizedUrl.isBlank() || StalkerPortalClient.extractPortalOrigin(normalizedUrl).isBlank()) {
-            Toast.makeText(context, "Please enter a valid Stalker portal URL", Toast.LENGTH_SHORT).show()
+            etUrl.error = "Please enter a valid Stalker portal URL"
             etUrl.requestFocus()
             return
         }
 
         val normalizedMac = StalkerPortalClient.normalizeMac(etMac.text.toString())
         if (normalizedMac == null) {
-            Toast.makeText(
-                context,
-                "Enter a valid 12-hex MAC address (e.g. 00:1A:79:XX:XX:XX)",
-                Toast.LENGTH_SHORT
-            ).show()
+            etMac.error = "Enter a valid 12-hex MAC address (e.g. 00:1A:79:XX:XX:XX)"
             etMac.requestFocus()
             return
         }

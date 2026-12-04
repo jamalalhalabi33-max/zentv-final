@@ -18,14 +18,26 @@ class TvGridLayoutManager(
     context: Context,
     spanCount: Int,
     private val sidebarTargetProvider: () -> View?,
-    private val topBarTargetProvider: (() -> View?)? = null
+    private val topBarTargetProvider: (() -> View?)? = null,
+    private val isPositionFocusable: ((Int) -> Boolean)? = null
 ) : GridLayoutManager(context, spanCount) {
 
     private val edgePaddingPx = (14 * context.resources.displayMetrics.density).toInt()
+    private var hostRv: RecyclerView? = null
 
     init {
         isItemPrefetchEnabled = true
         initialPrefetchItemCount = 6
+    }
+
+    override fun onAttachedToWindow(view: RecyclerView) {
+        super.onAttachedToWindow(view)
+        hostRv = view
+    }
+
+    override fun onDetachedFromWindow(view: RecyclerView, recycler: RecyclerView.Recycler) {
+        if (hostRv === view) hostRv = null
+        super.onDetachedFromWindow(view, recycler)
     }
 
     override fun requestChildRectangleOnScreen(
@@ -44,54 +56,148 @@ class TvGridLayoutManager(
     }
 
     override fun onInterceptFocusSearch(focused: View, direction: Int): View? {
-        val itemView = findContainingItemView(focused) ?: return super.onInterceptFocusSearch(focused, direction)
+        val itemView = findContainingItemView(focused) ?: return focused
         val pos = getPosition(itemView)
         if (pos == RecyclerView.NO_POSITION) return focused
 
         val spanIndex = spanSizeLookup.getSpanIndex(pos, spanCount)
+        val currentGroup = spanSizeLookup.getSpanGroupIndex(pos, spanCount)
 
-        when (direction) {
-            View.FOCUS_UP -> {
-                val currentGroup = spanSizeLookup.getSpanGroupIndex(pos, spanCount)
-                if (currentGroup == 0) {
-                    val topTarget = topBarTargetProvider?.invoke()
-                    if (topTarget != null && topTarget.visibility == View.VISIBLE && topTarget.isFocusable) {
-                        return topTarget
-                    }
-                }
-                return null
-            }
-
+        return when (direction) {
             View.FOCUS_LEFT -> {
-                // If an inner child button (like Delete on a Playlist card) is focused, return to the card first.
                 if (focused !== itemView) {
                     return itemView
                 }
                 if (spanIndex == 0) {
                     return sidebarTargetProvider() ?: focused
                 }
-                // Let FocusFinder / GridLayoutManager move left within the same row
-                return null
+                var scan = pos - 1
+                while (scan >= 0) {
+                    if (spanSizeLookup.getSpanGroupIndex(scan, spanCount) != currentGroup) break
+                    if (isPositionFocusable?.invoke(scan) != false) {
+                        val target = findViewByPosition(scan)?.let { findFocusableInItem(it) }
+                        if (target != null) return target
+                    }
+                    scan--
+                }
+                sidebarTargetProvider() ?: focused
             }
 
             View.FOCUS_RIGHT -> {
-                if (focused === itemView) {
-                    val currentGroup = spanSizeLookup.getSpanGroupIndex(pos, spanCount)
-                    val nextPos = pos + 1
-                    val hasNextInSameRow = nextPos < itemCount &&
-                        spanSizeLookup.getSpanGroupIndex(nextPos, spanCount) == currentGroup
-                    if (!hasNextInSameRow) {
-                        // On rightmost edge of row: allow moving to an inner child (e.g. Delete button) if one exists,
-                        // otherwise keep focus trapped inside the grid.
-                        val innerNext = findNextFocusableChildRight(itemView, focused)
-                        return innerNext ?: focused
-                    }
-                    return null
+                if (focused !== itemView) {
+                    return focused
                 }
-                return focused
+                var scan = pos + 1
+                while (scan < itemCount) {
+                    if (spanSizeLookup.getSpanGroupIndex(scan, spanCount) != currentGroup) break
+                    if (isPositionFocusable?.invoke(scan) != false) {
+                        val target = findViewByPosition(scan)?.let { findFocusableInItem(it) }
+                        if (target != null) return target
+                    }
+                    scan++
+                }
+                findNextFocusableChildRight(itemView, focused) ?: focused
+            }
+
+            View.FOCUS_DOWN, View.FOCUS_UP -> {
+                resolveVerticalFocus(focused, itemView, pos, currentGroup, spanIndex, direction)
+            }
+
+            else -> focused
+        }
+    }
+
+    private fun resolveVerticalFocus(
+        focused: View,
+        itemView: View,
+        pos: Int,
+        currentGroup: Int,
+        currentSpanIndex: Int,
+        direction: Int
+    ): View {
+        val step = if (direction == View.FOCUS_DOWN) 1 else -1
+        val rv = hostRv
+        var searchFromPos = pos
+        var searchFromGroup = currentGroup
+        var hops = 0
+
+        while (hops < 8) {
+            hops++
+            var targetGroup = -1
+            var bestPos = RecyclerView.NO_POSITION
+            var bestDist = Int.MAX_VALUE
+            var scan = searchFromPos + step
+
+            while (scan in 0 until itemCount) {
+                val g = spanSizeLookup.getSpanGroupIndex(scan, spanCount)
+                if (g == searchFromGroup) {
+                    scan += step
+                    continue
+                }
+                if (targetGroup != -1 && g != targetGroup) break
+
+                val attached = findViewByPosition(scan)
+                val focusableKnown = isPositionFocusable?.invoke(scan)
+                val eligible = when {
+                    focusableKnown == false -> false
+                    attached != null -> findFocusableInItem(attached) != null
+                    else -> true
+                }
+                if (eligible) {
+                    if (targetGroup == -1) targetGroup = g
+                    val spanIdx = spanSizeLookup.getSpanIndex(scan, spanCount)
+                    val spanSize = spanSizeLookup.getSpanSize(scan)
+                    val dist = when {
+                        currentSpanIndex in spanIdx until (spanIdx + spanSize) -> 0
+                        currentSpanIndex < spanIdx -> spanIdx - currentSpanIndex
+                        else -> currentSpanIndex - (spanIdx + spanSize - 1)
+                    }
+                    if (dist < bestDist) {
+                        bestDist = dist
+                        bestPos = scan
+                    }
+                }
+                scan += step
+            }
+
+            if (bestPos == RecyclerView.NO_POSITION) {
+                break
+            }
+
+            if (findViewByPosition(bestPos) == null && rv != null && !rv.isComputingLayout && !rv.isInLayout) {
+                val approxRowPx = (itemView.height + edgePaddingPx * 2).coerceAtLeast(edgePaddingPx * 4)
+                val scrollStep = approxRowPx * step
+                var scrollTries = 0
+                while (findViewByPosition(bestPos) == null && scrollTries < 4 && !rv.isComputingLayout) {
+                    val canScroll = if (step > 0) rv.canScrollVertically(1) else rv.canScrollVertically(-1)
+                    if (!canScroll) break
+                    rv.stopScroll()
+                    rv.scrollBy(0, scrollStep)
+                    scrollTries++
+                }
+            }
+
+            val candidateView = findViewByPosition(bestPos)
+            val focusTarget = candidateView?.let { findFocusableInItem(it) }
+            if (focusTarget != null) {
+                if (rv != null) {
+                    TvFocusScrollHelper.scrollChildIntoViewSync(this, rv, candidateView, edgePaddingPx)
+                }
+                return focusTarget
+            }
+
+            // Target row turned out unfocusable after binding/measuring (e.g. a section header); keep advancing
+            searchFromPos = bestPos
+            searchFromGroup = targetGroup
+        }
+
+        if (direction == View.FOCUS_UP) {
+            val topTarget = topBarTargetProvider?.invoke()
+            if (topTarget != null && topTarget.visibility == View.VISIBLE && topTarget.isFocusable) {
+                return topTarget
             }
         }
-        return null
+        return focused
     }
 
     override fun onFocusSearchFailed(
@@ -128,42 +234,12 @@ class TvGridLayoutManager(
             }
         }
 
-        // Scan further ahead/behind when unfocusable headers or disabled match cards block the next row
         if (pos != RecyclerView.NO_POSITION && (focusDirection == View.FOCUS_DOWN || focusDirection == View.FOCUS_UP)) {
             val currentGroup = spanSizeLookup.getSpanGroupIndex(pos, spanCount)
             val currentSpanIndex = spanSizeLookup.getSpanIndex(pos, spanCount)
-            val step = if (focusDirection == View.FOCUS_DOWN) 1 else -1
-            val limit = minOf(spanCount * 12, itemCount)
-            var offset = 1
-            var targetGroup = -1
-            var bestCandidate: View? = null
-            while (offset <= limit) {
-                val scan = pos + offset * step
-                if (scan !in 0 until itemCount) break
-                val g = spanSizeLookup.getSpanGroupIndex(scan, spanCount)
-                if ((step > 0 && g > currentGroup) || (step < 0 && g < currentGroup)) {
-                    if (targetGroup != -1 && g != targetGroup) break
-                    val candidate = findViewByPosition(scan)
-                    val focusTarget = candidate?.let { findFocusableInItem(it) }
-                    if (focusTarget != null) {
-                        if (targetGroup == -1) {
-                            targetGroup = g
-                        }
-                        bestCandidate = focusTarget
-                        val candidateSpan = spanSizeLookup.getSpanIndex(scan, spanCount)
-                        if (candidateSpan == currentSpanIndex) {
-                            return focusTarget
-                        }
-                    }
-                }
-                offset++
-            }
-            if (bestCandidate != null) {
-                return bestCandidate
-            }
+            return resolveVerticalFocus(focused, itemView, pos, currentGroup, currentSpanIndex, focusDirection)
         }
 
-        // Never allow UP / DOWN / RIGHT to escape outside the RecyclerView into the sidebar or search bar
         return focused
     }
 
@@ -195,16 +271,29 @@ class TvGridLayoutManager(
 }
 
 /**
- * TV-hardened single-column LinearLayoutManager for player list:
+ * TV-hardened single-column LinearLayoutManager for player/settings list:
  * Keeps UP/DOWN/RIGHT inside the list, maps LEFT directly to the active sidebar tab,
- * and scrolls synchronously so fast DPAD presses never drift focus off-screen.
+ * skips unfocusable headers, and scrolls synchronously so fast DPAD presses never stall or escape.
  */
 class TvLinearLayoutManager(
     context: Context,
-    private val sidebarTargetProvider: () -> View?
+    private val sidebarTargetProvider: () -> View?,
+    private val topBarTargetProvider: (() -> View?)? = null,
+    private val isPositionFocusable: ((Int) -> Boolean)? = null
 ) : LinearLayoutManager(context) {
 
     private val edgePaddingPx = (14 * context.resources.displayMetrics.density).toInt()
+    private var hostRv: RecyclerView? = null
+
+    override fun onAttachedToWindow(view: RecyclerView) {
+        super.onAttachedToWindow(view)
+        hostRv = view
+    }
+
+    override fun onDetachedFromWindow(view: RecyclerView, recycler: RecyclerView.Recycler) {
+        if (hostRv === view) hostRv = null
+        super.onDetachedFromWindow(view, recycler)
+    }
 
     override fun requestChildRectangleOnScreen(
         parent: RecyclerView,
@@ -222,12 +311,80 @@ class TvLinearLayoutManager(
     }
 
     override fun onInterceptFocusSearch(focused: View, direction: Int): View? {
-        findContainingItemView(focused) ?: return super.onInterceptFocusSearch(focused, direction)
+        val itemView = findContainingItemView(focused) ?: return focused
+        val pos = getPosition(itemView)
+        if (pos == RecyclerView.NO_POSITION) return focused
+
         return when (direction) {
             View.FOCUS_LEFT -> sidebarTargetProvider() ?: focused
             View.FOCUS_RIGHT -> focused
-            else -> null
+            View.FOCUS_DOWN, View.FOCUS_UP -> resolveVerticalFocus(focused, itemView, pos, direction)
+            else -> focused
         }
+    }
+
+    private fun resolveVerticalFocus(
+        focused: View,
+        itemView: View,
+        pos: Int,
+        direction: Int
+    ): View {
+        val step = if (direction == View.FOCUS_DOWN) 1 else -1
+        val rv = hostRv
+        var scan = pos + step
+
+        while (scan in 0 until itemCount) {
+            val attached = findViewByPosition(scan)
+            val focusableKnown = isPositionFocusable?.invoke(scan)
+            val eligible = when {
+                focusableKnown == false -> false
+                attached != null -> findFocusableInItem(attached) != null
+                else -> true
+            }
+            if (eligible) {
+                if (findViewByPosition(scan) == null && rv != null && !rv.isComputingLayout && !rv.isInLayout) {
+                    val approxRowPx = (itemView.height + edgePaddingPx * 2).coerceAtLeast(edgePaddingPx * 4)
+                    val scrollStep = approxRowPx * step
+                    var scrollTries = 0
+                    while (findViewByPosition(scan) == null && scrollTries < 4 && !rv.isComputingLayout) {
+                        val canScroll = if (step > 0) rv.canScrollVertically(1) else rv.canScrollVertically(-1)
+                        if (!canScroll) break
+                        rv.stopScroll()
+                        rv.scrollBy(0, scrollStep)
+                        scrollTries++
+                    }
+                }
+                val candidateView = findViewByPosition(scan)
+                val target = candidateView?.let { findFocusableInItem(it) }
+                if (target != null) {
+                    if (rv != null) {
+                        TvFocusScrollHelper.scrollChildIntoViewSync(this, rv, candidateView, edgePaddingPx)
+                    }
+                    return target
+                }
+            }
+            scan += step
+        }
+
+        if (direction == View.FOCUS_UP) {
+            val topTarget = topBarTargetProvider?.invoke()
+            if (topTarget != null && topTarget.visibility == View.VISIBLE && topTarget.isFocusable) {
+                return topTarget
+            }
+        }
+        return focused
+    }
+
+    private fun findFocusableInItem(item: View): View? {
+        if (item.visibility != View.VISIBLE) return null
+        if (item.isFocusable) return item
+        if (item is android.view.ViewGroup) {
+            for (i in 0 until item.childCount) {
+                val found = findFocusableInItem(item.getChildAt(i))
+                if (found != null) return found
+            }
+        }
+        return null
     }
 
     override fun onFocusSearchFailed(
@@ -239,9 +396,12 @@ class TvLinearLayoutManager(
         if (focusDirection == View.FOCUS_LEFT) {
             return sidebarTargetProvider() ?: focused
         }
-        val next = super.onFocusSearchFailed(focused, focusDirection, recycler, state)
-        if (next != null && findContainingItemView(next) != null) {
-            return next
+        val itemView = findContainingItemView(focused) ?: return focused
+        val pos = getPosition(itemView)
+        if (pos != RecyclerView.NO_POSITION &&
+            (focusDirection == View.FOCUS_DOWN || focusDirection == View.FOCUS_UP)
+        ) {
+            return resolveVerticalFocus(focused, itemView, pos, focusDirection)
         }
         return focused
     }

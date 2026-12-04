@@ -498,10 +498,12 @@ class ExampleRobolectricTest {
         val root = portraitActivity.findViewById<android.widget.LinearLayout>(R.id.root_main_container)
         val mobileTopChrome = portraitActivity.findViewById<android.widget.LinearLayout>(R.id.mobile_top_chrome)
         val navTabs = portraitActivity.findViewById<android.widget.LinearLayout>(R.id.ll_nav_tabs_container)
-        val navTopRow = portraitActivity.findViewById<android.widget.LinearLayout>(R.id.ll_nav_top_row)
         val railSearch = portraitActivity.findViewById<android.view.View>(R.id.ll_rail_search)
+        val searchToggle = portraitActivity.findViewById<android.view.View>(R.id.btn_mobile_search_toggle)
+        val brandTitle = portraitActivity.findViewById<android.widget.TextView>(R.id.tv_brand_title)
         val navRail = portraitActivity.findViewById<android.widget.LinearLayout>(R.id.nav_rail)
         val mainContent = portraitActivity.findViewById<android.view.View>(R.id.main_content_container)
+        val topBar = portraitActivity.findViewById<android.view.View>(R.id.content_top_bar)
         val addBtn = portraitActivity.findViewById<android.view.View>(R.id.btn_add_playlist)
         val homeTab = portraitActivity.findViewById<android.view.View>(R.id.nav_tab_home)
         val homeIcon = portraitActivity.findViewById<android.view.View>(R.id.iv_nav_home)
@@ -511,6 +513,7 @@ class ExampleRobolectricTest {
 
         // Default Robolectric mobile screen is portrait (~320x470dp) -> slim top header + bold bottom navigation bar
         val density = portraitActivity.resources.displayMetrics.density
+        val scaledDensity = portraitActivity.resources.displayMetrics.scaledDensity
         assertEquals(android.widget.LinearLayout.VERTICAL, root.orientation)
         assertEquals(android.view.View.VISIBLE, mobileTopChrome.visibility)
         assertEquals(0, root.indexOfChild(mobileTopChrome))
@@ -519,17 +522,21 @@ class ExampleRobolectricTest {
         assertEquals(android.widget.LinearLayout.HORIZONTAL, navTabs.orientation)
         assertTrue("Bottom nav pill height must be bold (>= 60dp)", homeTab.layoutParams.height >= (60f * density).toInt())
         assertTrue("Bottom nav icon must be bold (>= 24dp)", homeIcon.layoutParams.width >= (24f * density).toInt())
-        assertTrue("Bottom nav label text size must be bold (>= 11.5sp)", homeLabel.textSize >= 11.5f * portraitActivity.resources.displayMetrics.scaledDensity)
-        assertSame("Add source button should move into top header on mobile portrait", navTopRow, addBtn.parent)
+        assertTrue("Bottom nav label text size must be bold (>= 11.5sp)", homeLabel.textSize >= 11.5f * scaledDensity)
+        assertTrue("Mobile ZenTV brand logo must be prominent (>= 26sp)", brandTitle.textSize >= 26f * scaledDensity)
+        assertSame("Home Add square stays integrated inside content_top_bar", topBar, addBtn.parent)
+        assertEquals(android.view.View.GONE, addBtn.visibility)
         assertEquals(2, (channelsRv.layoutManager as androidx.recyclerview.widget.GridLayoutManager).spanCount)
         assertEquals(2, (favRv.layoutManager as androidx.recyclerview.widget.GridLayoutManager).spanCount)
 
-        // Search pill is visible on Favorites/Home, and auto-hidden on Settings/Matches in mobile portrait
-        assertEquals(android.view.View.VISIBLE, railSearch.visibility)
+        // In mobile portrait, search starts as an icon toggle on Favorites/Home and hides on Settings/Matches
+        assertEquals(android.view.View.VISIBLE, searchToggle.visibility)
+        assertEquals(android.view.View.GONE, railSearch.visibility)
         portraitActivity.findViewById<android.view.View>(R.id.nav_tab_settings).performClick()
+        assertEquals(android.view.View.GONE, searchToggle.visibility)
         assertEquals(android.view.View.GONE, railSearch.visibility)
         homeTab.performClick()
-        assertEquals(android.view.View.VISIBLE, railSearch.visibility)
+        assertEquals(android.view.View.VISIBLE, searchToggle.visibility)
         assertEquals(android.view.View.VISIBLE, addBtn.visibility)
 
         // Edge-to-edge / cutout mode must be enabled on mobile
@@ -551,7 +558,9 @@ class ExampleRobolectricTest {
         assertEquals(1, root.indexOfChild(navRail))
         assertEquals(2, root.indexOfChild(mainContent))
         assertEquals(android.widget.LinearLayout.VERTICAL, navTabs.orientation)
-        assertSame("Add playlist button returns to nav rail bottom in landscape", navRail, addBtn.parent)
+        assertEquals(android.view.View.GONE, searchToggle.visibility)
+        assertEquals(android.view.View.VISIBLE, railSearch.visibility)
+        assertSame("Home Add square stays in content_top_bar across orientation changes", topBar, addBtn.parent)
         assertEquals(3, (channelsRv.layoutManager as androidx.recyclerview.widget.GridLayoutManager).spanCount)
         assertEquals(6, (favRv.layoutManager as androidx.recyclerview.widget.GridLayoutManager).spanCount)
 
@@ -572,12 +581,15 @@ class ExampleRobolectricTest {
 
         val root = tvActivity.findViewById<android.widget.LinearLayout>(R.id.root_main_container)
         val navRail = tvActivity.findViewById<android.widget.LinearLayout>(R.id.nav_rail)
+        val topBar = tvActivity.findViewById<android.view.View>(R.id.content_top_bar)
         val addBtn = tvActivity.findViewById<android.view.View>(R.id.btn_add_playlist)
-        val expected210dp = (210 * tvActivity.resources.displayMetrics.density).toInt()
+        val brandTitle = tvActivity.findViewById<android.widget.TextView>(R.id.tv_brand_title)
+        val expected222dp = (222 * tvActivity.resources.displayMetrics.density).toInt()
 
         assertEquals(android.widget.LinearLayout.HORIZONTAL, root.orientation)
-        assertEquals(expected210dp, navRail.layoutParams.width)
-        assertSame(navRail, addBtn.parent)
+        assertEquals(expected222dp, navRail.layoutParams.width)
+        assertTrue("TV ZenTV logo must be enlarged (>= 28sp)", brandTitle.textSize >= 28f * tvActivity.resources.displayMetrics.scaledDensity)
+        assertSame(topBar, addBtn.parent)
     }
 
     @Test
@@ -2804,7 +2816,7 @@ class ExampleRobolectricTest {
         val upVsTv = upcomingHolder.itemView.findViewById<android.widget.TextView>(R.id.tv_match_vs)
         assertEquals("VS", upVsTv.text.toString())
         assertEquals(android.view.View.VISIBLE, upStatusTv.visibility)
-        assertEquals("10:00 PM", upStatusTv.text.toString())
+        assertEquals("22:00", upStatusTv.text.toString())
         assertFalse("Upcoming match card must NOT be clickable", upcomingHolder.itemView.isClickable)
         upcomingHolder.itemView.performClick()
         assertEquals(listOf("m_ui_live"), clickedIds)
@@ -3689,5 +3701,474 @@ class ExampleRobolectricTest {
             tvController.get().requestedOrientation
         )
         tvController.pause().stop().destroy()
+    }
+
+    @Test
+    fun `single square Add button lives inside Home top bar without duplicate center or sidebar add buttons`() {
+        val activity = org.robolectric.Robolectric.buildActivity(MainActivity::class.java).setup().get()
+        val addBtn = activity.findViewById<android.view.View>(R.id.btn_add_playlist)
+        val topBar = activity.findViewById<android.view.ViewGroup>(R.id.content_top_bar)
+        val navRail = activity.findViewById<android.view.ViewGroup>(R.id.nav_rail)
+        val emptyLayout = activity.findViewById<android.view.ViewGroup>(R.id.layout_playlist_empty)
+
+        assertNotNull(addBtn)
+        assertSame(topBar, addBtn.parent)
+        assertEquals(addBtn.layoutParams.width, addBtn.layoutParams.height)
+        assertEquals("Empty state must not contain duplicate Add buttons", 3, emptyLayout.childCount)
+        assertNull("Sidebar must not contain an Add button child", navRail.findViewById<android.view.View>(R.id.btn_add_playlist))
+
+        // Hidden on Favorites, Matches, Settings; visible only at Home root
+        assertEquals(android.view.View.GONE, addBtn.visibility)
+        activity.findViewById<android.view.View>(R.id.nav_tab_matches).performClick()
+        assertEquals(android.view.View.GONE, addBtn.visibility)
+        activity.findViewById<android.view.View>(R.id.nav_tab_settings).performClick()
+        assertEquals(android.view.View.GONE, addBtn.visibility)
+        activity.findViewById<android.view.View>(R.id.nav_tab_home).performClick()
+        assertEquals(android.view.View.VISIBLE, addBtn.visibility)
+    }
+
+    @Test
+    fun `mobile search icon expands into non-overlapping search bar beside ZenTV logo and collapses back`() {
+        val activity = org.robolectric.Robolectric.buildActivity(MainActivity::class.java).setup().get()
+        val navTopRow = activity.findViewById<android.widget.LinearLayout>(R.id.ll_nav_top_row)
+        val navHeader = activity.findViewById<android.view.View>(R.id.ll_nav_header)
+        val searchSlot = activity.findViewById<android.widget.FrameLayout>(R.id.fl_mobile_search_slot)
+        val searchToggle = activity.findViewById<android.view.View>(R.id.btn_mobile_search_toggle)
+        val railSearch = activity.findViewById<android.view.View>(R.id.ll_rail_search)
+        val etSearch = activity.findViewById<android.widget.EditText>(R.id.et_search_query)
+        val clearBtn = activity.findViewById<android.view.View>(R.id.btn_clear_search)
+
+        assertEquals(android.view.View.VISIBLE, searchSlot.visibility)
+        assertEquals(android.view.View.VISIBLE, searchToggle.visibility)
+        assertEquals(android.view.View.GONE, railSearch.visibility)
+        assertTrue("Clear button touch target must be >= 36dp", clearBtn.layoutParams.width >= (36 * activity.resources.displayMetrics.density).toInt())
+
+        searchToggle.performClick()
+        (activity.mobileSearchAnimator as? android.animation.ValueAnimator)?.let { anim ->
+            anim.currentPlayTime = 120L
+            assertTrue("Search bar should expand smoothly mid-animation", railSearch.layoutParams.width > 0)
+            assertFalse("Input focus/cursor should wait until expand completes", etSearch.isCursorVisible)
+            anim.end()
+        }
+
+        assertEquals(android.view.View.GONE, searchToggle.visibility)
+        assertEquals(android.view.View.VISIBLE, railSearch.visibility)
+        assertEquals(android.view.View.VISIBLE, clearBtn.visibility)
+        assertTrue("Search input should become focusable after expand finishes", etSearch.isFocusableInTouchMode)
+        assertTrue("Search cursor should activate after expand finishes", etSearch.isCursorVisible)
+        assertSame(searchSlot, railSearch.parent)
+
+        // Losing focus while expanded and empty must NOT auto-collapse the search bar
+        etSearch.clearFocus()
+        activity.findViewById<android.view.View>(R.id.nav_tab_favorites).requestFocus()
+        org.robolectric.shadows.ShadowLooper.idleMainLooper()
+        assertEquals(android.view.View.VISIBLE, railSearch.visibility)
+        assertEquals(android.view.View.GONE, searchToggle.visibility)
+        assertNull(activity.mobileSearchAnimator)
+
+        navTopRow.measure(
+            android.view.View.MeasureSpec.makeMeasureSpec(1080, android.view.View.MeasureSpec.EXACTLY),
+            android.view.View.MeasureSpec.makeMeasureSpec(160, android.view.View.MeasureSpec.AT_MOST)
+        )
+        navTopRow.layout(0, 0, 1080, navTopRow.measuredHeight)
+        val railSearchLeftInRow = searchSlot.left + railSearch.left
+        assertTrue(
+            "ZenTV brand header (${navHeader.right}) must never overlap expanded search ($railSearchLeftInRow)",
+            navHeader.right <= railSearchLeftInRow
+        )
+
+        etSearch.setText("sports")
+        clearBtn.performClick()
+        (activity.mobileSearchAnimator as? android.animation.ValueAnimator)?.end()
+        org.robolectric.shadows.ShadowLooper.idleMainLooper()
+        assertEquals("", etSearch.text.toString())
+        assertEquals(android.view.View.GONE, railSearch.visibility)
+        assertEquals(android.view.View.VISIBLE, searchToggle.visibility)
+    }
+
+    @Test
+    fun `add and refresh squares use gold tint, icon-only refresh spins 360 with spam guard, Matches aligns cleanly without loading line or underline`() {
+        val activity = org.robolectric.Robolectric.buildActivity(MainActivity::class.java).setup().get()
+        val addBtn = activity.findViewById<android.view.View>(R.id.btn_add_playlist)
+        val addIcon = activity.findViewById<android.widget.ImageView>(R.id.iv_add_home_plus)
+        val refreshBtn = activity.findViewById<android.view.ViewGroup>(R.id.btn_refresh_matches)
+        val refreshIcon = activity.findViewById<android.widget.ImageView>(R.id.iv_refresh_matches_icon)
+        val topBar = activity.findViewById<android.view.View>(R.id.content_top_bar)
+        val titleGroup = activity.findViewById<android.view.View>(R.id.ll_main_title_group)
+        val titleView = activity.findViewById<android.widget.TextView>(R.id.tv_main_title)
+        val progressLoading = activity.findViewById<android.view.View>(R.id.progress_loading)
+        val goldColor = androidx.core.content.ContextCompat.getColor(activity, R.color.zen_gold)
+        val density = activity.resources.displayMetrics.density
+        val scaledDensity = activity.resources.displayMetrics.scaledDensity
+        val expectedRussoOne = androidx.core.content.res.ResourcesCompat.getFont(activity, R.font.russo_one)
+
+        // Both icons must use native android:tint="@color/zen_gold" (critical for FragmentActivity)
+        assertEquals(goldColor, addIcon.imageTintList?.defaultColor)
+        assertEquals(goldColor, refreshIcon.imageTintList?.defaultColor)
+        assertEquals("Refresh button must be icon-only", 1, refreshBtn.childCount)
+        assertEquals(refreshBtn.layoutParams.width, refreshBtn.layoutParams.height)
+        assertEquals(addBtn.layoutParams.width, refreshBtn.layoutParams.width)
+
+        // Favorites: no tab title bar
+        assertEquals(android.view.View.GONE, topBar.visibility)
+
+        // Home root: Add visible on top-right, no "Home" tab name shown
+        activity.findViewById<android.view.View>(R.id.nav_tab_home).performClick()
+        assertEquals(android.view.View.VISIBLE, topBar.visibility)
+        assertEquals(android.view.View.INVISIBLE, titleGroup.visibility)
+        assertEquals("", titleView.text.toString())
+        assertEquals(android.view.View.VISIBLE, addBtn.visibility)
+
+        // Settings: no tab title bar
+        activity.findViewById<android.view.View>(R.id.nav_tab_settings).performClick()
+        assertEquals(android.view.View.GONE, topBar.visibility)
+
+        // Matches: bold Russo One Matches title aligned to match card margins + icon-only Refresh, zero progress bar
+        activity.findViewById<android.view.View>(R.id.nav_tab_matches).performClick()
+        assertEquals(android.view.View.VISIBLE, topBar.visibility)
+        assertEquals(android.view.View.VISIBLE, titleGroup.visibility)
+        assertEquals(android.view.View.VISIBLE, titleView.visibility)
+        assertEquals("Matches", titleView.text.toString())
+        assertEquals(expectedRussoOne, titleView.typeface)
+        assertEquals(refreshBtn.layoutParams.height, titleView.layoutParams.height)
+        assertFalse(titleView.includeFontPadding)
+        assertEquals((4f * density).toInt(), topBar.paddingStart)
+        assertEquals((4f * density).toInt(), topBar.paddingEnd)
+        assertEquals(android.view.View.VISIBLE, refreshBtn.visibility)
+        assertEquals(android.view.View.GONE, progressLoading.visibility)
+        assertTrue("Matches title on mobile must be enlarged (>= 22sp)", titleView.textSize >= 22f * scaledDensity)
+
+        // Clicking Refresh rotates 360 cleanly with hardware layer optimization, zero loading bar, and spam guard
+        refreshBtn.performClick()
+        assertEquals(android.view.View.GONE, progressLoading.visibility)
+        val anim = activity.refreshSpinAnimator!!
+        assertTrue(anim.isRunning)
+        assertEquals(android.view.View.LAYER_TYPE_HARDWARE, refreshIcon.layerType)
+        anim.currentPlayTime = 200L
+        val midRotation = refreshIcon.rotation
+        assertTrue("Refresh icon should be spinning mid-animation ($midRotation)", midRotation > 0f && midRotation < 360f)
+        // Spam click mid-spin must reuse/ignore instead of creating a new animator or resetting rotation
+        refreshBtn.performClick()
+        assertSame(anim, activity.refreshSpinAnimator)
+        assertEquals("Spam click mid-spin must not glitch/reset current rotation", midRotation, refreshIcon.rotation, 0.01f)
+        // Finishing spin settles cleanly back at 0deg and resets layer type
+        anim.end()
+        assertEquals(0f, refreshIcon.rotation, 0.01f)
+        assertEquals(android.view.View.LAYER_TYPE_NONE, refreshIcon.layerType)
+        assertNull(activity.refreshSpinAnimator)
+    }
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w960dp-h540dp-land-television-xhdpi")
+    fun `television UI hides redundant tab names and aligns Russo One Matches header with card edges`() {
+        val tvActivity = org.robolectric.Robolectric.buildActivity(MainActivity::class.java).setup().get()
+        val topBar = tvActivity.findViewById<android.view.View>(R.id.content_top_bar)
+        val titleView = tvActivity.findViewById<android.widget.TextView>(R.id.tv_main_title)
+        val refreshBtn = tvActivity.findViewById<android.view.View>(R.id.btn_refresh_matches)
+        val progressLoading = tvActivity.findViewById<android.view.View>(R.id.progress_loading)
+        val density = tvActivity.resources.displayMetrics.density
+        val scaledDensity = tvActivity.resources.displayMetrics.scaledDensity
+        val expectedRussoOne = androidx.core.content.res.ResourcesCompat.getFont(tvActivity, R.font.russo_one)
+
+        assertEquals(android.view.View.GONE, topBar.visibility)
+        tvActivity.findViewById<android.view.View>(R.id.nav_tab_matches).performClick()
+        assertEquals(android.view.View.VISIBLE, topBar.visibility)
+        assertEquals("Matches", titleView.text.toString())
+        assertEquals(expectedRussoOne, titleView.typeface)
+        assertEquals(refreshBtn.layoutParams.height, titleView.layoutParams.height)
+        assertEquals((6f * density).toInt(), topBar.paddingStart)
+        assertEquals((6f * density).toInt(), topBar.paddingEnd)
+        assertEquals(android.view.View.GONE, progressLoading.visibility)
+        assertTrue("TV Matches title must be bold & large (>= 26sp)", titleView.textSize >= 26f * scaledDensity)
+    }
+
+    @Test
+    fun `TvGridLayoutManager and TvLinearLayoutManager block DPAD_DOWN at bottom from escaping to sidebar`() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val sidebarDummy = android.view.View(context).apply { isFocusable = true }
+
+        val catAdapter = com.example.ui.adapter.CategoryAdapter(
+            allChannelsLabel = "All Channels",
+            onCategoryClick = {},
+            onCategoryLongClick = { _, _ -> }
+        )
+        catAdapter.submitList((1..6).map { com.example.data.model.CategorySummary("Cat $it", it) })
+        val gridLm = com.example.ui.util.TvGridLayoutManager(context, 2, { sidebarDummy })
+        val gridRv = androidx.recyclerview.widget.RecyclerView(context).apply {
+            layoutManager = gridLm
+            adapter = catAdapter
+            measure(
+                android.view.View.MeasureSpec.makeMeasureSpec(800, android.view.View.MeasureSpec.EXACTLY),
+                android.view.View.MeasureSpec.makeMeasureSpec(800, android.view.View.MeasureSpec.EXACTLY)
+            )
+            layout(0, 0, 800, 800)
+        }
+        val lastGridCard = gridLm.findViewByPosition(5)!!
+        assertSame(
+            "DPAD_DOWN at bottom row of grid must stay on focused card instead of returning null/escaping",
+            lastGridCard,
+            gridLm.onInterceptFocusSearch(lastGridCard, android.view.View.FOCUS_DOWN)
+        )
+        val bottomLeftCard = gridLm.findViewByPosition(4)!!
+        assertSame(
+            "DPAD_LEFT on leftmost column must return sidebar target",
+            sidebarDummy,
+            gridLm.onInterceptFocusSearch(bottomLeftCard, android.view.View.FOCUS_LEFT)
+        )
+
+        val settings = com.example.data.settings.SettingsManager(context)
+        val playerAdapter = com.example.ui.adapter.PlayerAdapter(onPlayerSelected = {})
+        playerAdapter.submitData(
+            newList = settings.getInstalledVideoPlayers(),
+            currentPrefPackage = com.example.data.settings.SettingsManager.PACKAGE_BUILT_IN
+        )
+        val linearLm = com.example.ui.util.TvLinearLayoutManager(
+            context = context,
+            sidebarTargetProvider = { sidebarDummy },
+            isPositionFocusable = { pos -> playerAdapter.isRowFocusable(pos) }
+        )
+        val linearRv = androidx.recyclerview.widget.RecyclerView(context).apply {
+            layoutManager = linearLm
+            adapter = playerAdapter
+            measure(
+                android.view.View.MeasureSpec.makeMeasureSpec(800, android.view.View.MeasureSpec.EXACTLY),
+                android.view.View.MeasureSpec.makeMeasureSpec(1600, android.view.View.MeasureSpec.EXACTLY)
+            )
+            layout(0, 0, 800, 1600)
+        }
+        val lastRowView = linearLm.findViewByPosition(playerAdapter.itemCount - 1)!!
+        assertSame(
+            "DPAD_DOWN at bottom of Settings list must stay on focused row",
+            lastRowView,
+            linearLm.onInterceptFocusSearch(lastRowView, android.view.View.FOCUS_DOWN)
+        )
+        assertSame(
+            "DPAD_LEFT in Settings list must jump to active sidebar tab",
+            sidebarDummy,
+            linearLm.onInterceptFocusSearch(lastRowView, android.view.View.FOCUS_LEFT)
+        )
+    }
+
+    @Test
+    fun `held DPAD_DOWN repeat pacing suppresses mid-frame bursts while allowing discrete taps`() {
+        val activity = org.robolectric.Robolectric.buildActivity(MainActivity::class.java).setup().get()
+        val now = android.os.SystemClock.uptimeMillis()
+
+        // Initial discrete press passes
+        val tapDown = android.view.KeyEvent(now, now, android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_DPAD_DOWN, 0)
+        activity.dispatchKeyEvent(tapDown)
+
+        // Advance clock past HELD_DPAD_MIN_INTERVAL_MS (52ms) so repeat1 dispatches and arms the frame latch
+        org.robolectric.shadows.ShadowLooper.idleMainLooper(65L, java.util.concurrent.TimeUnit.MILLISECONDS)
+        val repeat1Time = android.os.SystemClock.uptimeMillis()
+        val repeat1 = android.view.KeyEvent(now, repeat1Time, android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_DPAD_DOWN, 1)
+        activity.dispatchKeyEvent(repeat1)
+
+        // Rapid burst repeat 8ms later is suppressed while awaiting the next frame / min interval
+        org.robolectric.shadows.ShadowLooper.idleMainLooper(8L, java.util.concurrent.TimeUnit.MILLISECONDS)
+        val burstRepeat = android.view.KeyEvent(now, repeat1Time + 8L, android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_DPAD_DOWN, 2)
+        assertTrue("Burst repeatCount > 0 within same frame/interval must be paced", activity.dispatchKeyEvent(burstRepeat))
+
+        // Releasing resets latch cleanly for next discrete tap
+        val releaseUp = android.view.KeyEvent(now, repeat1Time + 15L, android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_DPAD_DOWN, 0)
+        activity.dispatchKeyEvent(releaseUp)
+        val nextTap = android.view.KeyEvent(repeat1Time + 20L, repeat1Time + 20L, android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_DPAD_DOWN, 0)
+        activity.dispatchKeyEvent(nextTap)
+    }
+
+    @Test
+    fun `StarterTabPickerDialog displays Home Favorites Matches icon grid and emits selection without Toast`() {
+        org.robolectric.shadows.ShadowToast.reset()
+        val activity = org.robolectric.Robolectric.buildActivity(MainActivity::class.java).setup().get()
+        var chosen: com.example.data.settings.StarterTab? = null
+        val picker = com.example.ui.dialog.StarterTabPickerDialog(
+            context = activity,
+            currentTab = com.example.data.settings.StarterTab.FAVORITES,
+            onTabSelected = { chosen = it }
+        )
+        picker.show()
+
+        val dialog = picker.getDialogForTest()
+        assertTrue(dialog.isShowing)
+        val cardHome = dialog.findViewById<android.view.View>(R.id.card_starter_home)
+        val cardFav = dialog.findViewById<android.view.View>(R.id.card_starter_favorites)
+        val cardMatches = dialog.findViewById<android.view.View>(R.id.card_starter_matches)
+        assertNotNull(cardHome)
+        assertNotNull(cardFav)
+        assertNotNull(cardMatches)
+        assertTrue(cardFav.isSelected)
+        assertFalse(cardHome.isSelected)
+        assertFalse(cardMatches.isSelected)
+
+        cardMatches.performClick()
+        assertEquals(com.example.data.settings.StarterTab.MATCHES, chosen)
+        assertFalse(dialog.isShowing)
+        assertNull("Selecting starter tab must not emit Android Toast popups", org.robolectric.shadows.ShadowToast.getLatestToast())
+    }
+
+    @Test
+    fun `Settings toggles emit zero Toast popups and MatchHtmlParser outputs 24h HH_mm`() {
+        org.robolectric.shadows.ShadowToast.reset()
+        assertEquals("22:00", com.example.data.matches.MatchHtmlParser.formatRawTime24Hour("10:00 PM"))
+        assertEquals("08:30", com.example.data.matches.MatchHtmlParser.formatRawTime24Hour("8:30 AM"))
+        assertEquals("00:15", com.example.data.matches.MatchHtmlParser.formatRawTime24Hour("12:15 AM"))
+
+        val activity = org.robolectric.Robolectric.buildActivity(MainActivity::class.java).setup().get()
+        activity.findViewById<android.view.View>(R.id.nav_tab_settings).performClick()
+        val rvSettings = activity.findViewById<androidx.recyclerview.widget.RecyclerView>(R.id.rv_players)
+        rvSettings.measure(
+            android.view.View.MeasureSpec.makeMeasureSpec(800, android.view.View.MeasureSpec.EXACTLY),
+            android.view.View.MeasureSpec.makeMeasureSpec(1600, android.view.View.MeasureSpec.EXACTLY)
+        )
+        rvSettings.layout(0, 0, 800, 1600)
+        for (i in 0 until rvSettings.childCount) {
+            rvSettings.getChildAt(i).performClick()
+        }
+        assertNull("Settings toggles must never show Android Toast popups", org.robolectric.shadows.ShadowToast.getLatestToast())
+    }
+
+    @Test
+    fun `SearchMatcher supports case variant insensitivity substring and fuzzy typos`() {
+        // Core prompt examples against "xyzw abcd"
+        assertTrue(com.example.data.search.SearchMatcher.matches("yzw", "xyzw abcd"))
+        assertTrue(com.example.data.search.SearchMatcher.matches("xyzw abco", "xyzw abcd"))
+        assertTrue(com.example.data.search.SearchMatcher.matches("hyzw", "xyzw abcd"))
+        assertTrue(com.example.data.search.SearchMatcher.matches("xyzwabco", "xyzw abcd"))
+        assertTrue(com.example.data.search.SearchMatcher.matches("XYZW", "xyzw abcd"))
+        assertFalse(com.example.data.search.SearchMatcher.matches("qqqq", "xyzw abcd"))
+
+        // Adjacent transposition
+        assertTrue(com.example.data.search.SearchMatcher.matches("beni", "beIN Sports 1"))
+
+        // Turkish / Latin accents & ligature variant folding
+        assertTrue(com.example.data.search.SearchMatcher.matches("istanbul", "İSTANBUL HD"))
+        assertTrue(com.example.data.search.SearchMatcher.matches("ISTANBUL", "ıstanbul haber"))
+        assertTrue(com.example.data.search.SearchMatcher.matches("cesme sehir", "Çeşme Şehir TV"))
+        assertTrue(com.example.data.search.SearchMatcher.matches("cafe resume", "Cafè Résumé"))
+        assertTrue(com.example.data.search.SearchMatcher.matches("strassen", "Straße TV"))
+
+        // Arabic diacritics, hamza forms, alef maqsura, teh marbuta, and Eastern digits
+        assertTrue(com.example.data.search.SearchMatcher.matches("الجزيره", "الْجَزِيرَةُ الإخبارية"))
+        assertTrue(com.example.data.search.SearchMatcher.matches("افلام", "أَفْلَامْ إثارة"))
+        assertTrue(com.example.data.search.SearchMatcher.matches("موسيقي", "موسيقى ٢"))
+        assertTrue(com.example.data.search.SearchMatcher.matches("2", "موسيقى ٢"))
+
+        // Ranking puts exact/substring matches ahead of fuzzy matches
+        val ranked = com.example.data.search.SearchMatcher.filterAndRank(
+            listOf("hxzw abcd", "my xyzw channel", "xyzw"),
+            "xyzw"
+        ) { it }
+        assertEquals(listOf("xyzw", "my xyzw channel", "hxzw abcd"), ranked)
+    }
+
+    @Test
+    fun `database channel search supports fuzzy variant matching while respecting active category`() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val db = ZenDatabaseHelper.getInstance(context)
+        val playlistId = "fuzzy_db_pl"
+        val channels = listOf(
+            Channel("${playlistId}_1", playlistId, "Fuzzy", "xyzw abcd", null, "Sports", "http://s/1", sortOrder = 1L),
+            Channel("${playlistId}_2", playlistId, "Fuzzy", "İstanbul Spor", null, "Sports", "http://s/2", sortOrder = 2L),
+            Channel("${playlistId}_3", playlistId, "Fuzzy", "الْجَزِيرَةُ الإخبارية", null, "News", "http://s/3", sortOrder = 3L),
+            Channel("${playlistId}_4", playlistId, "Fuzzy", "Other Channel", null, "Sports", "http://s/4", sortOrder = 4L)
+        )
+        db.insertPlaylist(Playlist(playlistId, "Fuzzy", "URL", "http://example.com/f.m3u", channels.size), channels)
+
+        assertEquals(listOf("xyzw abcd"), db.getChannelsAfterKey(playlistId, null, "yzw", 0L, 10).map { it.name })
+        assertEquals(listOf("xyzw abcd"), db.getChannelsAfterKey(playlistId, null, "xyzw abco", 0L, 10).map { it.name })
+        assertEquals(listOf("xyzw abcd"), db.getChannelsAfterKey(playlistId, null, "hyzw", 0L, 10).map { it.name })
+        assertEquals(listOf("İstanbul Spor"), db.getChannelsAfterKey(playlistId, null, "istanbul", 0L, 10).map { it.name })
+        assertEquals(listOf("الْجَزِيرَةُ الإخبارية"), db.getChannelsAfterKey(playlistId, null, "الجزيره", 0L, 10).map { it.name })
+
+        // Category scope boundary must be strictly enforced
+        assertEquals(0, db.getChannelCount(playlistId, "Sports", "الجزيره"))
+        assertEquals(1, db.getChannelCount(playlistId, "News", "الجزيره"))
+        assertEquals(1, db.getChannelCount(playlistId, "Sports", "hyzw"))
+        assertEquals(0, db.getChannelCount(playlistId, "News", "hyzw"))
+    }
+
+    @Test
+    fun `MainActivity search strictly stays inside active tab and hierarchy level`() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val db = ZenDatabaseHelper.getInstance(context)
+        val plId = "scoped_search_pl"
+        val ch1 = Channel("${plId}_1", plId, "Main M3U", "xyzw abcd", null, "Sports", "http://s/1", isFavorite = true, sortOrder = 1L)
+        val ch2 = Channel("${plId}_2", plId, "Main M3U", "İstanbul News", null, "News", "http://s/2", isFavorite = true, sortOrder = 2L)
+        db.insertPlaylist(Playlist(plId, "Main M3U", "URL", "http://example.com/m.m3u", 2), listOf(ch1, ch2))
+
+        val activity = org.robolectric.Robolectric.buildActivity(MainActivity::class.java).setup().get()
+        org.robolectric.shadows.ShadowLooper.idleMainLooper()
+
+        val flipper = activity.findViewById<android.widget.ViewFlipper>(R.id.content_flipper)
+        val etSearch = activity.findViewById<android.widget.EditText>(R.id.et_search_query)
+        val rvFav = activity.findViewById<androidx.recyclerview.widget.RecyclerView>(R.id.rv_favorites)
+        val rvPlaylists = activity.findViewById<androidx.recyclerview.widget.RecyclerView>(R.id.rv_playlists)
+        val rvCategories = activity.findViewById<androidx.recyclerview.widget.RecyclerView>(R.id.rv_categories)
+        val rvChannels = activity.findViewById<androidx.recyclerview.widget.RecyclerView>(R.id.rv_channels)
+        val rvPlayers = activity.findViewById<androidx.recyclerview.widget.RecyclerView>(R.id.rv_players)
+
+        // 1. Favorites tab search stays on Favorites tab and fuzzy-matches favorite channels
+        assertEquals(MainActivity.TAB_FAVORITES, flipper.displayedChild)
+        etSearch.setText("hyzw")
+        org.robolectric.shadows.ShadowLooper.idleMainLooper(300L, java.util.concurrent.TimeUnit.MILLISECONDS)
+        assertEquals("Search inside Favorites must NOT redirect to Home", MainActivity.TAB_FAVORITES, flipper.displayedChild)
+        val favCount = rvFav.adapter?.itemCount ?: 0
+        assertTrue("Favorites should keep matching header + channel", favCount in 1..2)
+
+        // 2. Settings tab search stays on Settings tab and filters settings rows
+        activity.findViewById<android.view.View>(R.id.nav_tab_settings).performClick()
+        org.robolectric.shadows.ShadowLooper.idleMainLooper()
+        assertEquals("", etSearch.text.toString())
+        val unfilteredSettingsCount = rvPlayers.adapter?.itemCount ?: 0
+        etSearch.setText("interpolat")
+        org.robolectric.shadows.ShadowLooper.idleMainLooper(300L, java.util.concurrent.TimeUnit.MILLISECONDS)
+        assertEquals(MainActivity.TAB_SETTINGS, flipper.displayedChild)
+        val filteredSettingsCount = rvPlayers.adapter?.itemCount ?: 0
+        assertTrue("Settings search should narrow rows ($filteredSettingsCount < $unfilteredSettingsCount)", filteredSettingsCount in 1 until unfilteredSettingsCount)
+
+        // 3. Home Root search filters playlists without opening browseLevel 2
+        activity.findViewById<android.view.View>(R.id.nav_tab_home).performClick()
+        org.robolectric.shadows.ShadowLooper.idleMainLooper()
+        etSearch.setText("main")
+        org.robolectric.shadows.ShadowLooper.idleMainLooper(300L, java.util.concurrent.TimeUnit.MILLISECONDS)
+        assertEquals(android.view.View.VISIBLE, rvPlaylists.visibility)
+        assertEquals(android.view.View.GONE, rvChannels.visibility)
+        assertEquals(1, rvPlaylists.adapter?.itemCount)
+
+        // 4. Open playlist -> M3U Categories level: search filters categories cleanly
+        activity.findViewById<android.view.View>(R.id.btn_clear_search).performClick()
+        org.robolectric.shadows.ShadowLooper.idleMainLooper()
+        rvPlaylists.measure(
+            android.view.View.MeasureSpec.makeMeasureSpec(800, android.view.View.MeasureSpec.EXACTLY),
+            android.view.View.MeasureSpec.makeMeasureSpec(800, android.view.View.MeasureSpec.EXACTLY)
+        )
+        rvPlaylists.layout(0, 0, 800, 800)
+        rvPlaylists.getChildAt(0).performClick()
+        org.robolectric.shadows.ShadowLooper.idleMainLooper()
+        assertEquals(android.view.View.VISIBLE, rvCategories.visibility)
+        etSearch.setText("spor")
+        org.robolectric.shadows.ShadowLooper.idleMainLooper(300L, java.util.concurrent.TimeUnit.MILLISECONDS)
+        assertEquals("Category search must keep rvCategories visible", android.view.View.VISIBLE, rvCategories.visibility)
+        assertEquals("Category search must NOT jump into rvChannels", android.view.View.GONE, rvChannels.visibility)
+        assertEquals(1, rvCategories.adapter?.itemCount)
+
+        // 5. Enter "Sports" category -> channel search only finds channels inside "Sports"
+        rvCategories.measure(
+            android.view.View.MeasureSpec.makeMeasureSpec(800, android.view.View.MeasureSpec.EXACTLY),
+            android.view.View.MeasureSpec.makeMeasureSpec(800, android.view.View.MeasureSpec.EXACTLY)
+        )
+        rvCategories.layout(0, 0, 800, 800)
+        rvCategories.getChildAt(0).performClick()
+        org.robolectric.shadows.ShadowLooper.idleMainLooper()
+        assertEquals("Entering a category clears prior category search", "", etSearch.text.toString())
+        assertEquals(android.view.View.VISIBLE, rvChannels.visibility)
+
+        etSearch.setText("istanbul")
+        org.robolectric.shadows.ShadowLooper.idleMainLooper(300L, java.util.concurrent.TimeUnit.MILLISECONDS)
+        assertEquals("News channel must NOT appear when searching inside Sports category", 0, rvChannels.adapter?.itemCount)
+
+        etSearch.setText("yzw")
+        org.robolectric.shadows.ShadowLooper.idleMainLooper(300L, java.util.concurrent.TimeUnit.MILLISECONDS)
+        assertEquals(1, rvChannels.adapter?.itemCount)
     }
 }

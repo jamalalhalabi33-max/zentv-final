@@ -1,6 +1,10 @@
 package com.example
 
 import android.Manifest
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.ObjectAnimator
+import android.animation.ValueAnimator
 import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
@@ -16,25 +20,27 @@ import android.provider.Settings
 import android.text.Editable
 import android.text.TextUtils
 import android.text.TextWatcher
+import android.util.Log
+import android.view.Choreographer
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.animation.PathInterpolator
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
-import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
-import android.widget.Toast
 import android.widget.ViewFlipper
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AlertDialog
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.res.ResourcesCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.lifecycleScope
 import androidx.paging.LoadState
@@ -53,6 +59,7 @@ import com.example.data.model.CategorySummary
 import com.example.data.model.Channel
 import com.example.data.model.FavoriteCategory
 import com.example.data.model.Playlist
+import com.example.data.search.SearchMatcher
 import com.example.data.settings.LiveFrameMotionMode
 import com.example.data.settings.SettingsManager
 import com.example.data.settings.StarterTab
@@ -73,6 +80,7 @@ import com.example.ui.adapter.PlayerAdapter
 import com.example.ui.dialog.AddPlaylistDialog
 import com.example.ui.dialog.AddSourceTypeDialog
 import com.example.ui.dialog.GeminiApiKeyDialog
+import com.example.ui.dialog.StarterTabPickerDialog
 import com.example.ui.stalker.StalkerController
 import com.example.ui.util.FocusUtils
 import com.example.ui.util.MobileScreenHelper
@@ -112,6 +120,9 @@ class MainActivity : FragmentActivity() {
     private lateinit var llNavTopRow: LinearLayout
     private lateinit var llNavHeader: LinearLayout
     private lateinit var tvBrandTitle: TextView
+    private lateinit var vBrandRule: View
+    private lateinit var flMobileSearchSlot: FrameLayout
+    private lateinit var btnMobileSearchToggle: View
     private lateinit var llNavTabsContainer: LinearLayout
     private lateinit var vNavSpacer: View
     private lateinit var mainContentContainer: LinearLayout
@@ -128,7 +139,7 @@ class MainActivity : FragmentActivity() {
     private lateinit var tvNavFavorites: TextView
     private lateinit var tvNavMatches: TextView
     private lateinit var tvNavSettings: TextView
-    private lateinit var btnAddPlaylist: Button
+    private lateinit var btnAddPlaylist: View
 
     // Docked Search in Side Rail
     private lateinit var etSearchQuery: EditText
@@ -136,18 +147,20 @@ class MainActivity : FragmentActivity() {
 
     // Main Content UI
     private lateinit var contentFlipper: ViewFlipper
+    private lateinit var contentTopBar: View
     private lateinit var btnPlaylistBack: LinearLayout
     private lateinit var tvBreadcrumb: TextView
+    private lateinit var llMainTitleGroup: LinearLayout
     private lateinit var tvMainTitle: TextView
     private lateinit var tvBreadcrumbBadge: TextView
-    private lateinit var btnRefreshMatches: LinearLayout
+    private lateinit var btnRefreshMatches: View
+    private lateinit var ivRefreshMatchesIcon: ImageView
     private lateinit var progressLoading: ProgressBar
 
     // Home (Playlists + Stalker) Panel UI
     private lateinit var layoutPlaylistEmpty: View
     private lateinit var tvPlaylistEmpty: TextView
     private lateinit var tvPlaylistEmptySub: TextView
-    private lateinit var btnEmptyAddPlaylist: Button
     private lateinit var rvPlaylists: RecyclerView
     private lateinit var rvCategories: RecyclerView
     private lateinit var rvChannels: RecyclerView
@@ -216,13 +229,44 @@ class MainActivity : FragmentActivity() {
     private var pendingChannelFocusPos = RecyclerView.NO_POSITION
     private var pendingChannelFocusId: String? = null
 
+    private data class FavoriteRawData(
+        val categories: List<FavoriteCategory>,
+        val channels: List<Channel>,
+        val stalkerFavs: List<StalkerFavorite>,
+        val headersByPortal: Map<String, Map<String, String>>
+    )
+
     private var cachedPlaylists: List<Playlist>? = null
     private var cachedPortals: List<StalkerPortal>? = null
+    private var unfilteredHomeSources: List<HomeSourceItem> = emptyList()
     private val cachedCategoriesByPlaylist = HashMap<String, List<CategorySummary>>(4)
+    private var unfilteredFavoritesData: FavoriteRawData? = null
     private var favoritesLoaded = false
     private var favoritesDirty = true
+    private var unfilteredMatches: List<SportMatch> = emptyList()
     private var cachedPlayersList: List<com.example.data.model.VideoPlayerApp>? = null
     private var latestConfig: Configuration? = null
+    private var isMobileSearchExpanded = false
+    private var mobileSearchUiShowingExpanded = false
+    @androidx.annotation.VisibleForTesting
+    internal var mobileSearchAnimator: Animator? = null
+    @androidx.annotation.VisibleForTesting
+    internal var refreshSpinAnimator: ObjectAnimator? = null
+    private val unboundedRegular by lazy { ResourcesCompat.getFont(this, R.font.unbounded) }
+    private val russoOne by lazy { ResourcesCompat.getFont(this, R.font.russo_one) }
+
+    private var repeatDpadAwaitingFrame = false
+    private var lastHeldDpadDispatchMs = 0L
+    private var heldDpadResumePreloadPosted = false
+    private val heldDpadFrameCallback = Choreographer.FrameCallback {
+        repeatDpadAwaitingFrame = false
+    }
+    private val resumeDpadImagePreloadsRunnable = Runnable {
+        heldDpadResumePreloadPosted = false
+        if (!isFinishing && !isDestroyed) {
+            TvImageLoader.get(this).setPreloadsPaused(false)
+        }
+    }
 
     private val navPrefs by lazy {
         getSharedPreferences("zentv_nav_state", Context.MODE_PRIVATE)
@@ -313,6 +357,7 @@ class MainActivity : FragmentActivity() {
 
     override fun onPause() {
         super.onPause()
+        resetHeldDpadPacing()
         cancelMatchesWork()
         if (!isFinishing) {
             ZenTvApplication.hasActiveNavigationSession = true
@@ -321,11 +366,27 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun onDestroy() {
+        resetHeldDpadPacing()
         cancelMatchesWork()
+        mobileSearchAnimator?.cancel()
+        mobileSearchAnimator = null
+        refreshSpinAnimator?.cancel()
+        refreshSpinAnimator = null
         if (isFinishing) {
             ZenTvApplication.hasActiveNavigationSession = false
         }
         super.onDestroy()
+    }
+
+    private fun resetHeldDpadPacing() {
+        repeatDpadAwaitingFrame = false
+        lastHeldDpadDispatchMs = 0L
+        runCatching { Choreographer.getInstance().removeFrameCallback(heldDpadFrameCallback) }
+        if (::rootMainContainer.isInitialized && heldDpadResumePreloadPosted) {
+            rootMainContainer.removeCallbacks(resumeDpadImagePreloadsRunnable)
+            heldDpadResumePreloadPosted = false
+        }
+        TvImageLoader.get(this).setPreloadsPaused(false)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -379,6 +440,39 @@ class MainActivity : FragmentActivity() {
                     return true
                 }
                 backKeyDownInWindow = false
+            }
+        }
+        if (event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN ||
+            event.keyCode == KeyEvent.KEYCODE_DPAD_UP ||
+            event.keyCode == KeyEvent.KEYCODE_DPAD_LEFT ||
+            event.keyCode == KeyEvent.KEYCODE_DPAD_RIGHT
+        ) {
+            val focused = currentFocus
+            val inSearchEdit = focused === etSearchQuery && etSearchQuery.isCursorVisible
+            if (!inSearchEdit) {
+                if (event.action == KeyEvent.ACTION_UP) {
+                    resetHeldDpadPacing()
+                } else if (event.action == KeyEvent.ACTION_DOWN) {
+                    if (event.repeatCount == 0) {
+                        repeatDpadAwaitingFrame = false
+                        lastHeldDpadDispatchMs = SystemClock.uptimeMillis()
+                    } else {
+                        val now = SystemClock.uptimeMillis()
+                        val elapsed = now - lastHeldDpadDispatchMs
+                        if ((repeatDpadAwaitingFrame && elapsed < HELD_DPAD_FRAME_TIMEOUT_MS) ||
+                            elapsed < HELD_DPAD_MIN_INTERVAL_MS
+                        ) {
+                            return true
+                        }
+                        lastHeldDpadDispatchMs = now
+                        repeatDpadAwaitingFrame = true
+                        Choreographer.getInstance().postFrameCallback(heldDpadFrameCallback)
+                        TvImageLoader.get(this).setPreloadsPaused(true)
+                        rootMainContainer.removeCallbacks(resumeDpadImagePreloadsRunnable)
+                        heldDpadResumePreloadPosted = true
+                        rootMainContainer.postDelayed(resumeDpadImagePreloadsRunnable, 220L)
+                    }
+                }
             }
         }
         return super.dispatchKeyEvent(event)
@@ -450,6 +544,8 @@ class MainActivity : FragmentActivity() {
         private const val KEY_STORAGE_PROMPTED = "storage_prompted_once"
         private const val SEARCH_COUNT_CAP = 10000
         private const val PLAYER_RETURN_BACK_GUARD_MS = 850L
+        private const val HELD_DPAD_MIN_INTERVAL_MS = 52L
+        private const val HELD_DPAD_FRAME_TIMEOUT_MS = 120L
     }
 
     private fun getPlaylistAndCategorySpanCount(
@@ -524,36 +620,65 @@ class MainActivity : FragmentActivity() {
                 (llNavTopRow.parent as? ViewGroup)?.removeView(llNavTopRow)
                 mobileTopChrome.addView(llNavTopRow, 0)
             }
-            llNavTopRow.setPadding(0, 0, 0, dpToPx(6f))
-            llNavHeader.setPadding(dpToPx(2f), 0, dpToPx(8f), 0)
-            tvBrandTitle.textSize = 20f
+            llNavTopRow.setPadding(0, dpToPx(2f), 0, dpToPx(2f))
 
-            if (btnAddPlaylist.parent !== llNavTopRow) {
-                (btnAddPlaylist.parent as? ViewGroup)?.removeView(btnAddPlaylist)
-                llNavTopRow.addView(btnAddPlaylist)
-            }
-            btnAddPlaylist.layoutParams = LinearLayout.LayoutParams(
+            // Keep ZenTV logo completely steady & non-jumping while search expands beside it
+            llNavHeader.layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-                dpToPx(36f)
+                ViewGroup.LayoutParams.WRAP_CONTENT
             )
-            btnAddPlaylist.minWidth = 0
-            btnAddPlaylist.minimumWidth = 0
-            btnAddPlaylist.setPadding(dpToPx(14f), 0, dpToPx(14f), 0)
-            btnAddPlaylist.textSize = 12f
+            llNavHeader.setPadding(dpToPx(2f), 0, 0, 0)
+            tvBrandTitle.textSize = if (screenWidthDp < 320) 24f else 28f
+            (vBrandRule.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+                lp.width = dpToPx(if (screenWidthDp < 320) 42f else 48f)
+                lp.height = dpToPx(3f)
+                vBrandRule.layoutParams = lp
+            }
 
-            if (llRailSearch.parent !== mobileTopChrome) {
+            flMobileSearchSlot.visibility = View.VISIBLE
+            flMobileSearchSlot.layoutParams = LinearLayout.LayoutParams(
+                0,
+                dpToPx(46f),
+                1f
+            ).apply {
+                marginStart = dpToPx(12f)
+            }
+            val togglePx = dpToPx(46f)
+            btnMobileSearchToggle.layoutParams = FrameLayout.LayoutParams(
+                togglePx,
+                togglePx,
+                Gravity.END or Gravity.CENTER_VERTICAL
+            )
+            if (llRailSearch.parent !== flMobileSearchSlot) {
                 (llRailSearch.parent as? ViewGroup)?.removeView(llRailSearch)
-                mobileTopChrome.addView(llRailSearch)
+                flMobileSearchSlot.addView(llRailSearch)
             }
             llRailSearch.setBackgroundResource(R.drawable.bg_mobile_search_pill)
-            llRailSearch.layoutParams = LinearLayout.LayoutParams(
+            llRailSearch.layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                dpToPx(42f)
-            ).apply {
-                topMargin = dpToPx(2f)
-                bottomMargin = 0
+                togglePx,
+                Gravity.END or Gravity.CENTER_VERTICAL
+            )
+            llRailSearch.setPadding(dpToPx(12f), 0, dpToPx(4f), 0)
+
+            // Match Home + and Matches Refresh squares symmetrically in content_top_bar
+            val actionSquarePx = dpToPx(if (screenWidthDp < 480) 42f else 46f)
+            (btnAddPlaylist.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+                lp.width = actionSquarePx
+                lp.height = actionSquarePx
+                lp.marginStart = dpToPx(8f)
+                btnAddPlaylist.layoutParams = lp
             }
-            llRailSearch.setPadding(dpToPx(14f), 0, dpToPx(10f), 0)
+            btnAddPlaylist.minimumWidth = actionSquarePx
+            btnAddPlaylist.minimumHeight = actionSquarePx
+            (btnRefreshMatches.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+                lp.width = actionSquarePx
+                lp.height = actionSquarePx
+                lp.marginStart = dpToPx(8f)
+                btnRefreshMatches.layoutParams = lp
+            }
+            btnRefreshMatches.minimumWidth = actionSquarePx
+            btnRefreshMatches.minimumHeight = actionSquarePx
 
             // Bolder Bottom Navigation Dock
             vNavSpacer.visibility = View.GONE
@@ -596,22 +721,9 @@ class MainActivity : FragmentActivity() {
                 0,
                 1f
             )
-            mainContentContainer.setPadding(dpToPx(10f), dpToPx(6f), dpToPx(10f), dpToPx(4f))
+            mainContentContainer.setPadding(dpToPx(12f), dpToPx(6f), dpToPx(12f), dpToPx(4f))
 
             val compactTopBar = screenWidthDp < 480
-            tvMainTitle.textSize = if (compactTopBar) 16f else 18f
-            (btnRefreshMatches.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
-                lp.height = dpToPx(48f)
-                lp.marginStart = dpToPx(8f)
-                btnRefreshMatches.layoutParams = lp
-            }
-            btnRefreshMatches.minimumHeight = dpToPx(48f)
-            btnRefreshMatches.setPadding(
-                dpToPx(if (compactTopBar) 10f else 12f),
-                0,
-                dpToPx(if (compactTopBar) 12f else 14f),
-                0
-            )
             (btnPlaylistBack.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
                 lp.height = if (compactTopBar) dpToPx(36f) else dpToPx(38f)
                 lp.marginEnd = dpToPx(if (compactTopBar) 8f else 12f)
@@ -621,19 +733,23 @@ class MainActivity : FragmentActivity() {
             tvBreadcrumb.maxLines = 1
             tvBreadcrumb.ellipsize = TextUtils.TruncateAt.END
         } else {
+            mobileSearchAnimator?.cancel()
+            mobileSearchAnimator = null
+            isMobileSearchExpanded = false
+            mobileSearchUiShowingExpanded = false
             rootMainContainer.orientation = LinearLayout.HORIZONTAL
             mobileTopChrome.visibility = View.GONE
 
             // Left: navRail | Right: mainContentContainer
             positionNavRailInRoot(atBottom = false)
 
-            val railWidthPx = dpToPx(if (isShortLandscape) 172f else 204f)
+            val railWidthPx = dpToPx(if (isShortLandscape) 182f else 216f)
             navRail.setBackgroundResource(R.drawable.bg_nav_rail)
             navRail.layoutParams = LinearLayout.LayoutParams(
                 railWidthPx,
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
-            val vPad = dpToPx(if (isShortLandscape) 8f else 14f)
+            val vPad = dpToPx(if (isShortLandscape) 10f else 18f)
             val hPad = dpToPx(if (isShortLandscape) 10f else 12f)
             navRail.setPadding(hPad, vPad, hPad, vPad)
 
@@ -641,14 +757,26 @@ class MainActivity : FragmentActivity() {
                 (llNavTopRow.parent as? ViewGroup)?.removeView(llNavTopRow)
                 navRail.addView(llNavTopRow, 0)
             }
-            llNavTopRow.setPadding(0, 0, 0, dpToPx(if (isShortLandscape) 4f else 10f))
+            llNavTopRow.setPadding(0, dpToPx(2f), 0, dpToPx(if (isShortLandscape) 8f else 18f))
+            llNavHeader.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             llNavHeader.setPadding(dpToPx(10f), 0, 0, 0)
-            tvBrandTitle.textSize = if (isShortLandscape) 20f else 23f
+            tvBrandTitle.textSize = if (isShortLandscape) 22f else 27f
+            (vBrandRule.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+                lp.width = dpToPx(if (isShortLandscape) 40f else 48f)
+                lp.height = dpToPx(3f)
+                vBrandRule.layoutParams = lp
+            }
+            flMobileSearchSlot.visibility = View.GONE
+            btnMobileSearchToggle.visibility = View.GONE
+            btnMobileSearchToggle.alpha = 1f
+            btnMobileSearchToggle.isClickable = true
 
             if (llRailSearch.parent !== navRail) {
                 (llRailSearch.parent as? ViewGroup)?.removeView(llRailSearch)
                 navRail.addView(llRailSearch, 1)
             }
+            llRailSearch.alpha = 1f
+            etSearchQuery.alpha = 1f
             llRailSearch.setBackgroundResource(R.drawable.bg_search_rail)
             llRailSearch.layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -657,19 +785,26 @@ class MainActivity : FragmentActivity() {
                 topMargin = 0
                 bottomMargin = dpToPx(if (isShortLandscape) 6f else 12f)
             }
-            llRailSearch.setPadding(dpToPx(10f), 0, dpToPx(8f), 0)
+            llRailSearch.setPadding(dpToPx(10f), 0, dpToPx(4f), 0)
 
-            if (btnAddPlaylist.parent !== navRail) {
-                (btnAddPlaylist.parent as? ViewGroup)?.removeView(btnAddPlaylist)
-                navRail.addView(btnAddPlaylist)
+            val actionSquarePx = dpToPx(46f)
+            (btnAddPlaylist.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+                lp.width = actionSquarePx
+                lp.height = actionSquarePx
+                lp.marginStart = dpToPx(10f)
+                btnAddPlaylist.layoutParams = lp
             }
+            btnAddPlaylist.minimumWidth = actionSquarePx
+            btnAddPlaylist.minimumHeight = actionSquarePx
+            (btnRefreshMatches.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+                lp.width = actionSquarePx
+                lp.height = actionSquarePx
+                lp.marginStart = dpToPx(10f)
+                btnRefreshMatches.layoutParams = lp
+            }
+            btnRefreshMatches.minimumWidth = actionSquarePx
+            btnRefreshMatches.minimumHeight = actionSquarePx
             vNavSpacer.visibility = View.VISIBLE
-            btnAddPlaylist.layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                dpToPx(if (isShortLandscape) 38f else 46f)
-            )
-            btnAddPlaylist.setPadding(dpToPx(14f), 0, dpToPx(14f), 0)
-            btnAddPlaylist.textSize = if (isShortLandscape) 12f else 13f
 
             llNavTabsContainer.orientation = LinearLayout.VERTICAL
             val tabHeightPx = dpToPx(if (isShortLandscape) 38f else 48f)
@@ -717,13 +852,6 @@ class MainActivity : FragmentActivity() {
                 dpToPx(if (isShortLandscape) 8f else 12f)
             )
 
-            tvMainTitle.textSize = if (isShortLandscape) 16f else 18f
-            (btnRefreshMatches.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
-                lp.height = dpToPx(44f)
-                lp.marginStart = dpToPx(10f)
-                btnRefreshMatches.layoutParams = lp
-            }
-            btnRefreshMatches.setPadding(dpToPx(12f), 0, dpToPx(14f), 0)
             (btnPlaylistBack.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
                 lp.height = dpToPx(38f)
                 lp.marginEnd = dpToPx(12f)
@@ -733,8 +861,11 @@ class MainActivity : FragmentActivity() {
         }
 
         val activeTabIdx = if (currentTab >= 0) currentTab else TAB_FAVORITES
-        updateMobileChromeForTab(activeTabIdx)
+        updateMobileChromeForTab(activeTabIdx, animate = false)
         updateMobileTabVisuals(activeTabIdx)
+        if (::contentTopBar.isInitialized && currentTab >= 0) {
+            updateContentTopBar()
+        }
     }
 
     private fun positionNavRailInRoot(atBottom: Boolean) {
@@ -748,16 +879,199 @@ class MainActivity : FragmentActivity() {
         }
     }
 
-    private fun updateMobileChromeForTab(tabIndex: Int) {
+    private fun updateMobileChromeForTab(
+        tabIndex: Int,
+        animate: Boolean = false,
+        onExpandComplete: (() -> Unit)? = null
+    ) {
         if (MobileScreenHelper.isTelevisionDevice(this)) return
-        val isPortrait = MobileScreenHelper.isPortrait(this, latestConfig ?: resources.configuration)
+        val cfg = latestConfig ?: resources.configuration
+        val isPortrait = MobileScreenHelper.isPortrait(this, cfg)
+
         if (isPortrait) {
-            // Search is active on Home (0) and Favorites (1); hidden on Matches (2) & Settings (3)
-            llRailSearch.visibility = if (tabIndex == TAB_HOME || tabIndex == TAB_FAVORITES) View.VISIBLE else View.GONE
-            btnAddPlaylist.visibility = if (tabIndex == TAB_HOME) View.VISIBLE else View.GONE
+            val searchAvailable = (tabIndex == TAB_HOME || tabIndex == TAB_FAVORITES)
+            val expanded = searchAvailable &&
+                (isMobileSearchExpanded || currentSearchQuery.isNotEmpty())
+            val togglePx = dpToPx(46f)
+
+            if (!searchAvailable) {
+                mobileSearchAnimator?.cancel()
+                mobileSearchAnimator = null
+                mobileSearchUiShowingExpanded = false
+                flMobileSearchSlot.visibility = View.GONE
+                llRailSearch.visibility = View.GONE
+                btnMobileSearchToggle.visibility = View.GONE
+                btnClearSearch.visibility = View.GONE
+                return
+            }
+
+            flMobileSearchSlot.visibility = View.VISIBLE
+            val slotW = flMobileSearchSlot.width
+            val canAnimate = animate &&
+                mobileSearchUiShowingExpanded != expanded &&
+                flMobileSearchSlot.isLaidOut &&
+                slotW > togglePx
+
+            if (!canAnimate) {
+                mobileSearchAnimator?.cancel()
+                mobileSearchAnimator = null
+                mobileSearchUiShowingExpanded = expanded
+                if (expanded) {
+                    btnMobileSearchToggle.visibility = View.GONE
+                    btnMobileSearchToggle.alpha = 1f
+                    btnMobileSearchToggle.isClickable = true
+                    llRailSearch.visibility = View.VISIBLE
+                    llRailSearch.layoutParams = FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        togglePx,
+                        Gravity.END or Gravity.CENTER_VERTICAL
+                    )
+                    llRailSearch.alpha = 1f
+                    etSearchQuery.alpha = 1f
+                    btnClearSearch.visibility = View.VISIBLE
+                    onExpandComplete?.invoke()
+                } else {
+                    llRailSearch.visibility = View.GONE
+                    llRailSearch.layoutParams = FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        togglePx,
+                        Gravity.END or Gravity.CENTER_VERTICAL
+                    )
+                    llRailSearch.alpha = 1f
+                    etSearchQuery.alpha = 1f
+                    btnMobileSearchToggle.visibility = View.VISIBLE
+                    btnMobileSearchToggle.alpha = 1f
+                    btnMobileSearchToggle.isClickable = true
+                    btnClearSearch.visibility = if (currentSearchQuery.isNotEmpty()) View.VISIBLE else View.GONE
+                }
+                return
+            }
+
+            mobileSearchAnimator?.cancel()
+            mobileSearchAnimator = null
+            mobileSearchUiShowingExpanded = expanded
+            val interpolator = PathInterpolator(0.22f, 1f, 0.36f, 1f)
+
+            if (expanded) {
+                btnMobileSearchToggle.visibility = View.VISIBLE
+                btnMobileSearchToggle.isClickable = false
+                btnMobileSearchToggle.alpha = 1f
+                llRailSearch.visibility = View.VISIBLE
+                llRailSearch.layoutParams = FrameLayout.LayoutParams(
+                    togglePx,
+                    togglePx,
+                    Gravity.END or Gravity.CENTER_VERTICAL
+                )
+                llRailSearch.alpha = 0.25f
+                etSearchQuery.alpha = 0f
+                btnClearSearch.visibility = View.VISIBLE
+
+                val anim = ValueAnimator.ofInt(togglePx, slotW).apply {
+                    duration = 200L
+                    this.interpolator = interpolator
+                    var cancelled = false
+                    addUpdateListener { va ->
+                        val w = va.animatedValue as Int
+                        val f = va.animatedFraction
+                        (llRailSearch.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
+                            lp.width = w
+                            llRailSearch.layoutParams = lp
+                        }
+                        llRailSearch.alpha = 0.25f + 0.75f * f
+                        etSearchQuery.alpha = ((f - 0.22f) / 0.78f).coerceIn(0f, 1f)
+                        btnMobileSearchToggle.alpha = (1f - f * 1.6f).coerceIn(0f, 1f)
+                    }
+                    addListener(object : AnimatorListenerAdapter() {
+                        override fun onAnimationCancel(animation: Animator) {
+                            cancelled = true
+                        }
+                        override fun onAnimationEnd(animation: Animator) {
+                            if (mobileSearchAnimator === animation) {
+                                mobileSearchAnimator = null
+                            }
+                            if (!cancelled && isMobileSearchExpanded) {
+                                llRailSearch.layoutParams = FrameLayout.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    togglePx,
+                                    Gravity.END or Gravity.CENTER_VERTICAL
+                                )
+                                llRailSearch.alpha = 1f
+                                etSearchQuery.alpha = 1f
+                                btnMobileSearchToggle.visibility = View.GONE
+                                btnMobileSearchToggle.alpha = 1f
+                                onExpandComplete?.invoke()
+                            }
+                        }
+                    })
+                }
+                mobileSearchAnimator = anim
+                anim.start()
+            } else {
+                val startW = llRailSearch.width.takeIf { it > togglePx } ?: slotW
+                btnMobileSearchToggle.visibility = View.VISIBLE
+                btnMobileSearchToggle.alpha = 0f
+                btnClearSearch.visibility = View.GONE
+                llRailSearch.visibility = View.VISIBLE
+                llRailSearch.layoutParams = FrameLayout.LayoutParams(
+                    startW,
+                    togglePx,
+                    Gravity.END or Gravity.CENTER_VERTICAL
+                )
+
+                val anim = ValueAnimator.ofInt(startW, togglePx).apply {
+                    duration = 190L
+                    this.interpolator = interpolator
+                    var cancelled = false
+                    addUpdateListener { va ->
+                        val w = va.animatedValue as Int
+                        val f = va.animatedFraction
+                        (llRailSearch.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
+                            lp.width = w
+                            llRailSearch.layoutParams = lp
+                        }
+                        etSearchQuery.alpha = (1f - f * 2f).coerceIn(0f, 1f)
+                        llRailSearch.alpha = (1f - f * 0.75f).coerceIn(0f, 1f)
+                        btnMobileSearchToggle.alpha = f
+                    }
+                    addListener(object : AnimatorListenerAdapter() {
+                        override fun onAnimationCancel(animation: Animator) {
+                            cancelled = true
+                        }
+                        override fun onAnimationEnd(animation: Animator) {
+                            if (mobileSearchAnimator === animation) {
+                                mobileSearchAnimator = null
+                            }
+                            if (!cancelled && !isMobileSearchExpanded) {
+                                llRailSearch.visibility = View.GONE
+                                llRailSearch.layoutParams = FrameLayout.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    togglePx,
+                                    Gravity.END or Gravity.CENTER_VERTICAL
+                                )
+                                llRailSearch.alpha = 1f
+                                etSearchQuery.alpha = 1f
+                                btnMobileSearchToggle.visibility = View.VISIBLE
+                                btnMobileSearchToggle.alpha = 1f
+                                btnMobileSearchToggle.isClickable = true
+                            }
+                        }
+                    })
+                }
+                mobileSearchAnimator = anim
+                anim.start()
+            }
         } else {
+            mobileSearchAnimator?.cancel()
+            mobileSearchAnimator = null
+            mobileSearchUiShowingExpanded = false
+            flMobileSearchSlot.visibility = View.GONE
+            btnMobileSearchToggle.visibility = View.GONE
+            btnMobileSearchToggle.alpha = 1f
+            btnMobileSearchToggle.isClickable = true
             llRailSearch.visibility = View.VISIBLE
-            btnAddPlaylist.visibility = View.VISIBLE
+            llRailSearch.alpha = 1f
+            etSearchQuery.alpha = 1f
+            btnClearSearch.visibility = if (currentSearchQuery.isNotEmpty()) View.VISIBLE else View.GONE
         }
     }
 
@@ -822,6 +1136,9 @@ class MainActivity : FragmentActivity() {
         llNavTopRow = findViewById(R.id.ll_nav_top_row)
         llNavHeader = findViewById(R.id.ll_nav_header)
         tvBrandTitle = findViewById(R.id.tv_brand_title)
+        vBrandRule = findViewById(R.id.v_brand_rule)
+        flMobileSearchSlot = findViewById(R.id.fl_mobile_search_slot)
+        btnMobileSearchToggle = findViewById(R.id.btn_mobile_search_toggle)
         llNavTabsContainer = findViewById(R.id.ll_nav_tabs_container)
         vNavSpacer = findViewById(R.id.v_nav_spacer)
         mainContentContainer = findViewById(R.id.main_content_container)
@@ -847,17 +1164,19 @@ class MainActivity : FragmentActivity() {
         contentFlipper.setInAnimation(this, R.anim.anim_fade_slide_in)
         contentFlipper.setOutAnimation(this, R.anim.anim_fade_slide_out)
 
+        contentTopBar = findViewById(R.id.content_top_bar)
         btnPlaylistBack = findViewById(R.id.btn_playlist_back)
         tvBreadcrumb = findViewById(R.id.tv_breadcrumb)
+        llMainTitleGroup = findViewById(R.id.ll_main_title_group)
         tvMainTitle = findViewById(R.id.tv_main_title)
         tvBreadcrumbBadge = findViewById(R.id.tv_breadcrumb_badge)
         btnRefreshMatches = findViewById(R.id.btn_refresh_matches)
+        ivRefreshMatchesIcon = findViewById(R.id.iv_refresh_matches_icon)
         progressLoading = findViewById(R.id.progress_loading)
 
         layoutPlaylistEmpty = findViewById(R.id.layout_playlist_empty)
         tvPlaylistEmpty = findViewById(R.id.tv_playlist_empty)
         tvPlaylistEmptySub = findViewById(R.id.tv_playlist_empty_sub)
-        btnEmptyAddPlaylist = findViewById(R.id.btn_empty_add_playlist)
 
         rvPlaylists = findViewById(R.id.rv_playlists)
         rvCategories = findViewById(R.id.rv_categories)
@@ -881,17 +1200,22 @@ class MainActivity : FragmentActivity() {
         val playlistSpan = getPlaylistAndCategorySpanCount()
         val channelSpan = getChannelSpanCount()
         val sidebarProvider = { activeSidebarTabView() }
+        val homeAddTopTarget = { if (btnAddPlaylist.visibility == View.VISIBLE) btnAddPlaylist else null }
+        val homeBackTopTarget = { if (btnPlaylistBack.visibility == View.VISIBLE) btnPlaylistBack else null }
+        val matchesRefreshTopTarget = { if (btnRefreshMatches.visibility == View.VISIBLE) btnRefreshMatches else null }
 
-        rvPlaylists.layoutManager = TvGridLayoutManager(this, playlistSpan, sidebarProvider)
+        rvPlaylists.layoutManager = TvGridLayoutManager(this, playlistSpan, sidebarProvider, homeAddTopTarget)
         rvPlaylists.setHasFixedSize(true)
         rvPlaylists.itemAnimator = null
 
-        val catLm = TvGridLayoutManager(this, playlistSpan, sidebarProvider).apply {
+        val catLm = TvGridLayoutManager(this, playlistSpan, sidebarProvider, homeBackTopTarget).apply {
             spanSizeLookup = object : GridLayoutManager.SpanSizeLookup() {
                 override fun getSpanSize(position: Int): Int {
-                    // Index 0 ("All Channels") always crowns the top across full width
+                    // "All Channels" crowns top across full width when present
                     val span = getPlaylistAndCategorySpanCount()
-                    return if (position == 0) span else 1
+                    val allLabel = getString(R.string.category_all)
+                    val item = categoryAdapter.currentList.getOrNull(position)
+                    return if (item?.name == allLabel) span else 1
                 }
             }.apply {
                 isSpanIndexCacheEnabled = true
@@ -903,7 +1227,7 @@ class MainActivity : FragmentActivity() {
         rvCategories.itemAnimator = null
 
         // Tight pools & zero-animator rendering tuned for up to 1,000,000 channels on 1GB RAM TV sticks
-        rvChannels.layoutManager = TvGridLayoutManager(this, channelSpan, sidebarProvider)
+        rvChannels.layoutManager = TvGridLayoutManager(this, channelSpan, sidebarProvider, homeBackTopTarget)
         rvChannels.setHasFixedSize(true)
         rvChannels.setItemViewCacheSize(4)
         rvChannels.recycledViewPool.setMaxRecycledViews(0, 14)
@@ -916,7 +1240,14 @@ class MainActivity : FragmentActivity() {
         })
 
         val favSpanCount = getFavoritesSpanCount()
-        val favLm = TvGridLayoutManager(this, favSpanCount, sidebarProvider).apply {
+        val favLm = TvGridLayoutManager(
+            context = this,
+            spanCount = favSpanCount,
+            sidebarTargetProvider = sidebarProvider,
+            isPositionFocusable = { pos ->
+                favoritesAdapter.getItemViewType(pos) != FavoritesAdapter.VIEW_TYPE_HEADER
+            }
+        ).apply {
             spanSizeLookup = object : GridLayoutManager.SpanSizeLookup() {
                 override fun getSpanSize(position: Int): Int {
                     val activeSpan = getFavoritesSpanCount()
@@ -954,12 +1285,16 @@ class MainActivity : FragmentActivity() {
             }
         })
 
-        rvPlayers.layoutManager = TvLinearLayoutManager(this, sidebarProvider)
+        rvPlayers.layoutManager = TvLinearLayoutManager(
+            context = this,
+            sidebarTargetProvider = sidebarProvider,
+            isPositionFocusable = { pos -> playerAdapter.isRowFocusable(pos) }
+        )
         rvPlayers.setHasFixedSize(false)
         rvPlayers.itemAnimator = null
 
         // Strict 2 matches per row grid tuned for zero-lag scrolling on low-RAM armv7a TVs & phones
-        rvMatches.layoutManager = TvGridLayoutManager(this, 2, sidebarProvider)
+        rvMatches.layoutManager = TvGridLayoutManager(this, 2, sidebarProvider, matchesRefreshTopTarget)
         rvMatches.setHasFixedSize(true)
         rvMatches.setItemViewCacheSize(4)
         rvMatches.recycledViewPool.setMaxRecycledViews(0, 10)
@@ -977,10 +1312,13 @@ class MainActivity : FragmentActivity() {
             stalkerClient = StalkerPortalClient(httpClient),
             rvStalker = rvStalker,
             layoutEmpty = layoutPlaylistEmpty,
-            btnEmptyAdd = btnEmptyAddPlaylist,
             progressLoading = progressLoading,
             sidebarProvider = sidebarProvider,
-            topBarTargetProvider = { btnPlaylistBack },
+            topBarTargetProvider = {
+                if (btnPlaylistBack.visibility == View.VISIBLE) btnPlaylistBack
+                else if (btnAddPlaylist.visibility == View.VISIBLE) btnAddPlaylist
+                else null
+            },
             onTopBarUpdate = { updateContentTopBar() },
             onBadgeUpdate = { badge ->
                 if (currentTab == TAB_HOME && homeMode == HomeMode.STALKER && !badge.isNullOrBlank()) {
@@ -1024,6 +1362,7 @@ class MainActivity : FragmentActivity() {
             onStateChanged = { persistNavigationState(awaitingPlayer = awaitingPlayerReturn) },
             unifiedHomeMode = true,
             onExitPortalToRoot = { exitPortalId ->
+                resetSearchQuerySilently()
                 homeMode = HomeMode.ROOT
                 rvStalker.visibility = View.GONE
                 loadPlaylists(
@@ -1047,6 +1386,7 @@ class MainActivity : FragmentActivity() {
                 }
                 loadPlaylists(focusGrid = true, restorePlaylistId = addedPortalId)
             },
+            onClearSearchForNavigation = { resetSearchQuerySilently() },
             onLaunchPlayback = { streamUrl, headers, title, itemId, pos, fromFav, isVod, subtitleUrl ->
                 playStalkerStream(streamUrl, headers, title, itemId, pos, fromFav, isVod, subtitleUrl)
             }
@@ -1064,19 +1404,46 @@ class MainActivity : FragmentActivity() {
 
         FocusUtils.applyFocusHighlight(btnAddPlaylist, scale = 1.0f)
         FocusUtils.applyPressFeedback(btnAddPlaylist)
+        FocusUtils.applyFocusHighlight(btnMobileSearchToggle, scale = 1.0f)
+        FocusUtils.applyPressFeedback(btnMobileSearchToggle)
         FocusUtils.applyFocusHighlight(btnPlaylistBack, scale = 1.0f)
         FocusUtils.applyPressFeedback(btnPlaylistBack)
         FocusUtils.applyFocusHighlight(btnRefreshMatches, scale = 1.0f)
         FocusUtils.applyPressFeedback(btnRefreshMatches)
 
-        FocusUtils.applyFocusHighlight(btnEmptyAddPlaylist, scale = 1.0f)
-        FocusUtils.applyPressFeedback(btnEmptyAddPlaylist)
-        btnEmptyAddPlaylist.setOnClickListener {
-            showAddPlaylistDialog()
-        }
         btnRefreshMatches.setOnClickListener {
+            if (refreshSpinAnimator?.isRunning == true) return@setOnClickListener
+            triggerMatchesRefreshSpin()
             loadTodayMatches(focusGrid = false)
         }
+    }
+
+    private fun triggerMatchesRefreshSpin() {
+        refreshSpinAnimator?.cancel()
+        ivRefreshMatchesIcon.rotation = 0f
+        ivRefreshMatchesIcon.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+        val spin = ObjectAnimator.ofFloat(ivRefreshMatchesIcon, View.ROTATION, 0f, 360f).apply {
+            duration = 400L
+            interpolator = PathInterpolator(0.22f, 1f, 0.36f, 1f)
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    ivRefreshMatchesIcon.setLayerType(View.LAYER_TYPE_NONE, null)
+                    ivRefreshMatchesIcon.rotation = 0f
+                    if (refreshSpinAnimator === animation) {
+                        refreshSpinAnimator = null
+                    }
+                }
+                override fun onAnimationCancel(animation: Animator) {
+                    ivRefreshMatchesIcon.setLayerType(View.LAYER_TYPE_NONE, null)
+                    ivRefreshMatchesIcon.rotation = 0f
+                    if (refreshSpinAnimator === animation) {
+                        refreshSpinAnimator = null
+                    }
+                }
+            })
+        }
+        refreshSpinAnimator = spin
+        spin.start()
     }
 
     private fun setupAdapters() {
@@ -1125,7 +1492,6 @@ class MainActivity : FragmentActivity() {
                     val isEmpty = channelAdapter.itemCount == 0
                     if (isEmpty) {
                         layoutPlaylistEmpty.visibility = View.VISIBLE
-                        btnEmptyAddPlaylist.visibility = View.GONE
                         if (currentSearchQuery.isNotEmpty()) {
                             tvPlaylistEmpty.text = getString(R.string.empty_search)
                             tvPlaylistEmptySub.visibility = View.VISIBLE
@@ -1196,21 +1562,12 @@ class MainActivity : FragmentActivity() {
         playerAdapter = PlayerAdapter(
             onPlayerSelected = { selectedPlayer ->
                 settingsManager.setPreferredPlayer(selectedPlayer)
-                Toast.makeText(this, "${selectedPlayer.label} selected", Toast.LENGTH_SHORT).show()
             },
             onLiveM3u8Toggled = { enabled ->
                 settingsManager.setLiveM3u8Enabled(enabled)
-                val msg = if (enabled) "Live TV HLS (.m3u8) enabled" else "Live TV HLS (.m3u8) disabled"
-                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
             },
             onLiveFrameMotionChanged = { mode ->
                 settingsManager.setLiveFrameMotionMode(mode)
-                val msg = when (mode) {
-                    LiveFrameMotionMode.FRAME_BLENDING -> "Frame Blending enabled for Live TV & Matches"
-                    LiveFrameMotionMode.FRAME_INTERPOLATION_60FPS -> "60fps Frame Interpolation enabled for Live TV & Matches"
-                    LiveFrameMotionMode.OFF -> "Frame motion enhancement disabled"
-                }
-                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
             },
             onStarterTabClick = { showStarterTabPickerDialog() },
             onGeminiApiKeyClick = {
@@ -1225,13 +1582,6 @@ class MainActivity : FragmentActivity() {
                             ChannelLogoEnricher.resetNotFoundAndEnqueue(this, lifecycleScope) {
                                 refreshUiAfterLogoEnrichment()
                             }
-                            Toast.makeText(
-                                this,
-                                "Gemini 3.1 Flash Lite logo AI enabled",
-                                Toast.LENGTH_SHORT
-                            ).show()
-                        } else {
-                            Toast.makeText(this, "Gemini API key cleared", Toast.LENGTH_SHORT).show()
                         }
                         rvPlayers.requestFocus()
                     }
@@ -1276,7 +1626,6 @@ class MainActivity : FragmentActivity() {
         navTabFavorites.setOnKeyListener(navKeyHandler)
         navTabMatches.setOnKeyListener(navKeyHandler)
         navTabSettings.setOnKeyListener(navKeyHandler)
-        btnAddPlaylist.setOnKeyListener(navKeyHandler)
 
         btnAddPlaylist.setOnClickListener { showAddPlaylistDialog() }
 
@@ -1291,6 +1640,15 @@ class MainActivity : FragmentActivity() {
             etSearchQuery.requestFocus()
             val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
             imm?.showSoftInput(etSearchQuery, InputMethodManager.SHOW_IMPLICIT)
+        }
+
+        btnMobileSearchToggle.setOnClickListener {
+            isMobileSearchExpanded = true
+            updateMobileChromeForTab(
+                tabIndex = if (currentTab >= 0) currentTab else TAB_FAVORITES,
+                animate = true,
+                onExpandComplete = { activateSearchInput() }
+            )
         }
 
         etSearchQuery.setOnClickListener { activateSearchInput() }
@@ -1331,7 +1689,10 @@ class MainActivity : FragmentActivity() {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
                 val query = s?.toString()?.trim() ?: ""
-                btnClearSearch.visibility = if (query.isNotEmpty()) View.VISIBLE else View.GONE
+                val isMobilePortraitExpanded = !MobileScreenHelper.isTelevisionDevice(this@MainActivity) &&
+                    MobileScreenHelper.isPortrait(this@MainActivity, latestConfig ?: resources.configuration) &&
+                    isMobileSearchExpanded
+                btnClearSearch.visibility = if (query.isNotEmpty() || isMobilePortraitExpanded) View.VISIBLE else View.GONE
                 if (isRestoringUi || query == currentSearchQuery) return
 
                 searchJob?.cancel()
@@ -1345,11 +1706,30 @@ class MainActivity : FragmentActivity() {
         })
 
         btnClearSearch.setOnClickListener {
+            val hadQuery = !etSearchQuery.text.isNullOrEmpty() || currentSearchQuery.isNotEmpty()
+            searchJob?.cancel()
+            isRestoringUi = true
             etSearchQuery.setText("")
+            isRestoringUi = false
             currentSearchQuery = ""
-            btnClearSearch.visibility = View.GONE
             deactivateSearchCursor()
-            handleSearchQueryChanged()
+            val isMobilePortrait = !MobileScreenHelper.isTelevisionDevice(this) &&
+                MobileScreenHelper.isPortrait(this, latestConfig ?: resources.configuration)
+            if (isMobilePortrait) {
+                isMobileSearchExpanded = false
+                if (etSearchQuery.hasFocus()) {
+                    etSearchQuery.clearFocus()
+                }
+                if (hadQuery) {
+                    handleSearchQueryChanged()
+                }
+                updateMobileChromeForTab(if (currentTab >= 0) currentTab else TAB_FAVORITES, animate = true)
+            } else {
+                if (hadQuery) {
+                    handleSearchQueryChanged()
+                }
+                btnClearSearch.visibility = View.GONE
+            }
         }
 
         btnPlaylistBack.setOnClickListener {
@@ -1395,59 +1775,72 @@ class MainActivity : FragmentActivity() {
         ).show()
     }
 
-    private fun handleSearchQueryChanged() {
-        val searchFocused = etSearchQuery.hasFocus() || etSearchQuery.isCursorVisible
-        if (currentTab == TAB_HOME && homeMode == HomeMode.STALKER) {
-            stalkerController.handleSearch(currentSearchQuery, focusGrid = !searchFocused)
-            return
+    private fun resetSearchQuerySilently() {
+        val hadAnyText = !etSearchQuery.text.isNullOrEmpty() || currentSearchQuery.isNotEmpty()
+        searchJob?.cancel()
+        isRestoringUi = true
+        if (!etSearchQuery.text.isNullOrEmpty()) {
+            etSearchQuery.setText("")
         }
-        if (currentTab != TAB_HOME && currentSearchQuery.isEmpty()) {
-            return
+        isRestoringUi = false
+        currentSearchQuery = ""
+        isMobileSearchExpanded = false
+        deactivateSearchCursor()
+        if (etSearchQuery.hasFocus()) {
+            etSearchQuery.clearFocus()
         }
-        if (currentTab != TAB_HOME) {
-            selectTab(TAB_HOME, focusTarget = false)
+        if (::stalkerController.isInitialized) {
+            stalkerController.syncSearchQuerySilently("")
         }
+        val activeTabIdx = if (currentTab >= 0) currentTab else TAB_FAVORITES
+        updateMobileChromeForTab(activeTabIdx, animate = false)
+        if (hadAnyText) {
+            btnClearSearch.visibility = View.GONE
+        }
+    }
 
-        val cachedFavCat = showingCachedFavoriteCategory
-        if (currentTab == TAB_HOME && browseLevel == 2 && cachedFavCat != null) {
-            displayCachedM3uFavoriteCategory(cachedFavCat, focusGrid = !searchFocused)
-            return
-        }
+    private fun handleSearchQueryChanged(forceFocusGrid: Boolean = false) {
+        val searchFocused = !forceFocusGrid && (etSearchQuery.hasFocus() || etSearchQuery.isCursorVisible)
+        val focusGrid = !searchFocused
 
-        if (currentSearchQuery.isEmpty()) {
-            if (browseLevel == 2) {
-                loadChannelsForActiveSelection(focusGrid = !searchFocused)
-            }
-            return
-        }
-
-        if (browseLevel != 2) {
-            lifecycleScope.launch {
-                val targetPlaylist = activePlaylist ?: withContext(Dispatchers.IO) { db.getPlaylists().firstOrNull() }
-                if (targetPlaylist != null) {
-                    homeMode = HomeMode.M3U
-                    stalkerController.resetToRoot()
-                    showingCachedFavoriteCategory = null
-                    activePlaylist = targetPlaylist
-                    browseLevel = 2
-                    activeCategory = null
-                    rvPlaylists.visibility = View.GONE
-                    rvCategories.visibility = View.GONE
-                    rvStalker.visibility = View.GONE
-                    rvChannels.visibility = View.VISIBLE
-                    updateContentTopBar()
-                    // Keep focus in search input while typing so user is never kicked out after 1 letter
-                    loadChannelsForActiveSelection(focusGrid = !searchFocused)
-                } else {
-                    val targetPortal = withContext(Dispatchers.IO) { db.getStalkerPortals().firstOrNull() }
-                    if (targetPortal != null) {
-                        openStalkerPortalFromHome(targetPortal)
-                        stalkerController.handleSearch(currentSearchQuery, focusGrid = !searchFocused)
+        when (currentTab) {
+            TAB_HOME -> {
+                when (homeMode) {
+                    HomeMode.STALKER -> {
+                        stalkerController.handleSearch(currentSearchQuery, focusGrid = focusGrid)
+                    }
+                    HomeMode.ROOT -> {
+                        applyHomeSourcesFilter(focusGrid = focusGrid)
+                    }
+                    HomeMode.M3U -> {
+                        when (browseLevel) {
+                            0 -> applyHomeSourcesFilter(focusGrid = focusGrid)
+                            1 -> applyM3uCategoriesFilter(focusGrid = focusGrid)
+                            else -> {
+                                val cachedFavCat = showingCachedFavoriteCategory
+                                if (cachedFavCat != null) {
+                                    displayCachedM3uFavoriteCategory(cachedFavCat, focusGrid = focusGrid)
+                                } else {
+                                    loadChannelsForActiveSelection(focusGrid = focusGrid)
+                                }
+                            }
+                        }
                     }
                 }
             }
-        } else {
-            loadChannelsForActiveSelection(focusGrid = !searchFocused)
+            TAB_FAVORITES -> {
+                if (unfilteredFavoritesData == null) {
+                    loadFavorites(focusGrid = focusGrid)
+                } else {
+                    applyFavoritesFilter(focusGrid = focusGrid)
+                }
+            }
+            TAB_MATCHES -> {
+                applyMatchesFilter(focusGrid = focusGrid)
+            }
+            TAB_SETTINGS -> {
+                playerAdapter.applyFilter(this, currentSearchQuery)
+            }
         }
     }
 
@@ -1463,8 +1856,8 @@ class MainActivity : FragmentActivity() {
                         rvCategories.requestFocus()
                     rvPlaylists.visibility == View.VISIBLE && homeSourceAdapter.itemCount > 0 ->
                         rvPlaylists.requestFocus()
-                    btnEmptyAddPlaylist.visibility == View.VISIBLE ->
-                        btnEmptyAddPlaylist.requestFocus()
+                    btnAddPlaylist.visibility == View.VISIBLE ->
+                        btnAddPlaylist.requestFocus()
                     btnPlaylistBack.visibility == View.VISIBLE ->
                         btnPlaylistBack.requestFocus()
                 }
@@ -1497,18 +1890,42 @@ class MainActivity : FragmentActivity() {
                 }
                 if (etSearchQuery.isCursorVisible) {
                     deactivateSearchCursor()
+                    if (isMobileSearchExpanded &&
+                        !MobileScreenHelper.isTelevisionDevice(this@MainActivity) &&
+                        MobileScreenHelper.isPortrait(this@MainActivity, latestConfig ?: resources.configuration) &&
+                        currentSearchQuery.isEmpty() &&
+                        etSearchQuery.text.isNullOrEmpty()
+                    ) {
+                        isMobileSearchExpanded = false
+                        if (etSearchQuery.hasFocus()) etSearchQuery.clearFocus()
+                        updateMobileChromeForTab(if (currentTab >= 0) currentTab else TAB_FAVORITES, animate = true)
+                    }
                     return
                 }
 
                 if (currentSearchQuery.isNotEmpty()) {
+                    searchJob?.cancel()
+                    isRestoringUi = true
                     etSearchQuery.setText("")
+                    isRestoringUi = false
                     currentSearchQuery = ""
-                    btnClearSearch.visibility = View.GONE
-                    if (currentTab == TAB_HOME && homeMode == HomeMode.STALKER) {
-                        stalkerController.handleSearch("", focusGrid = true)
-                    } else if (browseLevel == 2) {
-                        loadChannelsForActiveSelection(focusGrid = true)
+                    isMobileSearchExpanded = false
+                    if (etSearchQuery.hasFocus()) {
+                        etSearchQuery.clearFocus()
                     }
+                    btnClearSearch.visibility = View.GONE
+                    updateMobileChromeForTab(if (currentTab >= 0) currentTab else TAB_FAVORITES, animate = true)
+                    handleSearchQueryChanged(forceFocusGrid = true)
+                    return
+                }
+
+                if (isMobileSearchExpanded &&
+                    !MobileScreenHelper.isTelevisionDevice(this@MainActivity) &&
+                    MobileScreenHelper.isPortrait(this@MainActivity, latestConfig ?: resources.configuration)
+                ) {
+                    isMobileSearchExpanded = false
+                    if (etSearchQuery.hasFocus()) etSearchQuery.clearFocus()
+                    updateMobileChromeForTab(if (currentTab >= 0) currentTab else TAB_FAVORITES, animate = true)
                     return
                 }
 
@@ -1526,7 +1943,6 @@ class MainActivity : FragmentActivity() {
                     focused == navTabFavorites ||
                     focused == navTabMatches ||
                     focused == navTabSettings ||
-                    focused == btnAddPlaylist ||
                     focused == etSearchQuery ||
                     focused == btnClearSearch
 
@@ -1570,6 +1986,10 @@ class MainActivity : FragmentActivity() {
             return
         }
 
+        if (currentTab >= 0 && !isRestoringUi) {
+            resetSearchQuerySilently()
+        }
+
         val wasInMatches = currentTab == TAB_MATCHES
         if (index != TAB_MATCHES) {
             cancelMatchesWork()
@@ -1590,9 +2010,22 @@ class MainActivity : FragmentActivity() {
 
         when (index) {
             TAB_HOME -> {
-                if (homeMode == HomeMode.ROOT && browseLevel == 0 && homeSourceAdapter.itemCount == 0) {
-                    loadPlaylists()
+                if (homeMode == HomeMode.ROOT && browseLevel == 0) {
+                    if (unfilteredHomeSources.isEmpty()) {
+                        loadPlaylists()
+                    } else {
+                        applyHomeSourcesFilter(focusGrid = false)
+                        updateContentTopBar()
+                    }
                 } else {
+                    when {
+                        homeMode == HomeMode.M3U && browseLevel == 1 ->
+                            applyM3uCategoriesFilter(focusGrid = false)
+                        homeMode == HomeMode.M3U && browseLevel == 2 ->
+                            loadChannelsForActiveSelection(focusGrid = false)
+                        homeMode == HomeMode.STALKER ->
+                            stalkerController.handleSearch(currentSearchQuery, focusGrid = false)
+                    }
                     updateContentTopBar()
                 }
             }
@@ -1603,6 +2036,7 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun exitToHomeRoot(focusGrid: Boolean = true) {
+        resetSearchQuerySilently()
         val lastId = activePlaylist?.id ?: stalkerController.activePortal?.id ?: lastSelectedPlaylistId
         homeMode = HomeMode.ROOT
         browseLevel = 0
@@ -1614,7 +2048,10 @@ class MainActivity : FragmentActivity() {
         )
     }
 
-    private fun openStalkerPortalFromHome(portal: StalkerPortal) {
+    private fun openStalkerPortalFromHome(portal: StalkerPortal, preserveSearch: Boolean = false) {
+        if (!preserveSearch) {
+            resetSearchQuerySilently()
+        }
         homeMode = HomeMode.STALKER
         browseLevel = 0
         showingCachedFavoriteCategory = null
@@ -1650,6 +2087,7 @@ class MainActivity : FragmentActivity() {
         if (rvChannels.adapter !== channelAdapter) {
             rvChannels.adapter = channelAdapter
         }
+        updateContentTopBar()
 
         lifecycleScope.launch {
             val (playlists, portals) = withContext(Dispatchers.IO) {
@@ -1661,43 +2099,80 @@ class MainActivity : FragmentActivity() {
                 playlists.forEach { add(HomeSourceItem.M3uItem(it)) }
                 portals.forEach { add(HomeSourceItem.StalkerItem(it)) }
             }
-            if (combined.isEmpty()) {
-                layoutPlaylistEmpty.visibility = View.VISIBLE
+            unfilteredHomeSources = combined
+            applyHomeSourcesFilter(
+                focusGrid = focusGrid,
+                restorePlaylistId = restorePlaylistId,
+                restorePosition = restorePosition
+            )
+        }
+    }
+
+    private fun applyHomeSourcesFilter(
+        focusGrid: Boolean = false,
+        restorePlaylistId: String? = null,
+        restorePosition: Int = RecyclerView.NO_POSITION
+    ) {
+        if (currentTab != TAB_HOME || homeMode != HomeMode.ROOT || browseLevel != 0) return
+        val query = currentSearchQuery.trim()
+        val visible = if (query.isEmpty()) {
+            unfilteredHomeSources
+        } else {
+            SearchMatcher.filterAndRank(unfilteredHomeSources, query) { item ->
+                when (item) {
+                    is HomeSourceItem.M3uItem -> item.playlist.name
+                    is HomeSourceItem.StalkerItem -> item.portal.name
+                }
+            }
+        }
+
+        if (visible.isEmpty()) {
+            homeSourceAdapter.submitList(emptyList())
+            layoutPlaylistEmpty.visibility = View.VISIBLE
+            if (unfilteredHomeSources.isEmpty() || query.isEmpty()) {
                 tvPlaylistEmpty.text = getString(R.string.empty_home_title)
                 tvPlaylistEmptySub.visibility = View.VISIBLE
                 tvPlaylistEmptySub.text = getString(R.string.empty_home_sub)
-                btnEmptyAddPlaylist.visibility = View.VISIBLE
-                rvPlaylists.visibility = View.GONE
             } else {
-                layoutPlaylistEmpty.visibility = View.GONE
-                rvPlaylists.visibility = View.VISIBLE
-                homeSourceAdapter.submitList(combined) {
-                    val targetPos = when {
-                        restorePlaylistId != null -> {
-                            val byId = homeSourceAdapter.findPositionBySourceId(restorePlaylistId)
-                            if (byId >= 0) byId else restorePosition
-                        }
-                        else -> restorePosition
+                tvPlaylistEmpty.text = getString(R.string.empty_search)
+                tvPlaylistEmptySub.visibility = View.GONE
+            }
+            rvPlaylists.visibility = View.GONE
+        } else {
+            layoutPlaylistEmpty.visibility = View.GONE
+            rvPlaylists.visibility = View.VISIBLE
+            homeSourceAdapter.submitList(visible) {
+                val targetPos = when {
+                    query.isEmpty() && restorePlaylistId != null -> {
+                        val byId = homeSourceAdapter.findPositionBySourceId(restorePlaylistId)
+                        if (byId >= 0) byId else restorePosition
                     }
-                    if (targetPos in combined.indices) {
-                        scrollToPositionAndFocus(rvPlaylists, targetPos)
-                    } else if (focusGrid) {
-                        rvPlaylists.requestFocus()
-                    }
+                    query.isEmpty() -> restorePosition
+                    else -> RecyclerView.NO_POSITION
+                }
+                if (targetPos in visible.indices) {
+                    scrollToPositionAndFocus(rvPlaylists, targetPos)
+                } else if (focusGrid) {
+                    if (query.isNotEmpty()) rvPlaylists.scrollToPosition(0)
+                    rvPlaylists.requestFocus()
                 }
             }
-            rvCategories.visibility = View.GONE
-            rvChannels.visibility = View.GONE
-            rvStalker.visibility = View.GONE
-            updateContentTopBar()
         }
+        rvCategories.visibility = View.GONE
+        rvChannels.visibility = View.GONE
+        rvStalker.visibility = View.GONE
+        updateContentTopBar()
     }
 
     private fun openPlaylist(
         playlist: Playlist,
         restoreCategoryPos: Int = RecyclerView.NO_POSITION,
-        restoreCategoryName: String? = null
+        restoreCategoryName: String? = null,
+        preserveSearch: Boolean = false
     ) {
+        if (!preserveSearch) {
+            resetSearchQuerySilently()
+        }
         pagingJob?.cancel()
         homeMode = HomeMode.M3U
         stalkerController.resetToRoot()
@@ -1722,11 +2197,8 @@ class MainActivity : FragmentActivity() {
         lifecycleScope.launch {
             val allLabel = getString(R.string.category_all)
             val memCached = cachedCategoriesByPlaylist[playlist.id]
-            val combinedCategories: List<CategorySummary>
 
-            if (memCached != null) {
-                combinedCategories = memCached
-            } else {
+            if (memCached == null) {
                 val (categories, favCatIds, hasCached) = withContext(Dispatchers.IO) {
                     Triple(
                         db.getCategories(playlist.id),
@@ -1741,7 +2213,7 @@ class MainActivity : FragmentActivity() {
                     return@launch
                 }
 
-                combinedCategories = ArrayList<CategorySummary>(categories.size + 1).apply {
+                val combinedCategories = ArrayList<CategorySummary>(categories.size + 1).apply {
                     val allId = db.buildFavoriteCategoryId(playlist.id, allLabel, isAllChannels = true)
                     add(CategorySummary(allLabel, playlist.channelCount, isFavorite = favCatIds.contains(allId)))
                     for (cat in categories) {
@@ -1752,27 +2224,68 @@ class MainActivity : FragmentActivity() {
                 cachedCategoriesByPlaylist[playlist.id] = combinedCategories
             }
 
-            rvPlaylists.visibility = View.GONE
-            rvChannels.visibility = View.GONE
-            rvCategories.visibility = View.VISIBLE
-            layoutPlaylistEmpty.visibility = View.GONE
+            applyM3uCategoriesFilter(
+                focusGrid = true,
+                restoreCategoryPos = targetCatPos,
+                restoreCategoryName = targetCatName
+            )
+        }
+    }
 
-            categoryAdapter.submitList(combinedCategories) {
-                val resolvedPos = when {
-                    targetCatName != null -> {
-                        val byName = categoryAdapter.findPositionByCategoryName(targetCatName)
-                        if (byName >= 0) byName else targetCatPos
+    private fun applyM3uCategoriesFilter(
+        focusGrid: Boolean = true,
+        restoreCategoryPos: Int = RecyclerView.NO_POSITION,
+        restoreCategoryName: String? = null
+    ) {
+        val playlist = activePlaylist ?: return
+        if (currentTab != TAB_HOME || homeMode != HomeMode.M3U || browseLevel != 1) return
+        val fullCategories = cachedCategoriesByPlaylist[playlist.id] ?: return
+
+        val query = currentSearchQuery.trim()
+        val visibleCategories = if (query.isEmpty()) {
+            fullCategories
+        } else {
+            SearchMatcher.filterAndRank(fullCategories, query) { it.name }
+        }
+
+        rvPlaylists.visibility = View.GONE
+        rvChannels.visibility = View.GONE
+        rvStalker.visibility = View.GONE
+
+        (rvCategories.layoutManager as? GridLayoutManager)?.spanSizeLookup?.invalidateSpanIndexCache()
+        if (visibleCategories.isEmpty()) {
+            rvCategories.visibility = View.GONE
+            categoryAdapter.submitList(emptyList())
+            layoutPlaylistEmpty.visibility = View.VISIBLE
+            tvPlaylistEmpty.text = if (query.isNotEmpty()) getString(R.string.empty_search) else getString(R.string.empty_channels)
+            tvPlaylistEmptySub.visibility = View.GONE
+        } else {
+            layoutPlaylistEmpty.visibility = View.GONE
+            rvCategories.visibility = View.VISIBLE
+            categoryAdapter.submitList(visibleCategories) {
+                val resolvedPos = if (query.isEmpty()) {
+                    when {
+                        restoreCategoryName != null -> {
+                            val byName = categoryAdapter.findPositionByCategoryName(restoreCategoryName)
+                            if (byName >= 0) byName else restoreCategoryPos
+                        }
+                        else -> restoreCategoryPos
                     }
-                    else -> targetCatPos
-                }
-                if (resolvedPos in combinedCategories.indices && (resolvedPos > 0 || targetCatName != null)) {
-                    scrollToPositionAndFocus(rvCategories, resolvedPos)
                 } else {
+                    RecyclerView.NO_POSITION
+                }
+                if (resolvedPos in visibleCategories.indices && (resolvedPos > 0 || (query.isEmpty() && restoreCategoryName != null))) {
+                    scrollToPositionAndFocus(rvCategories, resolvedPos)
+                } else if (focusGrid) {
                     rvCategories.scrollToPosition(0)
                     rvCategories.requestFocus()
                 }
             }
-            updateContentTopBar()
+        }
+        updateContentTopBar()
+        if (query.isNotEmpty()) {
+            tvBreadcrumbBadge.text = "${visibleCategories.size} CAT"
+            tvBreadcrumbBadge.visibility = View.VISIBLE
         }
     }
 
@@ -1785,6 +2298,8 @@ class MainActivity : FragmentActivity() {
             playlist?.id?.let { pId -> lastCategoryPosByPlaylist[pId] = catPos }
         }
         playlist?.id?.let { pId -> lastCategoryNameByPlaylist[pId] = categoryName }
+
+        resetSearchQuerySilently()
 
         val isAll = categoryName == getString(R.string.category_all)
         val favCat = if (playlist != null) {
@@ -1903,6 +2418,7 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun handleBackInsidePlaylists() {
+        resetSearchQuerySilently()
         if (returnToFavoritesOnBack) {
             returnToFavoritesOnBack = false
             showingCachedFavoriteCategory = null
@@ -1932,18 +2448,13 @@ class MainActivity : FragmentActivity() {
             pagingJob?.cancel()
             browseLevel = 1
             activeCategory = null
-            if (categoryAdapter.itemCount > 0) {
-                rvChannels.visibility = View.GONE
-                rvCategories.visibility = View.VISIBLE
-                layoutPlaylistEmpty.visibility = View.GONE
-                updateContentTopBar()
-                val byName = categoryAdapter.findPositionByCategoryName(prevCatName)
-                val targetPos = if (byName >= 0) byName else prevCatPos
-                if (targetPos in 0 until categoryAdapter.itemCount) {
-                    scrollToPositionAndFocus(rvCategories, targetPos)
-                } else {
-                    rvCategories.requestFocus()
-                }
+            val cachedCats = playlist?.id?.let { cachedCategoriesByPlaylist[it] }
+            if (cachedCats != null && cachedCats.isNotEmpty()) {
+                applyM3uCategoriesFilter(
+                    focusGrid = true,
+                    restoreCategoryPos = prevCatPos,
+                    restoreCategoryName = prevCatName
+                )
             } else if (playlist != null) {
                 openPlaylist(
                     playlist = playlist,
@@ -1967,17 +2478,43 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun updateContentTopBar() {
+        val isTv = MobileScreenHelper.isTelevisionDevice(this)
+        val cfg = latestConfig ?: resources.configuration
+        val screenWidthDp = MobileScreenHelper.getScreenWidthDp(this, cfg)
+
+        val showHomeAddTop = currentTab == TAB_HOME &&
+            homeMode == HomeMode.ROOT &&
+            browseLevel == 0 &&
+            stalkerController.level == 0
+        btnAddPlaylist.visibility = if (showHomeAddTop) View.VISIBLE else View.GONE
+        if (showHomeAddTop) {
+            val hasHomeSources = rvPlaylists.visibility == View.VISIBLE && homeSourceAdapter.itemCount > 0
+            btnAddPlaylist.nextFocusDownId = if (hasHomeSources) R.id.rv_playlists else R.id.btn_add_playlist
+            btnAddPlaylist.nextFocusLeftId = R.id.nav_tab_home
+            btnAddPlaylist.nextFocusRightId = R.id.btn_add_playlist
+            btnAddPlaylist.nextFocusUpId = R.id.btn_add_playlist
+        }
+
         val showRefreshMatchesTop = currentTab == TAB_MATCHES
         btnRefreshMatches.visibility = if (showRefreshMatchesTop) View.VISIBLE else View.GONE
         if (showRefreshMatchesTop) {
             val hasMatches = rvMatches.visibility == View.VISIBLE && matchesAdapter.itemCount > 0
             btnRefreshMatches.nextFocusDownId = if (hasMatches) R.id.rv_matches else R.id.btn_refresh_matches
             btnRefreshMatches.nextFocusLeftId = R.id.nav_tab_matches
+            btnRefreshMatches.nextFocusRightId = R.id.btn_refresh_matches
             btnRefreshMatches.nextFocusUpId = R.id.btn_refresh_matches
         }
+
         when (currentTab) {
             TAB_HOME -> {
+                contentTopBar.visibility = View.VISIBLE
+                setMainTitleHeight(ViewGroup.LayoutParams.WRAP_CONTENT)
                 if (homeMode == HomeMode.STALKER && stalkerController.level > 0) {
+                    contentTopBar.setPadding(0, 0, 0, dpToPx(4f))
+                    llMainTitleGroup.visibility = View.VISIBLE
+                    tvMainTitle.visibility = View.VISIBLE
+                    tvMainTitle.typeface = unboundedRegular
+                    tvMainTitle.textSize = if (!isTv && screenWidthDp < 480) 16f else 18f
                     tvMainTitle.text = stalkerController.getTopBarTitle()
                     tvBreadcrumb.text = stalkerController.getBreadcrumbLabel()
                     btnPlaylistBack.visibility = View.VISIBLE
@@ -1986,25 +2523,42 @@ class MainActivity : FragmentActivity() {
                     } else {
                         R.id.nav_tab_home
                     }
+                    btnPlaylistBack.nextFocusRightId = R.id.btn_playlist_back
+                    btnPlaylistBack.nextFocusUpId = R.id.btn_playlist_back
                     btnPlaylistBack.nextFocusDownId = R.id.rv_stalker
                 } else {
                     when (browseLevel) {
                         0 -> {
-                            tvMainTitle.text = getString(R.string.nav_home)
+                            contentTopBar.setPadding(0, 0, 0, 0)
+                            // Hide redundant "Home" tab name while keeping right-corner + placement
+                            llMainTitleGroup.visibility = View.INVISIBLE
+                            tvMainTitle.text = ""
                             btnPlaylistBack.visibility = View.GONE
                             tvBreadcrumbBadge.visibility = View.GONE
                         }
                         1 -> {
+                            contentTopBar.setPadding(0, 0, 0, dpToPx(4f))
+                            llMainTitleGroup.visibility = View.VISIBLE
+                            tvMainTitle.visibility = View.VISIBLE
+                            tvMainTitle.typeface = unboundedRegular
+                            tvMainTitle.textSize = if (!isTv && screenWidthDp < 480) 16f else 18f
                             val pName = activePlaylist?.name ?: ""
                             tvMainTitle.text = pName
                             tvBreadcrumb.text = getString(R.string.nav_home)
                             btnPlaylistBack.visibility = View.VISIBLE
                             btnPlaylistBack.nextFocusLeftId = R.id.nav_tab_home
+                            btnPlaylistBack.nextFocusRightId = R.id.btn_playlist_back
+                            btnPlaylistBack.nextFocusUpId = R.id.btn_playlist_back
                             btnPlaylistBack.nextFocusDownId = R.id.rv_categories
                             tvBreadcrumbBadge.text = "${activePlaylist?.channelCount ?: 0} CH"
                             tvBreadcrumbBadge.visibility = View.VISIBLE
                         }
                         2 -> {
+                            contentTopBar.setPadding(0, 0, 0, dpToPx(4f))
+                            llMainTitleGroup.visibility = View.VISIBLE
+                            tvMainTitle.visibility = View.VISIBLE
+                            tvMainTitle.typeface = unboundedRegular
+                            tvMainTitle.textSize = if (!isTv && screenWidthDp < 480) 16f else 18f
                             val pName = activePlaylist?.name ?: ""
                             val catName = activeCategory ?: getString(R.string.category_all)
                             tvMainTitle.text = "$pName • $catName"
@@ -2019,26 +2573,56 @@ class MainActivity : FragmentActivity() {
                             } else {
                                 R.id.nav_tab_home
                             }
+                            btnPlaylistBack.nextFocusRightId = R.id.btn_playlist_back
+                            btnPlaylistBack.nextFocusUpId = R.id.btn_playlist_back
                             btnPlaylistBack.nextFocusDownId = R.id.rv_channels
                         }
                     }
                 }
             }
             TAB_FAVORITES -> {
-                tvMainTitle.text = getString(R.string.nav_favorites)
+                contentTopBar.visibility = View.GONE
+                setMainTitleHeight(ViewGroup.LayoutParams.WRAP_CONTENT)
+                tvMainTitle.text = ""
                 btnPlaylistBack.visibility = View.GONE
                 tvBreadcrumbBadge.visibility = View.GONE
             }
             TAB_MATCHES -> {
+                val isMobilePortrait = !isTv && MobileScreenHelper.isPortrait(this, cfg)
+                val matchCardMarginPx = dpToPx(if (isMobilePortrait) 4f else 6f)
+                val refreshSquarePx = dpToPx(if (isMobilePortrait && screenWidthDp < 480) 42f else 46f)
+                contentTopBar.visibility = View.VISIBLE
+                contentTopBar.setPadding(matchCardMarginPx, 0, matchCardMarginPx, dpToPx(6f))
+                llMainTitleGroup.visibility = View.VISIBLE
+                tvMainTitle.visibility = View.VISIBLE
+                setMainTitleHeight(refreshSquarePx)
+                tvMainTitle.gravity = Gravity.CENTER_VERTICAL
+                tvMainTitle.includeFontPadding = false
                 tvMainTitle.text = getString(R.string.nav_matches)
+                tvMainTitle.typeface = russoOne
+                tvMainTitle.textSize = when {
+                    isTv -> 30f
+                    screenWidthDp < 480 -> 25f
+                    else -> 28f
+                }
                 btnPlaylistBack.visibility = View.GONE
                 tvBreadcrumbBadge.visibility = View.GONE
             }
             TAB_SETTINGS -> {
-                tvMainTitle.text = getString(R.string.nav_settings)
+                contentTopBar.visibility = View.GONE
+                setMainTitleHeight(ViewGroup.LayoutParams.WRAP_CONTENT)
+                tvMainTitle.text = ""
                 btnPlaylistBack.visibility = View.GONE
                 tvBreadcrumbBadge.visibility = View.GONE
             }
+        }
+    }
+
+    private fun setMainTitleHeight(heightPx: Int) {
+        val lp = tvMainTitle.layoutParams ?: return
+        if (lp.height != heightPx) {
+            lp.height = heightPx
+            tvMainTitle.layoutParams = lp
         }
     }
 
@@ -2058,7 +2642,6 @@ class MainActivity : FragmentActivity() {
             cachedPlaylists = null
             cachedCategoriesByPlaylist.remove(playlist.id)
             favoritesDirty = true
-            Toast.makeText(this@MainActivity, "Deleted '${playlist.name}'", Toast.LENGTH_SHORT).show()
             loadPlaylists()
         }
     }
@@ -2090,7 +2673,6 @@ class MainActivity : FragmentActivity() {
                         }
                         cachedPlaylists = null
                         favoritesDirty = true
-                        Toast.makeText(this@MainActivity, "Renamed to '$newName'", Toast.LENGTH_SHORT).show()
                         loadPlaylists()
                     }
                 }
@@ -2144,13 +2726,10 @@ class MainActivity : FragmentActivity() {
                 cachedPlaylists = null
                 cachedCategoriesByPlaylist.remove(playlist.id)
                 progressLoading.visibility = View.GONE
-                if (existingPlaylistId == null) {
-                    Toast.makeText(this@MainActivity, "Added '${playlist.name}' (${playlist.channelCount} CH)", Toast.LENGTH_SHORT).show()
-                }
                 openPlaylist(playlist)
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                Log.w("ZenTV", "URL playlist import failed: ${e.message}")
                 progressLoading.visibility = View.GONE
-                Toast.makeText(this@MainActivity, getString(R.string.error_url_download), Toast.LENGTH_LONG).show()
             }
         }
     }
@@ -2174,15 +2753,14 @@ class MainActivity : FragmentActivity() {
                 cachedPlaylists = null
                 cachedCategoriesByPlaylist.remove(playlist.id)
                 progressLoading.visibility = View.GONE
-                Toast.makeText(this@MainActivity, "Loaded '${playlist.name}' (${playlist.channelCount} CH)", Toast.LENGTH_SHORT).show()
                 if (autoOpen) {
                     openPlaylist(playlist)
                 } else {
                     loadPlaylists()
                 }
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                Log.w("ZenTV", "File playlist import failed: ${e.message}")
                 progressLoading.visibility = View.GONE
-                Toast.makeText(this@MainActivity, getString(R.string.error_file_read), Toast.LENGTH_LONG).show()
             }
         }
     }
@@ -2240,13 +2818,6 @@ class MainActivity : FragmentActivity() {
                         }
                     }
                 }
-
-                val toastMsg = if (newState) {
-                    getString(R.string.category_favorited_toast)
-                } else {
-                    getString(R.string.category_unfavorited_toast)
-                }
-                Toast.makeText(this@MainActivity, "${category.name}: $toastMsg", Toast.LENGTH_SHORT).show()
             } finally {
                 inFlightCategoryFavKeys.remove(favId)
             }
@@ -2359,12 +2930,89 @@ class MainActivity : FragmentActivity() {
         restoreChannelId: String? = null
     ) {
         updateContentTopBar()
-        if (favoritesLoaded && !favoritesDirty) {
-            val isEmpty = favoritesAdapter.itemCount == 0
-            layoutFavoritesEmpty.visibility = if (isEmpty) View.VISIBLE else View.GONE
-            rvFavorites.visibility = if (isEmpty) View.GONE else View.VISIBLE
-            if (!isEmpty) {
-                val targetPos = if (restoreChannelId != null) {
+        if (favoritesLoaded && !favoritesDirty && unfilteredFavoritesData != null) {
+            applyFavoritesFilter(
+                focusGrid = focusGrid,
+                restorePosition = restorePosition,
+                restoreChannelId = restoreChannelId
+            )
+            return
+        }
+        lifecycleScope.launch {
+            val rawData = withContext(Dispatchers.IO) {
+                val favCategories = db.getFavoriteCategories()
+                val favChannels = db.getFavorites()
+                val stkFavs = db.getStalkerFavorites()
+                val headersMap = if (stkFavs.isNotEmpty()) {
+                    db.getStalkerPortals().associate { p ->
+                        p.id to StalkerPortalClient.buildImageHeaders(p)
+                    }
+                } else {
+                    emptyMap()
+                }
+                FavoriteRawData(favCategories, favChannels, stkFavs, headersMap)
+            }
+            unfilteredFavoritesData = rawData
+            favoritesLoaded = true
+            favoritesDirty = false
+            applyFavoritesFilter(
+                focusGrid = focusGrid,
+                restorePosition = restorePosition,
+                restoreChannelId = restoreChannelId
+            )
+            val hasAnyFavorites = rawData.categories.isNotEmpty() ||
+                rawData.channels.isNotEmpty() ||
+                rawData.stalkerFavs.isNotEmpty()
+            if (hasAnyFavorites) {
+                ChannelLogoEnricher.enqueueMissingLogos(this@MainActivity, lifecycleScope) {
+                    refreshUiAfterLogoEnrichment()
+                }
+            }
+        }
+    }
+
+    private fun applyFavoritesFilter(
+        focusGrid: Boolean = true,
+        restorePosition: Int = RecyclerView.NO_POSITION,
+        restoreChannelId: String? = null
+    ) {
+        val raw = unfilteredFavoritesData ?: return
+        val query = currentSearchQuery.trim()
+        val allLabel = getString(R.string.category_all)
+
+        val items = if (query.isEmpty()) {
+            buildFavoriteItems(raw.categories, raw.channels, raw.stalkerFavs, raw.headersByPortal)
+        } else {
+            val filteredCats = SearchMatcher.filterAndRank(raw.categories, query) { cat ->
+                val title = if (cat.isAllChannels) allLabel else cat.categoryName
+                if (cat.playlistName.isNotBlank()) "$title ${cat.playlistName}" else title
+            }
+            val filteredChs = SearchMatcher.filterAndRank(raw.channels, query) { it.name }
+            val filteredStk = SearchMatcher.filterAndRank(raw.stalkerFavs, query) { it.name }
+            buildFavoriteItems(filteredCats, filteredChs, filteredStk, raw.headersByPortal)
+        }
+
+        val hasAnyUnfiltered = raw.categories.isNotEmpty() ||
+            raw.channels.isNotEmpty() ||
+            raw.stalkerFavs.isNotEmpty()
+        val isEmpty = items.isEmpty()
+
+        favoritesAdapter.submitList(items) {
+            if (isEmpty) {
+                layoutFavoritesEmpty.visibility = View.VISIBLE
+                tvFavoritesEmpty.text = if (query.isNotEmpty() && hasAnyUnfiltered) {
+                    getString(R.string.empty_search)
+                } else {
+                    "No Starred Channels"
+                }
+                rvFavorites.visibility = View.GONE
+                if (focusGrid && etSearchQuery.hasFocus()) {
+                    navTabFavorites.requestFocus()
+                }
+            } else {
+                layoutFavoritesEmpty.visibility = View.GONE
+                rvFavorites.visibility = View.VISIBLE
+                val targetPos = if (query.isEmpty() && restoreChannelId != null) {
                     val byCh = favoritesAdapter.findPositionByChannelId(restoreChannelId)
                     if (byCh != RecyclerView.NO_POSITION) {
                         byCh
@@ -2377,70 +3025,16 @@ class MainActivity : FragmentActivity() {
                             if (byStk != RecyclerView.NO_POSITION) byStk else restorePosition
                         }
                     }
-                } else {
+                } else if (query.isEmpty()) {
                     restorePosition
+                } else {
+                    RecyclerView.NO_POSITION
                 }
-                if (targetPos in 0 until favoritesAdapter.itemCount) {
+                if (targetPos in items.indices) {
                     scrollToPositionAndFocus(rvFavorites, targetPos)
                 } else if (focusGrid) {
+                    if (query.isNotEmpty()) rvFavorites.scrollToPosition(0)
                     rvFavorites.requestFocus()
-                }
-            }
-            return
-        }
-        lifecycleScope.launch {
-            val (items, isEmpty) = withContext(Dispatchers.IO) {
-                val favCategories = db.getFavoriteCategories()
-                val favChannels = db.getFavorites()
-                val stkFavs = db.getStalkerFavorites()
-                val headersMap = if (stkFavs.isNotEmpty()) {
-                    db.getStalkerPortals().associate { p ->
-                        p.id to StalkerPortalClient.buildImageHeaders(p)
-                    }
-                } else {
-                    emptyMap()
-                }
-                val built = buildFavoriteItems(favCategories, favChannels, stkFavs, headersMap)
-                built to built.isEmpty()
-            }
-            favoritesLoaded = true
-            favoritesDirty = false
-            favoritesAdapter.submitList(items) {
-                if (isEmpty) {
-                    layoutFavoritesEmpty.visibility = View.VISIBLE
-                    rvFavorites.visibility = View.GONE
-                    if (focusGrid && etSearchQuery.hasFocus()) {
-                        navTabFavorites.requestFocus()
-                    }
-                } else {
-                    layoutFavoritesEmpty.visibility = View.GONE
-                    rvFavorites.visibility = View.VISIBLE
-                    val targetPos = if (restoreChannelId != null) {
-                        val byCh = favoritesAdapter.findPositionByChannelId(restoreChannelId)
-                        if (byCh != RecyclerView.NO_POSITION) {
-                            byCh
-                        } else {
-                            val byCat = favoritesAdapter.findPositionByFavoriteCategoryId(restoreChannelId)
-                            if (byCat != RecyclerView.NO_POSITION) {
-                                byCat
-                            } else {
-                                val byStk = favoritesAdapter.findPositionByStalkerFavoriteId(restoreChannelId)
-                                if (byStk != RecyclerView.NO_POSITION) byStk else restorePosition
-                            }
-                        }
-                    } else {
-                        restorePosition
-                    }
-                    if (targetPos in items.indices) {
-                        scrollToPositionAndFocus(rvFavorites, targetPos)
-                    } else if (focusGrid) {
-                        rvFavorites.requestFocus()
-                    }
-                }
-            }
-            if (!isEmpty) {
-                ChannelLogoEnricher.enqueueMissingLogos(this@MainActivity, lifecycleScope) {
-                    refreshUiAfterLogoEnrichment()
                 }
             }
         }
@@ -2463,7 +3057,6 @@ class MainActivity : FragmentActivity() {
             }
             if (channels.isEmpty()) {
                 layoutPlaylistEmpty.visibility = View.VISIBLE
-                btnEmptyAddPlaylist.visibility = View.GONE
                 tvPlaylistEmpty.text = if (query != null) getString(R.string.empty_search) else getString(R.string.empty_channels)
                 tvPlaylistEmptySub.visibility = View.GONE
                 rvChannels.visibility = View.GONE
@@ -2503,6 +3096,7 @@ class MainActivity : FragmentActivity() {
                 return@launch
             }
 
+            resetSearchQuerySilently()
             returnToFavoritesOnBack = fromFavoritesTab
             homeMode = HomeMode.M3U
             stalkerController.resetToRoot()
@@ -2581,16 +3175,10 @@ class MainActivity : FragmentActivity() {
             }
             favoritesDirty = true
             loadFavorites(focusGrid = false)
-            Toast.makeText(
-                this@MainActivity,
-                "${fav.name}: ${getString(R.string.unfavorited_toast)}",
-                Toast.LENGTH_SHORT
-            ).show()
         }
     }
 
     private fun removeFavoriteCategoryFromTab(favCat: FavoriteCategory) {
-        val displayTitle = if (favCat.isAllChannels) getString(R.string.category_all) else favCat.categoryName
         m3uCategoryCacheJobs.remove(favCat.id)?.cancel()
         lifecycleScope.launch {
             val removedLogos = withContext(Dispatchers.IO) {
@@ -2607,11 +3195,6 @@ class MainActivity : FragmentActivity() {
             cachedCategoriesByPlaylist.remove(favCat.playlistId)
             favoritesDirty = true
             loadFavorites(focusGrid = false)
-            Toast.makeText(
-                this@MainActivity,
-                "$displayTitle: ${getString(R.string.category_unfavorited_toast)}",
-                Toast.LENGTH_SHORT
-            ).show()
         }
     }
 
@@ -2646,9 +3229,6 @@ class MainActivity : FragmentActivity() {
                     }
                 }
             }
-
-            val toastMsg = if (result.isFavorite) getString(R.string.favorited_toast) else getString(R.string.unfavorited_toast)
-            Toast.makeText(this@MainActivity, "${channel.name}: $toastMsg", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -2669,9 +3249,6 @@ class MainActivity : FragmentActivity() {
             }
             favoritesDirty = true
             loadFavorites(focusGrid = false)
-
-            val toastMsg = if (result.isFavorite) getString(R.string.favorited_toast) else getString(R.string.unfavorited_toast)
-            Toast.makeText(this@MainActivity, "${channel.name}: $toastMsg", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -2682,51 +3259,27 @@ class MainActivity : FragmentActivity() {
         focusGrid: Boolean = true,
         restorePosition: Int = RecyclerView.NO_POSITION
     ) {
-        updateContentTopBar()
+        if (tvMainTitle.text != getString(R.string.nav_matches) || btnRefreshMatches.visibility != View.VISIBLE) {
+            updateContentTopBar()
+        }
         cancelMatchesWork()
-        progressLoading.visibility = View.VISIBLE
+        progressLoading.visibility = View.GONE
 
         matchesLoadJob = lifecycleScope.launch {
             try {
                 val result = MatchRepository.fetchTodayMatches()
                 if (currentTab != TAB_MATCHES || isFinishing || isDestroyed) return@launch
-                progressLoading.visibility = View.GONE
 
                 result.onSuccess { list ->
-                    if (list.isEmpty()) {
-                        tvMatchesEmpty.text = getString(R.string.match_empty)
-                        layoutMatchesEmpty.visibility = View.VISIBLE
-                        rvMatches.visibility = View.GONE
-                        matchesAdapter.submitMatches(emptyList()) {
-                            if (currentTab == TAB_MATCHES) updateContentTopBar()
-                        }
-                    } else {
-                        layoutMatchesEmpty.visibility = View.GONE
-                        rvMatches.visibility = View.VISIBLE
-                        matchesAdapter.submitMatches(list) {
-                            if (currentTab == TAB_MATCHES && !isFinishing && !isDestroyed && rvMatches.isAttachedToWindow) {
-                                updateContentTopBar()
-                                if (restorePosition in list.indices) {
-                                    scrollToPositionAndFocus(rvMatches, restorePosition)
-                                } else if (focusGrid) {
-                                    rvMatches.scrollToPosition(0)
-                                    rvMatches.requestFocus()
-                                }
-                            }
-                        }
-                    }
-                }.onFailure {
+                    unfilteredMatches = list
+                    applyMatchesFilter(focusGrid = focusGrid, restorePosition = restorePosition)
+                }.onFailure { err ->
+                    Log.w("ZenTV", "Failed loading today matches: ${err.message}")
                     if (matchesAdapter.itemCount == 0) {
                         tvMatchesEmpty.text = getString(R.string.match_error_load)
                         layoutMatchesEmpty.visibility = View.VISIBLE
                         rvMatches.visibility = View.GONE
                         updateContentTopBar()
-                    } else {
-                        Toast.makeText(
-                            this@MainActivity,
-                            getString(R.string.match_error_load),
-                            Toast.LENGTH_SHORT
-                        ).show()
                     }
                 }
             } catch (ce: CancellationException) {
@@ -2734,6 +3287,51 @@ class MainActivity : FragmentActivity() {
             } finally {
                 if (currentTab == TAB_MATCHES) {
                     progressLoading.visibility = View.GONE
+                }
+            }
+        }
+    }
+
+    private fun applyMatchesFilter(
+        focusGrid: Boolean = false,
+        restorePosition: Int = RecyclerView.NO_POSITION
+    ) {
+        if (currentTab != TAB_MATCHES) return
+        val query = currentSearchQuery.trim()
+        val visible = if (query.isEmpty()) {
+            unfilteredMatches
+        } else {
+            SearchMatcher.filterAndRank(unfilteredMatches, query) { match ->
+                "${match.homeName} ${match.awayName}"
+            }
+        }
+        if (visible.isEmpty()) {
+            tvMatchesEmpty.text = if (query.isNotEmpty() && unfilteredMatches.isNotEmpty()) {
+                getString(R.string.empty_search)
+            } else {
+                getString(R.string.match_empty)
+            }
+            layoutMatchesEmpty.visibility = View.VISIBLE
+            rvMatches.visibility = View.GONE
+            matchesAdapter.submitMatches(emptyList()) {
+                if (currentTab == TAB_MATCHES) updateContentTopBar()
+            }
+        } else {
+            layoutMatchesEmpty.visibility = View.GONE
+            rvMatches.visibility = View.VISIBLE
+            matchesAdapter.submitMatches(visible) {
+                if (currentTab == TAB_MATCHES && !isFinishing && !isDestroyed && rvMatches.isAttachedToWindow) {
+                    val firstBind = btnRefreshMatches.nextFocusDownId != R.id.rv_matches
+                    if (firstBind) {
+                        updateContentTopBar()
+                    }
+                    val targetPos = if (query.isEmpty()) restorePosition else RecyclerView.NO_POSITION
+                    if (targetPos in visible.indices) {
+                        scrollToPositionAndFocus(rvMatches, targetPos)
+                    } else if (focusGrid) {
+                        rvMatches.scrollToPosition(0)
+                        rvMatches.requestFocus()
+                    }
                 }
             }
         }
@@ -2759,10 +3357,10 @@ class MainActivity : FragmentActivity() {
                 externalMatchId = match.externalMatchId,
                 title = title
             )
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w("ZenTV", "Match launch failed: ${e.message}")
             awaitingPlayerReturn = false
             navPrefs.edit().putBoolean(KEY_AWAITING_PLAYER_RETURN, false).apply()
-            Toast.makeText(this, R.string.error_playback, Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -2781,7 +3379,8 @@ class MainActivity : FragmentActivity() {
             liveM3u8Enabled = settingsManager.isLiveM3u8Enabled(),
             liveFrameMotionMode = settingsManager.getLiveFrameMotionMode(),
             starterTab = settingsManager.getStarterTab(),
-            geminiApiKey = settingsManager.getGeminiApiKey()
+            geminiApiKey = settingsManager.getGeminiApiKey(),
+            query = currentSearchQuery
         )
         if (focusGrid) {
             rvPlayers.requestFocus()
@@ -2789,36 +3388,18 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun showStarterTabPickerDialog() {
-        val entries = StarterTab.entries
-        val labels = entries.map { it.getDisplayName(this) }.toTypedArray()
-        val currentIdx = entries.indexOf(settingsManager.getStarterTab()).coerceAtLeast(0)
-        val dialog = AlertDialog.Builder(this, R.style.Theme_ZenTV_Dialog)
-            .setTitle(getString(R.string.starter_tab_dialog_title))
-            .setSingleChoiceItems(labels, currentIdx) { dlg, which ->
-                val chosen = entries[which]
+        StarterTabPickerDialog(
+            context = this,
+            currentTab = settingsManager.getStarterTab(),
+            onTabSelected = { chosen ->
                 settingsManager.setStarterTab(chosen)
                 playerAdapter.updateStarterTab(chosen)
-                Toast.makeText(
-                    this,
-                    "Starter tab set to ${chosen.getDisplayName(this)}",
-                    Toast.LENGTH_SHORT
-                ).show()
-                dlg.dismiss()
+                rvPlayers.requestFocus()
+            },
+            onCancelled = {
                 rvPlayers.requestFocus()
             }
-            .setNegativeButton(getString(R.string.gemini_btn_cancel)) { dlg, _ ->
-                dlg.dismiss()
-                rvPlayers.requestFocus()
-            }
-            .create()
-        dialog.show()
-        dialog.window?.let { window ->
-            window.setBackgroundDrawableResource(R.drawable.bg_dialog)
-            MobileScreenHelper.applyImmersiveFullscreen(window, this)
-            val dm = resources.displayMetrics
-            val targetWidth = minOf((440 * dm.density).toInt(), (dm.widthPixels * 0.90f).toInt())
-            window.setLayout(targetWidth, ViewGroup.LayoutParams.WRAP_CONTENT)
-        }
+        ).show()
     }
 
     // ==========================================
@@ -2832,7 +3413,7 @@ class MainActivity : FragmentActivity() {
             streamTitle = channel.name
         )
         if (intent == null) {
-            Toast.makeText(this, R.string.error_playback, Toast.LENGTH_LONG).show()
+            Log.w("ZenTV", "No player intent available for channel ${channel.name}")
             return
         }
 
@@ -2844,10 +3425,10 @@ class MainActivity : FragmentActivity() {
 
         try {
             startActivity(intent)
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w("ZenTV", "Could not open channel stream ${channel.name}: ${e.message}")
             awaitingPlayerReturn = false
             navPrefs.edit().putBoolean(KEY_AWAITING_PLAYER_RETURN, false).apply()
-            Toast.makeText(this, "Could not open stream: ${channel.name}", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -2870,7 +3451,7 @@ class MainActivity : FragmentActivity() {
             subtitleUrl = subtitleUrl
         )
         if (intent == null) {
-            Toast.makeText(this, R.string.error_playback, Toast.LENGTH_LONG).show()
+            Log.w("ZenTV", "No player intent available for stream $title")
             return
         }
 
@@ -2886,10 +3467,10 @@ class MainActivity : FragmentActivity() {
 
         try {
             startActivity(intent)
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w("ZenTV", "Could not open stream $title: ${e.message}")
             awaitingPlayerReturn = false
             navPrefs.edit().putBoolean(KEY_AWAITING_PLAYER_RETURN, false).apply()
-            Toast.makeText(this, "Could not open stream: $title", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -3100,7 +3681,8 @@ class MainActivity : FragmentActivity() {
                 openPlaylist(
                     playlist = playlist,
                     restoreCategoryPos = lastSelectedCategoryPos,
-                    restoreCategoryName = lastSelectedCategoryName
+                    restoreCategoryName = lastSelectedCategoryName,
+                    preserveSearch = savedSearch.isNotEmpty()
                 )
             } else {
                 browseLevel = 2

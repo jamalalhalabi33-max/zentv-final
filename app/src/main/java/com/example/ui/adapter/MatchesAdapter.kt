@@ -14,6 +14,7 @@ import androidx.recyclerview.widget.ListAdapter
 import androidx.recyclerview.widget.RecyclerView
 import com.example.R
 import com.example.data.image.TvImageLoader
+import com.example.data.matches.MatchHtmlParser
 import com.example.data.matches.MatchStatus
 import com.example.data.matches.SportMatch
 import com.example.ui.util.FocusUtils
@@ -21,16 +22,18 @@ import com.example.ui.util.MobileScreenHelper
 
 /**
  * Lightweight 2-column grid adapter for Today's Matches:
- * - Displays vertically centered team crest logos with zero team names.
+ * - Displays vertically centered team crest logos with symmetric proportions across mobile & TV.
  * - Live matches: subtle crimson red tint + bold "VS" (clickable).
- * - Ended matches: muted dark gray tint + big final score (not clickable).
- * - Upcoming matches: subtle warm yellow-gold tint + kickoff time (not clickable).
+ * - Ended matches: muted dark gray tint + final score (not clickable).
+ * - Upcoming matches: subtle warm yellow-gold tint + 24-hour kickoff time (not clickable).
  */
 class MatchesAdapter(
     private val onMatchClick: (SportMatch, Int) -> Unit
 ) : ListAdapter<SportMatch, MatchesAdapter.MatchViewHolder>(MatchDiffCallback) {
 
     private var lastLiveStates: Map<String, Boolean> = emptyMap()
+
+    private enum class LayoutTier { MOBILE_PORTRAIT, MOBILE_SHORT_LANDSCAPE, STANDARD }
 
     init {
         setHasStableIds(true)
@@ -90,7 +93,7 @@ class MatchesAdapter(
         private val colorEndedScore = ContextCompat.getColor(itemView.context, R.color.zen_match_ended_score)
 
         private var boundMatch: SportMatch? = null
-        private var lastAppliedMobilePortrait: Boolean? = null
+        private var lastAppliedTier: LayoutTier? = null
 
         private val liveClickListener = View.OnClickListener {
             val pos = bindingAdapterPosition
@@ -107,35 +110,49 @@ class MatchesAdapter(
 
         private fun dp(v: Float): Int = (v * itemView.resources.displayMetrics.density).toInt()
 
-        private fun applyResponsiveProportions(isMobilePortrait: Boolean) {
-            if (lastAppliedMobilePortrait == isMobilePortrait) return
-            lastAppliedMobilePortrait = isMobilePortrait
+        private fun applyResponsiveProportions(tier: LayoutTier) {
+            if (lastAppliedTier == tier) return
+            lastAppliedTier = tier
 
             val lpCard = itemView.layoutParams as? ViewGroup.MarginLayoutParams
             val lpHome = ivHomeLogo.layoutParams
             val lpAway = ivAwayLogo.layoutParams
             val lpCenter = centerCol.layoutParams as? ViewGroup.MarginLayoutParams
 
-            if (isMobilePortrait) {
-                itemView.minimumHeight = dp(104f)
-                itemView.setPadding(dp(8f), dp(10f), dp(8f), dp(10f))
-                lpCard?.setMargins(dp(4f), dp(4f), dp(4f), dp(4f))
-                val logoH = dp(58f)
-                lpHome.height = logoH
-                lpAway.height = logoH
-                centerCol.minimumWidth = dp(44f)
-                lpCenter?.marginStart = dp(4f)
-                lpCenter?.marginEnd = dp(4f)
-            } else {
-                itemView.minimumHeight = dp(132f)
-                itemView.setPadding(dp(12f), dp(14f), dp(12f), dp(14f))
-                lpCard?.setMargins(dp(6f), dp(6f), dp(6f), dp(6f))
-                val logoH = dp(80f)
-                lpHome.height = logoH
-                lpAway.height = logoH
-                centerCol.minimumWidth = dp(56f)
-                lpCenter?.marginStart = dp(6f)
-                lpCenter?.marginEnd = dp(6f)
+            when (tier) {
+                LayoutTier.MOBILE_PORTRAIT -> {
+                    itemView.minimumHeight = dp(88f)
+                    itemView.setPadding(dp(8f), dp(10f), dp(8f), dp(10f))
+                    lpCard?.setMargins(dp(4f), dp(4f), dp(4f), dp(4f))
+                    val logoH = dp(46f)
+                    lpHome.height = logoH
+                    lpAway.height = logoH
+                    lpCenter?.width = dp(54f)
+                    lpCenter?.marginStart = dp(4f)
+                    lpCenter?.marginEnd = dp(4f)
+                }
+                LayoutTier.MOBILE_SHORT_LANDSCAPE -> {
+                    itemView.minimumHeight = dp(104f)
+                    itemView.setPadding(dp(10f), dp(12f), dp(10f), dp(12f))
+                    lpCard?.setMargins(dp(6f), dp(6f), dp(6f), dp(6f))
+                    val logoH = dp(58f)
+                    lpHome.height = logoH
+                    lpAway.height = logoH
+                    lpCenter?.width = dp(68f)
+                    lpCenter?.marginStart = dp(6f)
+                    lpCenter?.marginEnd = dp(6f)
+                }
+                LayoutTier.STANDARD -> {
+                    itemView.minimumHeight = dp(128f)
+                    itemView.setPadding(dp(12f), dp(14f), dp(12f), dp(14f))
+                    lpCard?.setMargins(dp(6f), dp(6f), dp(6f), dp(6f))
+                    val logoH = dp(76f)
+                    lpHome.height = logoH
+                    lpAway.height = logoH
+                    lpCenter?.width = dp(82f)
+                    lpCenter?.marginStart = dp(6f)
+                    lpCenter?.marginEnd = dp(6f)
+                }
             }
             if (lpCard != null) itemView.layoutParams = lpCard
             ivHomeLogo.layoutParams = lpHome
@@ -146,9 +163,15 @@ class MatchesAdapter(
         fun bind(match: SportMatch, nowMs: Long) {
             boundMatch = match
             val ctx = itemView.context
-            val isMobilePortrait = !MobileScreenHelper.isTelevisionDevice(ctx) &&
-                MobileScreenHelper.isPortrait(ctx)
-            applyResponsiveProportions(isMobilePortrait)
+            val isTv = MobileScreenHelper.isTelevisionDevice(ctx)
+            val isMobilePortrait = !isTv && MobileScreenHelper.isPortrait(ctx)
+            val isCompact = !isTv && (isMobilePortrait || MobileScreenHelper.isShortLandscape(ctx))
+            val tier = when {
+                isMobilePortrait -> LayoutTier.MOBILE_PORTRAIT
+                !isTv && MobileScreenHelper.isShortLandscape(ctx) -> LayoutTier.MOBILE_SHORT_LANDSCAPE
+                else -> LayoutTier.STANDARD
+            }
+            applyResponsiveProportions(tier)
 
             ivHomeLogo.contentDescription = match.homeName.ifBlank { "Home team" }
             ivAwayLogo.contentDescription = match.awayName.ifBlank { "Away team" }
@@ -169,7 +192,7 @@ class MatchesAdapter(
                     ivAwayLogo.alpha = 1.0f
 
                     tvCenterMain.text = ctx.getString(R.string.match_vs)
-                    tvCenterMain.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isMobilePortrait) 17f else 21f)
+                    tvCenterMain.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isCompact) 15.5f else 20f)
                     tvCenterMain.setTextColor(colorPrimary)
                     tvCenterMain.alpha = 1.0f
                     tvCenterSub.alpha = 1.0f
@@ -187,17 +210,17 @@ class MatchesAdapter(
                     val finalScore = match.getFinalScoreText()
                     if (finalScore.isNotEmpty()) {
                         tvCenterMain.text = finalScore
-                        tvCenterMain.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isMobilePortrait) 18f else 22f)
+                        tvCenterMain.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isCompact) 15.5f else 19.5f)
                         tvCenterMain.setTextColor(colorEndedScore)
                         tvCenterMain.alpha = 0.88f
                         tvCenterSub.text = ctx.getString(R.string.match_ft)
-                        tvCenterSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isMobilePortrait) 10f else 11f)
+                        tvCenterSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isCompact) 9.5f else 11f)
                         tvCenterSub.setTextColor(colorMuted)
                         tvCenterSub.alpha = 0.58f
                         tvCenterSub.visibility = View.VISIBLE
                     } else {
                         tvCenterMain.text = ctx.getString(R.string.match_ft)
-                        tvCenterMain.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isMobilePortrait) 15f else 18f)
+                        tvCenterMain.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isCompact) 14f else 17f)
                         tvCenterMain.setTextColor(colorMuted)
                         tvCenterMain.alpha = 0.68f
                         tvCenterSub.alpha = 0.58f
@@ -213,12 +236,15 @@ class MatchesAdapter(
                     ivHomeLogo.alpha = 1.0f
                     ivAwayLogo.alpha = 1.0f
 
+                    val rawKickoff = match.localTimeText.ifBlank { match.rawTimeText }
+                    val formattedKickoff = MatchHtmlParser.formatRawTime24Hour(rawKickoff).ifBlank { "TBD" }
+
                     tvCenterMain.text = ctx.getString(R.string.match_vs)
-                    tvCenterMain.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isMobilePortrait) 12.5f else 14f)
+                    tvCenterMain.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isCompact) 11f else 13.5f)
                     tvCenterMain.setTextColor(colorGold)
                     tvCenterMain.alpha = 1.0f
-                    tvCenterSub.text = match.localTimeText.ifBlank { match.rawTimeText.ifBlank { "TBD" } }
-                    tvCenterSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isMobilePortrait) 14f else 16.5f)
+                    tvCenterSub.text = formattedKickoff
+                    tvCenterSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isCompact) 13.5f else 16f)
                     tvCenterSub.setTextColor(colorPrimary)
                     tvCenterSub.alpha = 1.0f
                     tvCenterSub.visibility = View.VISIBLE

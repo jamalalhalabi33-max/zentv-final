@@ -1,5 +1,6 @@
 package com.example.ui.adapter
 
+import android.content.Context
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -10,6 +11,7 @@ import androidx.core.content.ContextCompat
 import androidx.recyclerview.widget.RecyclerView
 import com.example.R
 import com.example.data.model.VideoPlayerApp
+import com.example.data.search.SearchMatcher
 import com.example.data.settings.LiveFrameMotionMode
 import com.example.data.settings.StarterTab
 import com.example.ui.util.FocusUtils
@@ -33,11 +35,14 @@ class PlayerAdapter(
 ) : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
 
     private val items = mutableListOf<PlayerListRow>()
+    private var rawPlayers: List<VideoPlayerApp> = emptyList()
     private var selectedPackage: String? = null
     private var liveM3u8Enabled: Boolean = false
     private var motionMode: LiveFrameMotionMode = LiveFrameMotionMode.OFF
     private var starterTab: StarterTab = StarterTab.FAVORITES
     private var geminiApiKey: String = ""
+    private var searchQuery: String = ""
+    private var boundContext: Context? = null
 
     companion object {
         private const val VIEW_TYPE_PLAYER = 0
@@ -49,43 +54,102 @@ class PlayerAdapter(
         private const val VIEW_TYPE_HEADER = 6
     }
 
+    fun isRowFocusable(position: Int): Boolean {
+        return position in items.indices && items[position] !is PlayerListRow.SectionHeader
+    }
+
     fun submitData(
         newList: List<VideoPlayerApp>,
         currentPrefPackage: String?,
         liveM3u8Enabled: Boolean = false,
         liveFrameMotionMode: LiveFrameMotionMode = LiveFrameMotionMode.OFF,
         starterTab: StarterTab = StarterTab.FAVORITES,
-        geminiApiKey: String = ""
+        geminiApiKey: String = "",
+        query: String = searchQuery
     ) {
-        items.clear()
-        if (newList.isNotEmpty()) {
-            items.add(PlayerListRow.SectionHeader(R.string.settings_section_playback))
-            for (app in newList) {
-                items.add(PlayerListRow.PlayerOption(app))
-            }
-        }
-        items.add(PlayerListRow.SectionHeader(R.string.settings_section_motion))
-        items.add(PlayerListRow.LiveM3u8Setting(liveM3u8Enabled))
-        items.add(
-            PlayerListRow.FrameBlendingSetting(
-                liveFrameMotionMode == LiveFrameMotionMode.FRAME_BLENDING
-            )
-        )
-        items.add(
-            PlayerListRow.FrameInterpolationSetting(
-                liveFrameMotionMode == LiveFrameMotionMode.FRAME_INTERPOLATION_60FPS
-            )
-        )
-        items.add(PlayerListRow.SectionHeader(R.string.settings_section_general))
-        items.add(PlayerListRow.StarterTabSetting(starterTab))
-        items.add(PlayerListRow.GeminiApiKeySetting(geminiApiKey))
-
-        selectedPackage = currentPrefPackage
+        this.rawPlayers = newList
+        this.selectedPackage = currentPrefPackage
         this.liveM3u8Enabled = liveM3u8Enabled
         this.motionMode = liveFrameMotionMode
         this.starterTab = starterTab
         this.geminiApiKey = geminiApiKey
+        this.searchQuery = query.trim()
+        rebuildVisibleItems(boundContext)
         notifyDataSetChanged()
+    }
+
+    fun applyFilter(context: Context, query: String): Int {
+        boundContext = context.applicationContext
+        val clean = query.trim()
+        if (clean == searchQuery && items.isNotEmpty()) return items.size
+        searchQuery = clean
+        rebuildVisibleItems(context)
+        notifyDataSetChanged()
+        return items.size
+    }
+
+    private fun rebuildVisibleItems(context: Context?) {
+        items.clear()
+        val prepared = if (context != null) SearchMatcher.prepare(searchQuery) else null
+
+        val matchingPlayers = if (prepared == null) {
+            rawPlayers
+        } else {
+            SearchMatcher.filterAndRank(rawPlayers, searchQuery) { it.label }
+        }
+        if (matchingPlayers.isNotEmpty()) {
+            items.add(PlayerListRow.SectionHeader(R.string.settings_section_playback))
+            for (app in matchingPlayers) {
+                items.add(PlayerListRow.PlayerOption(app))
+            }
+        }
+
+        val motionRows = ArrayList<PlayerListRow>(3)
+        if (prepared == null || context == null ||
+            prepared.matches(context.getString(R.string.setting_live_m3u8_title))
+        ) {
+            motionRows.add(PlayerListRow.LiveM3u8Setting(liveM3u8Enabled))
+        }
+        if (prepared == null || context == null ||
+            prepared.matches(context.getString(R.string.setting_frame_blending_title))
+        ) {
+            motionRows.add(
+                PlayerListRow.FrameBlendingSetting(
+                    motionMode == LiveFrameMotionMode.FRAME_BLENDING
+                )
+            )
+        }
+        if (prepared == null || context == null ||
+            prepared.matches(context.getString(R.string.setting_frame_interpolation_title))
+        ) {
+            motionRows.add(
+                PlayerListRow.FrameInterpolationSetting(
+                    motionMode == LiveFrameMotionMode.FRAME_INTERPOLATION_60FPS
+                )
+            )
+        }
+        if (motionRows.isNotEmpty()) {
+            items.add(PlayerListRow.SectionHeader(R.string.settings_section_motion))
+            items.addAll(motionRows)
+        }
+
+        val generalRows = ArrayList<PlayerListRow>(2)
+        if (prepared == null || context == null ||
+            prepared.matches(
+                "${context.getString(R.string.setting_starter_tab_title)} ${starterTab.getDisplayName(context)}"
+            )
+        ) {
+            generalRows.add(PlayerListRow.StarterTabSetting(starterTab))
+        }
+        if (prepared == null || context == null ||
+            prepared.matches(context.getString(R.string.setting_gemini_title))
+        ) {
+            generalRows.add(PlayerListRow.GeminiApiKeySetting(geminiApiKey))
+        }
+        if (generalRows.isNotEmpty()) {
+            items.add(PlayerListRow.SectionHeader(R.string.settings_section_general))
+            items.addAll(generalRows)
+        }
     }
 
     fun updateStarterTab(newTab: StarterTab) {
@@ -143,6 +207,7 @@ class PlayerAdapter(
     }
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder {
+        boundContext = parent.context.applicationContext
         val inflater = LayoutInflater.from(parent.context)
         if (viewType == VIEW_TYPE_HEADER) {
             val headerView = inflater.inflate(R.layout.item_settings_header, parent, false)

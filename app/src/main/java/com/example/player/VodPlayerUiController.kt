@@ -11,7 +11,6 @@ import android.view.ViewGroup
 import android.widget.ImageButton
 import android.widget.ProgressBar
 import android.widget.TextView
-import android.widget.Toast
 import androidx.annotation.OptIn
 import androidx.appcompat.app.AlertDialog
 import androidx.lifecycle.LifecycleCoroutineScope
@@ -481,7 +480,7 @@ class VodPlayerUiController(
         val currentEngine = engine ?: return
         val tracks = currentEngine.getAudioTracks()
         if (tracks.isEmpty()) {
-            Toast.makeText(activity, "No audio tracks detected yet", Toast.LENGTH_SHORT).show()
+            showErrorDialog("No audio tracks detected yet")
             return
         }
 
@@ -500,7 +499,6 @@ class VodPlayerUiController(
             val picked = tracks[which]
             currentEngine.selectAudioTrack(picked)
             refreshTrackLabels()
-            Toast.makeText(activity, "Audio: ${picked.displayTitle}", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -556,7 +554,6 @@ class VodPlayerUiController(
         ) { which ->
             if (which >= languages.size) {
                 disableLiveTranslation()
-                Toast.makeText(activity, "Subtitle translation turned off", Toast.LENGTH_SHORT).show()
             } else {
                 startLiveTranslation(languages[which])
             }
@@ -575,7 +572,7 @@ class VodPlayerUiController(
             } else {
                 "No embedded or external text subtitles found on this video"
             }
-            Toast.makeText(activity, msg, Toast.LENGTH_LONG).show()
+            showErrorDialog(msg)
             return
         }
 

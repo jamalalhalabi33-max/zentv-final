@@ -22,7 +22,6 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.FrameLayout
-import android.widget.Toast
 import androidx.annotation.OptIn
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
@@ -150,7 +149,7 @@ class PlayerActivity : AppCompatActivity() {
                         } else if (isVodPlayback) {
                             vodUiController?.showErrorDialog(msg) ?: showStandaloneDismissDialog(msg)
                         } else {
-                            Toast.makeText(this, "Player error: $msg", Toast.LENGTH_SHORT).show()
+                            showStandaloneDismissDialog(msg)
                         }
                     }
                 }
@@ -188,7 +187,7 @@ class PlayerActivity : AppCompatActivity() {
                 .ifBlank { targetIntent?.dataString.orEmpty() }
             val extId = targetIntent?.getStringExtra(EXTRA_MATCH_EXTERNAL_ID)?.trim().orEmpty()
             if (watchUrl.isBlank()) {
-                Toast.makeText(this, "Invalid match URL", Toast.LENGTH_SHORT).show()
+                Log.e(tag, "Invalid match URL")
                 finish()
                 return
             }
@@ -206,7 +205,6 @@ class PlayerActivity : AppCompatActivity() {
 
         if (streamUri == null) {
             Log.e(tag, "No playable stream URI found in intent: $targetIntent")
-            Toast.makeText(this, "No valid stream URL detected", Toast.LENGTH_SHORT).show()
             finish()
             return
         }
@@ -794,7 +792,7 @@ class PlayerActivity : AppCompatActivity() {
             engine.playStream(mediaItem)
         } catch (t: Throwable) {
             Log.e(tag, "Live TV playback error caught safely: ${t.message}", t)
-            Toast.makeText(this, "Player error: ${t.message}", Toast.LENGTH_SHORT).show()
+            showStandaloneDismissDialog(t.localizedMessage ?: getString(R.string.vod_error_playback))
         }
     }
 

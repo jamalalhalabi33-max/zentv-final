@@ -176,8 +176,19 @@ object MatchHtmlParser {
 
     private val localTimeFormatter = object : ThreadLocal<SimpleDateFormat>() {
         override fun initialValue(): SimpleDateFormat {
-            return SimpleDateFormat("hh:mm a", Locale.US).apply {
+            return SimpleDateFormat("HH:mm", Locale.US).apply {
                 timeZone = TimeZone.getDefault()
+            }
+        }
+    }
+
+    private val raw12HourFormatters = object : ThreadLocal<List<SimpleDateFormat>>() {
+        override fun initialValue(): List<SimpleDateFormat> {
+            return listOf("h:mm a", "hh:mm a", "h:mma", "hh:mma", "H:mm").map { pattern ->
+                SimpleDateFormat(pattern, Locale.US).apply {
+                    isLenient = false
+                    timeZone = TimeZone.getDefault()
+                }
             }
         }
     }
@@ -274,7 +285,7 @@ object MatchHtmlParser {
         val localTime = if (startEpochMs > 0L) {
             formatLocalTime(startEpochMs)
         } else {
-            rawTimeText.ifBlank { "TBD" }
+            formatRawTime24Hour(rawTimeText).ifBlank { "TBD" }
         }
 
         return SportMatch(
@@ -343,6 +354,21 @@ object MatchHtmlParser {
         } catch (_: Exception) {
             ""
         }
+    }
+
+    internal fun formatRawTime24Hour(raw: String): String {
+        val clean = raw.trim().replace(WHITESPACE_REGEX, " ")
+        if (clean.isEmpty()) return ""
+        val fmts = raw12HourFormatters.get() ?: return clean
+        val outFmt = localTimeFormatter.get() ?: return clean
+        for (fmt in fmts) {
+            try {
+                val parsed = fmt.parse(clean)
+                if (parsed != null) return outFmt.format(parsed)
+            } catch (_: Exception) {
+            }
+        }
+        return clean
     }
 
     private fun cleanHtmlText(raw: String): String {

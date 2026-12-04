@@ -7,6 +7,7 @@ import android.database.sqlite.SQLiteOpenHelper
 import com.example.data.model.CategorySummary
 import com.example.data.model.Channel
 import com.example.data.parser.M3uParser
+import com.example.data.search.SearchMatcher
 import java.io.File
 import java.io.InputStream
 
@@ -78,6 +79,9 @@ class PlaylistCacheHelper(context: Context) : SQLiteOpenHelper(
 
         private fun getCacheDbPath(context: Context): String = getCacheDbFile(context).absolutePath
     }
+
+    private val searchCacheLock = Any()
+    private val searchSortOrderCache = LinkedHashMap<String, LongArray>(16, 0.75f, true)
 
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
@@ -348,6 +352,9 @@ class PlaylistCacheHelper(context: Context) : SQLiteOpenHelper(
     }
 
     private fun clearPlaylistDataLocked(db: SQLiteDatabase, playlistId: String) {
+        synchronized(searchCacheLock) {
+            searchSortOrderCache.clear()
+        }
         db.execSQL(
             "DELETE FROM $TABLE_CHANNELS_FTS WHERE docid IN (SELECT rowid FROM $TABLE_CHANNELS WHERE $COL_C_PLAYLIST_ID = ?)",
             arrayOf(playlistId)
@@ -509,6 +516,132 @@ class PlaylistCacheHelper(context: Context) : SQLiteOpenHelper(
         return list
     }
 
+    private fun getMatchingSortOrders(
+        db: SQLiteDatabase,
+        playlistId: String,
+        category: String?,
+        prepared: SearchMatcher.PreparedQuery
+    ): LongArray {
+        val cacheKey = "$playlistId|${category.orEmpty()}|${prepared.normQuery}"
+        synchronized(searchCacheLock) {
+            searchSortOrderCache[cacheKey]?.let { return it }
+        }
+
+        val selection = if (!category.isNullOrEmpty()) {
+            "$COL_C_PLAYLIST_ID = ? AND $COL_C_GROUP_TITLE = ?"
+        } else {
+            "$COL_C_PLAYLIST_ID = ?"
+        }
+        val args = if (!category.isNullOrEmpty()) {
+            arrayOf(playlistId, category)
+        } else {
+            arrayOf(playlistId)
+        }
+
+        var buffer = LongArray(64)
+        var count = 0
+        val cursor = db.query(
+            TABLE_CHANNELS,
+            arrayOf(COL_C_CHANNEL_NUMBER, COL_C_NAME),
+            selection,
+            args,
+            null,
+            null,
+            "$COL_C_CHANNEL_NUMBER ASC"
+        )
+        cursor.use { c ->
+            while (c.moveToNext()) {
+                val order = c.getLong(0)
+                val name = c.getString(1)
+                if (prepared.score(name) > 0) {
+                    if (count == buffer.size) {
+                        buffer = buffer.copyOf(buffer.size * 2)
+                    }
+                    buffer[count++] = order
+                }
+            }
+        }
+
+        val result = if (count == buffer.size) buffer else buffer.copyOf(count)
+        synchronized(searchCacheLock) {
+            if (searchSortOrderCache.size >= 16) {
+                val oldestKey = searchSortOrderCache.entries.iterator().next().key
+                searchSortOrderCache.remove(oldestKey)
+            }
+            searchSortOrderCache[cacheKey] = result
+        }
+        return result
+    }
+
+    private fun lowerBound(arr: LongArray, target: Long): Int {
+        var lo = 0
+        var hi = arr.size
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            if (arr[mid] < target) lo = mid + 1 else hi = mid
+        }
+        return lo
+    }
+
+    private fun upperBound(arr: LongArray, target: Long): Int {
+        var lo = 0
+        var hi = arr.size
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            if (arr[mid] <= target) lo = mid + 1 else hi = mid
+        }
+        return lo
+    }
+
+    private fun fetchChannelsBySortOrders(
+        db: SQLiteDatabase,
+        playlistId: String,
+        category: String?,
+        sortOrders: LongArray,
+        startIndex: Int,
+        endExclusive: Int
+    ): List<Channel> {
+        if (startIndex >= endExclusive || startIndex < 0 || endExclusive > sortOrders.size) {
+            return emptyList()
+        }
+        val list = ArrayList<Channel>(endExclusive - startIndex)
+        val hasCat = !category.isNullOrEmpty()
+        var idx = startIndex
+        while (idx < endExclusive) {
+            val chunkEnd = minOf(idx + 400, endExclusive)
+            val chunkLen = chunkEnd - idx
+            val placeholders = StringBuilder(chunkLen * 2)
+            val args = ArrayList<String>(chunkLen + if (hasCat) 2 else 1)
+            args.add(playlistId)
+            if (hasCat) args.add(category!!)
+
+            val sql = StringBuilder("$COL_C_PLAYLIST_ID = ?")
+            if (hasCat) sql.append(" AND $COL_C_GROUP_TITLE = ?")
+            sql.append(" AND $COL_C_CHANNEL_NUMBER IN (")
+            for (k in idx until chunkEnd) {
+                if (k > idx) placeholders.append(',')
+                placeholders.append('?')
+                args.add(sortOrders[k].toString())
+            }
+            sql.append(placeholders).append(')')
+
+            val cursor = db.query(
+                TABLE_CHANNELS,
+                CHANNEL_BROWSE_COLUMNS,
+                sql.toString(),
+                args.toTypedArray(),
+                null,
+                null,
+                "$COL_C_CHANNEL_NUMBER ASC"
+            )
+            cursor.use { c ->
+                readChannelsFromCursor(c, list, includeLogos = false)
+            }
+            idx = chunkEnd
+        }
+        return list
+    }
+
     private fun buildFilterClause(
         playlistId: String,
         category: String?,
@@ -541,7 +674,11 @@ class PlaylistCacheHelper(context: Context) : SQLiteOpenHelper(
         searchQuery: String? = null
     ): Int {
         val db = readableDatabase
-        val (selection, args) = buildFilterClause(playlistId, category, searchQuery)
+        val prepared = SearchMatcher.prepare(searchQuery)
+        if (prepared != null) {
+            return getMatchingSortOrders(db, playlistId, category, prepared).size
+        }
+        val (selection, args) = buildFilterClause(playlistId, category, null)
         val cursor = db.rawQuery(
             "SELECT COUNT(*) FROM $TABLE_CHANNELS WHERE $selection",
             args.toTypedArray()
@@ -556,7 +693,11 @@ class PlaylistCacheHelper(context: Context) : SQLiteOpenHelper(
         cap: Int = 10000
     ): Int {
         val db = readableDatabase
-        val (selection, args) = buildFilterClause(playlistId, category, searchQuery)
+        val prepared = SearchMatcher.prepare(searchQuery)
+        if (prepared != null) {
+            return minOf(getMatchingSortOrders(db, playlistId, category, prepared).size, cap)
+        }
+        val (selection, args) = buildFilterClause(playlistId, category, null)
         val cursor = db.rawQuery(
             "SELECT COUNT(*) FROM (SELECT 1 FROM $TABLE_CHANNELS WHERE $selection LIMIT $cap)",
             args.toTypedArray()
@@ -571,9 +712,17 @@ class PlaylistCacheHelper(context: Context) : SQLiteOpenHelper(
         afterSortOrder: Long,
         limit: Int
     ): List<Channel> {
-        val list = ArrayList<Channel>(limit)
         val db = readableDatabase
-        val (selection, args) = buildFilterClause(playlistId, category, searchQuery)
+        val prepared = SearchMatcher.prepare(searchQuery)
+        if (prepared != null) {
+            val orders = getMatchingSortOrders(db, playlistId, category, prepared)
+            val start = upperBound(orders, afterSortOrder)
+            val end = minOf(start + limit, orders.size)
+            return fetchChannelsBySortOrders(db, playlistId, category, orders, start, end)
+        }
+
+        val list = ArrayList<Channel>(limit)
+        val (selection, args) = buildFilterClause(playlistId, category, null)
         selection.append(" AND $COL_C_CHANNEL_NUMBER > ?")
         args.add(afterSortOrder.toString())
 
@@ -600,9 +749,17 @@ class PlaylistCacheHelper(context: Context) : SQLiteOpenHelper(
         beforeSortOrder: Long,
         limit: Int
     ): List<Channel> {
-        val list = ArrayList<Channel>(limit)
         val db = readableDatabase
-        val (selection, args) = buildFilterClause(playlistId, category, searchQuery)
+        val prepared = SearchMatcher.prepare(searchQuery)
+        if (prepared != null) {
+            val orders = getMatchingSortOrders(db, playlistId, category, prepared)
+            val end = lowerBound(orders, beforeSortOrder)
+            val start = (end - limit).coerceAtLeast(0)
+            return fetchChannelsBySortOrders(db, playlistId, category, orders, start, end)
+        }
+
+        val list = ArrayList<Channel>(limit)
+        val (selection, args) = buildFilterClause(playlistId, category, null)
         selection.append(" AND $COL_C_CHANNEL_NUMBER < ?")
         args.add(beforeSortOrder.toString())
 
@@ -630,9 +787,17 @@ class PlaylistCacheHelper(context: Context) : SQLiteOpenHelper(
         limit: Int,
         offset: Int
     ): List<Channel> {
-        val list = ArrayList<Channel>(limit)
         val db = readableDatabase
-        val (selection, args) = buildFilterClause(playlistId, category, searchQuery)
+        val prepared = SearchMatcher.prepare(searchQuery)
+        if (prepared != null) {
+            val orders = getMatchingSortOrders(db, playlistId, category, prepared)
+            val safeOffset = offset.coerceAtLeast(0)
+            val end = minOf(safeOffset + limit, orders.size)
+            return fetchChannelsBySortOrders(db, playlistId, category, orders, safeOffset, end)
+        }
+
+        val list = ArrayList<Channel>(limit)
+        val (selection, args) = buildFilterClause(playlistId, category, null)
 
         val cursor = db.query(
             TABLE_CHANNELS,
@@ -680,9 +845,15 @@ class PlaylistCacheHelper(context: Context) : SQLiteOpenHelper(
         category: String? = null,
         searchQuery: String? = null
     ): List<Channel> {
-        val list = mutableListOf<Channel>()
         val db = readableDatabase
-        val (selection, args) = buildFilterClause(playlistId, category, searchQuery)
+        val prepared = SearchMatcher.prepare(searchQuery)
+        if (prepared != null) {
+            val orders = getMatchingSortOrders(db, playlistId, category, prepared)
+            return fetchChannelsBySortOrders(db, playlistId, category, orders, 0, orders.size)
+        }
+
+        val list = mutableListOf<Channel>()
+        val (selection, args) = buildFilterClause(playlistId, category, null)
 
         val cursor = db.query(
             TABLE_CHANNELS,
