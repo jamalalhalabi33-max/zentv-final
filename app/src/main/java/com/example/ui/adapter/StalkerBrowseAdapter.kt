@@ -346,8 +346,6 @@ class StalkerBrowseAdapter(
 
     inner class PortalViewHolder(itemView: View) : RecyclerView.ViewHolder(itemView) {
         private val tvName: TextView = itemView.findViewById(R.id.tv_portal_name)
-        private val tvMac: TextView = itemView.findViewById(R.id.tv_portal_mac)
-        private val tvUrl: TextView = itemView.findViewById(R.id.tv_portal_url)
         private val btnDelete: ImageButton = itemView.findViewById(R.id.btn_delete_portal)
         private var boundPortal: StalkerPortal? = null
 
@@ -379,8 +377,6 @@ class StalkerBrowseAdapter(
         fun bind(portal: StalkerPortal) {
             boundPortal = portal
             tvName.text = portal.name
-            tvMac.text = portal.macAddress
-            tvUrl.text = portal.portalUrl
         }
     }
 
@@ -685,7 +681,7 @@ class StalkerBrowseAdapter(
                         if (item.year.isNotBlank()) append(item.year)
                         if (item.rating.isNotBlank()) {
                             if (isNotEmpty()) append(" • ")
-                            append("★ ${item.rating}")
+                            append(item.rating)
                         }
                     }
                 }

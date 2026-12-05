@@ -29,6 +29,7 @@ import android.view.ViewGroup
 import android.view.animation.PathInterpolator
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
+import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -252,6 +253,16 @@ class MainActivity : FragmentActivity() {
     internal var mobileSearchAnimator: Animator? = null
     @androidx.annotation.VisibleForTesting
     internal var refreshSpinAnimator: ObjectAnimator? = null
+    private val appleFluidInterpolator = PathInterpolator(0.22f, 1.0f, 0.36f, 1.0f)
+    private val appleExitInterpolator = PathInterpolator(0.4f, 0.0f, 1.0f, 1.0f)
+    private var tabTransitionEpoch = 0
+    private var activeOutgoingTabChild: View? = null
+    private var lastVisualTabIndex = -1
+    private var lastMainTitleSizeSp = -1f
+    private var homeSourcesVersion = 0
+    private var lastRenderedHomeKey: String? = null
+    private var lastRenderedFavKey: String? = null
+    private var lastRenderedSettingsKey: String? = null
     private val unboundedRegular by lazy { ResourcesCompat.getFont(this, R.font.unbounded) }
     private val russoOne by lazy { ResourcesCompat.getFont(this, R.font.russo_one) }
 
@@ -427,6 +438,7 @@ class MainActivity : FragmentActivity() {
         }
     }
 
+    @android.annotation.SuppressLint("RestrictedApi", "GestureBackNavigation")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (event.keyCode == KeyEvent.KEYCODE_BACK) {
             if (SystemClock.elapsedRealtime() - returnedFromPlayerElapsedMs < PLAYER_RETURN_BACK_GUARD_MS) {
@@ -932,11 +944,14 @@ class MainActivity : FragmentActivity() {
                     onExpandComplete?.invoke()
                 } else {
                     llRailSearch.visibility = View.GONE
-                    llRailSearch.layoutParams = FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        togglePx,
-                        Gravity.END or Gravity.CENTER_VERTICAL
-                    )
+                    val lp = llRailSearch.layoutParams
+                    if (lp !is FrameLayout.LayoutParams || lp.width != ViewGroup.LayoutParams.MATCH_PARENT || lp.height != togglePx) {
+                        llRailSearch.layoutParams = FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            togglePx,
+                            Gravity.END or Gravity.CENTER_VERTICAL
+                        )
+                    }
                     llRailSearch.alpha = 1f
                     etSearchQuery.alpha = 1f
                     btnMobileSearchToggle.visibility = View.VISIBLE
@@ -1075,8 +1090,10 @@ class MainActivity : FragmentActivity() {
         }
     }
 
-    private fun updateMobileTabVisuals(selectedTabIndex: Int) {
+    private fun updateMobileTabVisuals(selectedTabIndex: Int, animateSelection: Boolean = false) {
         if (MobileScreenHelper.isTelevisionDevice(this)) return
+        val changed = lastVisualTabIndex != selectedTabIndex
+        lastVisualTabIndex = selectedTabIndex
         val goldColor = ContextCompat.getColor(this, R.color.zen_gold)
         val primaryColor = ContextCompat.getColor(this, R.color.zen_text_primary)
         val mutedColor = ContextCompat.getColor(this, R.color.zen_text_secondary)
@@ -1093,6 +1110,22 @@ class MainActivity : FragmentActivity() {
             val labelColor = if (active) (if (isPortrait) primaryColor else goldColor) else mutedColor
             label.setTextColor(labelColor)
             icon.setColorFilter(iconColor)
+            if (changed) {
+                icon.animate().cancel()
+                if (active && animateSelection && !isRestoringUi && icon.isLaidOut) {
+                    icon.scaleX = 0.88f
+                    icon.scaleY = 0.88f
+                    icon.animate()
+                        .scaleX(1.0f)
+                        .scaleY(1.0f)
+                        .setDuration(190L)
+                        .setInterpolator(appleFluidInterpolator)
+                        .start()
+                } else {
+                    icon.scaleX = 1.0f
+                    icon.scaleY = 1.0f
+                }
+            }
         }
     }
 
@@ -1161,8 +1194,8 @@ class MainActivity : FragmentActivity() {
         btnClearSearch = findViewById(R.id.btn_clear_search)
 
         contentFlipper = findViewById(R.id.content_flipper)
-        contentFlipper.setInAnimation(this, R.anim.anim_fade_slide_in)
-        contentFlipper.setOutAnimation(this, R.anim.anim_fade_slide_out)
+        contentFlipper.inAnimation = null
+        contentFlipper.outAnimation = null
 
         contentTopBar = findViewById(R.id.content_top_bar)
         btnPlaylistBack = findViewById(R.id.btn_playlist_back)
@@ -1331,20 +1364,21 @@ class MainActivity : FragmentActivity() {
             onOpenFromFavorites = {
                 homeMode = HomeMode.STALKER
                 browseLevel = 0
+                val prevTab = currentTab
                 currentTab = TAB_HOME
-                setFlipperChildSafely(TAB_HOME)
+                navTabHome.isSelected = false
+                navTabFavorites.isSelected = true
+                navTabMatches.isSelected = false
+                navTabSettings.isSelected = false
                 rvPlaylists.visibility = View.GONE
                 rvCategories.visibility = View.GONE
                 rvChannels.visibility = View.GONE
                 layoutPlaylistEmpty.visibility = View.GONE
                 rvStalker.visibility = View.VISIBLE
-                navTabHome.isSelected = false
-                navTabFavorites.isSelected = true
-                navTabMatches.isSelected = false
-                navTabSettings.isSelected = false
                 updateMobileChromeForTab(TAB_HOME)
                 updateMobileTabVisuals(TAB_FAVORITES)
                 updateContentTopBar()
+                setFlipperChildSafely(TAB_HOME, prevChild = prevTab, animate = true)
             },
             onReturnToFavorites = {
                 homeMode = HomeMode.ROOT
@@ -1971,11 +2005,155 @@ class MainActivity : FragmentActivity() {
     @androidx.annotation.VisibleForTesting
     internal var flipperTransitionCount: Int = 0
 
-    private fun setFlipperChildSafely(targetChild: Int) {
+    private fun setFlipperChildSafely(
+        targetChild: Int,
+        prevChild: Int = contentFlipper.displayedChild,
+        animate: Boolean = false
+    ) {
+        if (targetChild !in 0 until contentFlipper.childCount) return
+        val existingTarget = contentFlipper.getChildAt(targetChild)
+        if (contentFlipper.displayedChild == targetChild &&
+            activeOutgoingTabChild == null &&
+            existingTarget != null &&
+            existingTarget.visibility == View.VISIBLE &&
+            existingTarget.alpha >= 0.99f
+        ) {
+            return
+        }
+
+        val epoch = ++tabTransitionEpoch
+        val outgoing = if (prevChild in 0 until contentFlipper.childCount && prevChild != targetChild) {
+            contentFlipper.getChildAt(prevChild)
+        } else {
+            null
+        }
+        val prevWasMidTransition = outgoing != null &&
+            (outgoing.alpha < 0.72f || activeOutgoingTabChild != null)
+
+        for (i in 0 until contentFlipper.childCount) {
+            val child = contentFlipper.getChildAt(i)
+            child.animate().cancel()
+            if (child.layerType != View.LAYER_TYPE_NONE) {
+                child.setLayerType(View.LAYER_TYPE_NONE, null)
+            }
+            (child as? ViewGroup)?.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+            if (i != targetChild) {
+                child.alpha = 1f
+                child.translationX = 0f
+                child.translationY = 0f
+                child.scaleX = 1f
+                child.scaleY = 1f
+                if (child !== outgoing) {
+                    child.visibility = View.GONE
+                }
+            }
+        }
+        activeOutgoingTabChild = null
+
         if (contentFlipper.displayedChild != targetChild) {
             flipperTransitionCount++
             contentFlipper.displayedChild = targetChild
         }
+
+        val incoming = contentFlipper.getChildAt(targetChild) ?: return
+        val canAnimate = animate &&
+            prevChild >= 0 &&
+            prevChild != targetChild &&
+            !isRestoringUi &&
+            contentFlipper.isLaidOut &&
+            contentFlipper.width > 0 &&
+            contentFlipper.height > 0
+
+        if (!canAnimate) {
+            incoming.visibility = View.VISIBLE
+            incoming.alpha = 1f
+            incoming.translationX = 0f
+            incoming.translationY = 0f
+            incoming.scaleX = 1f
+            incoming.scaleY = 1f
+            outgoing?.visibility = View.GONE
+            return
+        }
+
+        val forward = targetChild > prevChild
+        val isHorizontalTabs = !MobileScreenHelper.isTelevisionDevice(this) &&
+            MobileScreenHelper.isPortrait(this, latestConfig ?: resources.configuration)
+        val shiftPx = dpToPx(if (isHorizontalTabs) 14f else 11f).toFloat() * (if (forward) 1f else -1f)
+
+        if (outgoing != null && !prevWasMidTransition) {
+            activeOutgoingTabChild = outgoing
+            outgoing.visibility = View.VISIBLE
+            (outgoing as? ViewGroup)?.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+            if (outgoing.isAttachedToWindow) {
+                outgoing.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+            }
+            val outAnim = outgoing.animate()
+                .alpha(0f)
+                .setDuration(90L)
+                .setInterpolator(appleExitInterpolator)
+            if (isHorizontalTabs) {
+                outAnim.translationX(-shiftPx * 0.35f)
+            } else {
+                outAnim.translationY(-shiftPx * 0.35f)
+            }
+            outAnim.withEndAction {
+                if (tabTransitionEpoch == epoch || activeOutgoingTabChild === outgoing) {
+                    if (outgoing.layerType != View.LAYER_TYPE_NONE) {
+                        outgoing.setLayerType(View.LAYER_TYPE_NONE, null)
+                    }
+                    (outgoing as? ViewGroup)?.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+                    outgoing.visibility = View.GONE
+                    outgoing.alpha = 1f
+                    outgoing.translationX = 0f
+                    outgoing.translationY = 0f
+                    outgoing.scaleX = 1f
+                    outgoing.scaleY = 1f
+                    if (activeOutgoingTabChild === outgoing) {
+                        activeOutgoingTabChild = null
+                    }
+                }
+            }.start()
+        } else {
+            outgoing?.visibility = View.GONE
+        }
+
+        incoming.visibility = View.VISIBLE
+        incoming.pivotX = contentFlipper.width * 0.5f
+        incoming.pivotY = contentFlipper.height * 0.5f
+        incoming.alpha = 0f
+        incoming.scaleX = 0.988f
+        incoming.scaleY = 0.988f
+        if (isHorizontalTabs) {
+            incoming.translationX = shiftPx
+            incoming.translationY = 0f
+        } else {
+            incoming.translationX = 0f
+            incoming.translationY = shiftPx
+        }
+        if (incoming.isAttachedToWindow) {
+            incoming.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+        }
+        incoming.animate()
+            .alpha(1f)
+            .translationX(0f)
+            .translationY(0f)
+            .scaleX(1f)
+            .scaleY(1f)
+            .setDuration(220L)
+            .setInterpolator(appleFluidInterpolator)
+            .withEndAction {
+                if (tabTransitionEpoch == epoch) {
+                    if (incoming.layerType != View.LAYER_TYPE_NONE) {
+                        incoming.setLayerType(View.LAYER_TYPE_NONE, null)
+                    }
+                    incoming.alpha = 1f
+                    incoming.translationX = 0f
+                    incoming.translationY = 0f
+                    incoming.scaleX = 1f
+                    incoming.scaleY = 1f
+                }
+            }
+            .start()
     }
 
     private fun selectTab(index: Int, focusTarget: Boolean = true) {
@@ -1986,11 +2164,12 @@ class MainActivity : FragmentActivity() {
             return
         }
 
-        if (currentTab >= 0 && !isRestoringUi) {
+        val prevTab = currentTab
+        if (prevTab >= 0 && !isRestoringUi) {
             resetSearchQuerySilently()
         }
 
-        val wasInMatches = currentTab == TAB_MATCHES
+        val wasInMatches = prevTab == TAB_MATCHES
         if (index != TAB_MATCHES) {
             cancelMatchesWork()
             if (wasInMatches) {
@@ -1998,15 +2177,17 @@ class MainActivity : FragmentActivity() {
             }
         }
 
+        val shouldAnimate = prevTab >= 0 && !isRestoringUi
         currentTab = index
-        setFlipperChildSafely(index)
 
         navTabHome.isSelected = (index == TAB_HOME)
         navTabFavorites.isSelected = (index == TAB_FAVORITES)
         navTabMatches.isSelected = (index == TAB_MATCHES)
         navTabSettings.isSelected = (index == TAB_SETTINGS)
-        updateMobileChromeForTab(index)
-        updateMobileTabVisuals(index)
+        updateMobileChromeForTab(index, animate = false)
+        updateMobileTabVisuals(index, animateSelection = shouldAnimate)
+        updateContentTopBar()
+        setFlipperChildSafely(index, prevChild = prevTab, animate = shouldAnimate)
 
         when (index) {
             TAB_HOME -> {
@@ -2015,7 +2196,6 @@ class MainActivity : FragmentActivity() {
                         loadPlaylists()
                     } else {
                         applyHomeSourcesFilter(focusGrid = false)
-                        updateContentTopBar()
                     }
                 } else {
                     when {
@@ -2026,7 +2206,6 @@ class MainActivity : FragmentActivity() {
                         homeMode == HomeMode.STALKER ->
                             stalkerController.handleSearch(currentSearchQuery, focusGrid = false)
                     }
-                    updateContentTopBar()
                 }
             }
             TAB_FAVORITES -> loadFavorites(focusGrid = focusTarget)
@@ -2099,7 +2278,9 @@ class MainActivity : FragmentActivity() {
                 playlists.forEach { add(HomeSourceItem.M3uItem(it)) }
                 portals.forEach { add(HomeSourceItem.StalkerItem(it)) }
             }
+            homeSourcesVersion++
             unfilteredHomeSources = combined
+            lastRenderedHomeKey = null
             applyHomeSourcesFilter(
                 focusGrid = focusGrid,
                 restorePlaylistId = restorePlaylistId,
@@ -2115,6 +2296,16 @@ class MainActivity : FragmentActivity() {
     ) {
         if (currentTab != TAB_HOME || homeMode != HomeMode.ROOT || browseLevel != 0) return
         val query = currentSearchQuery.trim()
+        val homeKey = "$homeSourcesVersion|$query"
+        val alreadyRendered = lastRenderedHomeKey == homeKey &&
+            (rvPlaylists.visibility == View.VISIBLE || layoutPlaylistEmpty.visibility == View.VISIBLE)
+        if (alreadyRendered && restorePlaylistId == null && restorePosition == RecyclerView.NO_POSITION) {
+            if (focusGrid && rvPlaylists.visibility == View.VISIBLE) {
+                rvPlaylists.requestFocus()
+            }
+            return
+        }
+        lastRenderedHomeKey = homeKey
         val visible = if (query.isEmpty()) {
             unfilteredHomeSources
         } else {
@@ -2477,6 +2668,23 @@ class MainActivity : FragmentActivity() {
         }
     }
 
+    private fun setPaddingIfChanged(view: View, left: Int, top: Int, right: Int, bottom: Int) {
+        if (view.paddingLeft != left ||
+            view.paddingTop != top ||
+            view.paddingRight != right ||
+            view.paddingBottom != bottom
+        ) {
+            view.setPadding(left, top, right, bottom)
+        }
+    }
+
+    private fun setMainTitleSizeSp(sizeSp: Float) {
+        if (lastMainTitleSizeSp != sizeSp) {
+            lastMainTitleSizeSp = sizeSp
+            tvMainTitle.textSize = sizeSp
+        }
+    }
+
     private fun updateContentTopBar() {
         val isTv = MobileScreenHelper.isTelevisionDevice(this)
         val cfg = latestConfig ?: resources.configuration
@@ -2486,7 +2694,10 @@ class MainActivity : FragmentActivity() {
             homeMode == HomeMode.ROOT &&
             browseLevel == 0 &&
             stalkerController.level == 0
-        btnAddPlaylist.visibility = if (showHomeAddTop) View.VISIBLE else View.GONE
+        val addTargetVis = if (showHomeAddTop) View.VISIBLE else View.GONE
+        if (btnAddPlaylist.visibility != addTargetVis) {
+            btnAddPlaylist.visibility = addTargetVis
+        }
         if (showHomeAddTop) {
             val hasHomeSources = rvPlaylists.visibility == View.VISIBLE && homeSourceAdapter.itemCount > 0
             btnAddPlaylist.nextFocusDownId = if (hasHomeSources) R.id.rv_playlists else R.id.btn_add_playlist
@@ -2496,7 +2707,10 @@ class MainActivity : FragmentActivity() {
         }
 
         val showRefreshMatchesTop = currentTab == TAB_MATCHES
-        btnRefreshMatches.visibility = if (showRefreshMatchesTop) View.VISIBLE else View.GONE
+        val refreshTargetVis = if (showRefreshMatchesTop) View.VISIBLE else View.GONE
+        if (btnRefreshMatches.visibility != refreshTargetVis) {
+            btnRefreshMatches.visibility = refreshTargetVis
+        }
         if (showRefreshMatchesTop) {
             val hasMatches = rvMatches.visibility == View.VISIBLE && matchesAdapter.itemCount > 0
             btnRefreshMatches.nextFocusDownId = if (hasMatches) R.id.rv_matches else R.id.btn_refresh_matches
@@ -2507,17 +2721,19 @@ class MainActivity : FragmentActivity() {
 
         when (currentTab) {
             TAB_HOME -> {
-                contentTopBar.visibility = View.VISIBLE
+                if (contentTopBar.visibility != View.VISIBLE) contentTopBar.visibility = View.VISIBLE
                 setMainTitleHeight(ViewGroup.LayoutParams.WRAP_CONTENT)
                 if (homeMode == HomeMode.STALKER && stalkerController.level > 0) {
-                    contentTopBar.setPadding(0, 0, 0, dpToPx(4f))
-                    llMainTitleGroup.visibility = View.VISIBLE
-                    tvMainTitle.visibility = View.VISIBLE
-                    tvMainTitle.typeface = unboundedRegular
-                    tvMainTitle.textSize = if (!isTv && screenWidthDp < 480) 16f else 18f
-                    tvMainTitle.text = stalkerController.getTopBarTitle()
-                    tvBreadcrumb.text = stalkerController.getBreadcrumbLabel()
-                    btnPlaylistBack.visibility = View.VISIBLE
+                    setPaddingIfChanged(contentTopBar, 0, 0, 0, dpToPx(4f))
+                    if (llMainTitleGroup.visibility != View.VISIBLE) llMainTitleGroup.visibility = View.VISIBLE
+                    if (tvMainTitle.visibility != View.VISIBLE) tvMainTitle.visibility = View.VISIBLE
+                    if (tvMainTitle.typeface !== unboundedRegular) tvMainTitle.typeface = unboundedRegular
+                    setMainTitleSizeSp(if (!isTv && screenWidthDp < 480) 16f else 18f)
+                    val title = stalkerController.getTopBarTitle()
+                    if (tvMainTitle.text?.toString() != title) tvMainTitle.text = title
+                    val crumb = stalkerController.getBreadcrumbLabel()
+                    if (tvBreadcrumb.text?.toString() != crumb) tvBreadcrumb.text = crumb
+                    if (btnPlaylistBack.visibility != View.VISIBLE) btnPlaylistBack.visibility = View.VISIBLE
                     btnPlaylistBack.nextFocusLeftId = if (stalkerController.returnToFavoritesOnBack) {
                         R.id.nav_tab_favorites
                     } else {
@@ -2529,45 +2745,48 @@ class MainActivity : FragmentActivity() {
                 } else {
                     when (browseLevel) {
                         0 -> {
-                            contentTopBar.setPadding(0, 0, 0, 0)
-                            // Hide redundant "Home" tab name while keeping right-corner + placement
-                            llMainTitleGroup.visibility = View.INVISIBLE
-                            tvMainTitle.text = ""
-                            btnPlaylistBack.visibility = View.GONE
-                            tvBreadcrumbBadge.visibility = View.GONE
+                            setPaddingIfChanged(contentTopBar, 0, 0, 0, 0)
+                            if (llMainTitleGroup.visibility != View.INVISIBLE) llMainTitleGroup.visibility = View.INVISIBLE
+                            if (!tvMainTitle.text.isNullOrEmpty()) tvMainTitle.text = ""
+                            if (btnPlaylistBack.visibility != View.GONE) btnPlaylistBack.visibility = View.GONE
+                            if (tvBreadcrumbBadge.visibility != View.GONE) tvBreadcrumbBadge.visibility = View.GONE
                         }
                         1 -> {
-                            contentTopBar.setPadding(0, 0, 0, dpToPx(4f))
-                            llMainTitleGroup.visibility = View.VISIBLE
-                            tvMainTitle.visibility = View.VISIBLE
-                            tvMainTitle.typeface = unboundedRegular
-                            tvMainTitle.textSize = if (!isTv && screenWidthDp < 480) 16f else 18f
+                            setPaddingIfChanged(contentTopBar, 0, 0, 0, dpToPx(4f))
+                            if (llMainTitleGroup.visibility != View.VISIBLE) llMainTitleGroup.visibility = View.VISIBLE
+                            if (tvMainTitle.visibility != View.VISIBLE) tvMainTitle.visibility = View.VISIBLE
+                            if (tvMainTitle.typeface !== unboundedRegular) tvMainTitle.typeface = unboundedRegular
+                            setMainTitleSizeSp(if (!isTv && screenWidthDp < 480) 16f else 18f)
                             val pName = activePlaylist?.name ?: ""
-                            tvMainTitle.text = pName
-                            tvBreadcrumb.text = getString(R.string.nav_home)
-                            btnPlaylistBack.visibility = View.VISIBLE
+                            if (tvMainTitle.text?.toString() != pName) tvMainTitle.text = pName
+                            val homeLabel = getString(R.string.nav_home)
+                            if (tvBreadcrumb.text?.toString() != homeLabel) tvBreadcrumb.text = homeLabel
+                            if (btnPlaylistBack.visibility != View.VISIBLE) btnPlaylistBack.visibility = View.VISIBLE
                             btnPlaylistBack.nextFocusLeftId = R.id.nav_tab_home
                             btnPlaylistBack.nextFocusRightId = R.id.btn_playlist_back
                             btnPlaylistBack.nextFocusUpId = R.id.btn_playlist_back
                             btnPlaylistBack.nextFocusDownId = R.id.rv_categories
-                            tvBreadcrumbBadge.text = "${activePlaylist?.channelCount ?: 0} CH"
-                            tvBreadcrumbBadge.visibility = View.VISIBLE
+                            val countText = "${activePlaylist?.channelCount ?: 0} CH"
+                            if (tvBreadcrumbBadge.text?.toString() != countText) tvBreadcrumbBadge.text = countText
+                            if (tvBreadcrumbBadge.visibility != View.VISIBLE) tvBreadcrumbBadge.visibility = View.VISIBLE
                         }
                         2 -> {
-                            contentTopBar.setPadding(0, 0, 0, dpToPx(4f))
-                            llMainTitleGroup.visibility = View.VISIBLE
-                            tvMainTitle.visibility = View.VISIBLE
-                            tvMainTitle.typeface = unboundedRegular
-                            tvMainTitle.textSize = if (!isTv && screenWidthDp < 480) 16f else 18f
+                            setPaddingIfChanged(contentTopBar, 0, 0, 0, dpToPx(4f))
+                            if (llMainTitleGroup.visibility != View.VISIBLE) llMainTitleGroup.visibility = View.VISIBLE
+                            if (tvMainTitle.visibility != View.VISIBLE) tvMainTitle.visibility = View.VISIBLE
+                            if (tvMainTitle.typeface !== unboundedRegular) tvMainTitle.typeface = unboundedRegular
+                            setMainTitleSizeSp(if (!isTv && screenWidthDp < 480) 16f else 18f)
                             val pName = activePlaylist?.name ?: ""
                             val catName = activeCategory ?: getString(R.string.category_all)
-                            tvMainTitle.text = "$pName • $catName"
-                            tvBreadcrumb.text = if (returnToFavoritesOnBack) {
+                            val nextTitle = "$pName • $catName"
+                            if (tvMainTitle.text?.toString() != nextTitle) tvMainTitle.text = nextTitle
+                            val nextCrumb = if (returnToFavoritesOnBack) {
                                 getString(R.string.nav_favorites)
                             } else {
                                 "Categories"
                             }
-                            btnPlaylistBack.visibility = View.VISIBLE
+                            if (tvBreadcrumb.text?.toString() != nextCrumb) tvBreadcrumb.text = nextCrumb
+                            if (btnPlaylistBack.visibility != View.VISIBLE) btnPlaylistBack.visibility = View.VISIBLE
                             btnPlaylistBack.nextFocusLeftId = if (returnToFavoritesOnBack) {
                                 R.id.nav_tab_favorites
                             } else {
@@ -2581,39 +2800,42 @@ class MainActivity : FragmentActivity() {
                 }
             }
             TAB_FAVORITES -> {
-                contentTopBar.visibility = View.GONE
+                if (contentTopBar.visibility != View.GONE) contentTopBar.visibility = View.GONE
                 setMainTitleHeight(ViewGroup.LayoutParams.WRAP_CONTENT)
-                tvMainTitle.text = ""
-                btnPlaylistBack.visibility = View.GONE
-                tvBreadcrumbBadge.visibility = View.GONE
+                if (!tvMainTitle.text.isNullOrEmpty()) tvMainTitle.text = ""
+                if (btnPlaylistBack.visibility != View.GONE) btnPlaylistBack.visibility = View.GONE
+                if (tvBreadcrumbBadge.visibility != View.GONE) tvBreadcrumbBadge.visibility = View.GONE
             }
             TAB_MATCHES -> {
                 val isMobilePortrait = !isTv && MobileScreenHelper.isPortrait(this, cfg)
                 val matchCardMarginPx = dpToPx(if (isMobilePortrait) 4f else 6f)
                 val refreshSquarePx = dpToPx(if (isMobilePortrait && screenWidthDp < 480) 42f else 46f)
-                contentTopBar.visibility = View.VISIBLE
-                contentTopBar.setPadding(matchCardMarginPx, 0, matchCardMarginPx, dpToPx(6f))
-                llMainTitleGroup.visibility = View.VISIBLE
-                tvMainTitle.visibility = View.VISIBLE
+                if (contentTopBar.visibility != View.VISIBLE) contentTopBar.visibility = View.VISIBLE
+                setPaddingIfChanged(contentTopBar, matchCardMarginPx, 0, matchCardMarginPx, dpToPx(6f))
+                if (llMainTitleGroup.visibility != View.VISIBLE) llMainTitleGroup.visibility = View.VISIBLE
+                if (tvMainTitle.visibility != View.VISIBLE) tvMainTitle.visibility = View.VISIBLE
                 setMainTitleHeight(refreshSquarePx)
                 tvMainTitle.gravity = Gravity.CENTER_VERTICAL
                 tvMainTitle.includeFontPadding = false
-                tvMainTitle.text = getString(R.string.nav_matches)
-                tvMainTitle.typeface = russoOne
-                tvMainTitle.textSize = when {
-                    isTv -> 30f
-                    screenWidthDp < 480 -> 25f
-                    else -> 28f
-                }
-                btnPlaylistBack.visibility = View.GONE
-                tvBreadcrumbBadge.visibility = View.GONE
+                val matchesTitle = getString(R.string.nav_matches)
+                if (tvMainTitle.text?.toString() != matchesTitle) tvMainTitle.text = matchesTitle
+                if (tvMainTitle.typeface !== russoOne) tvMainTitle.typeface = russoOne
+                setMainTitleSizeSp(
+                    when {
+                        isTv -> 30f
+                        screenWidthDp < 480 -> 25f
+                        else -> 28f
+                    }
+                )
+                if (btnPlaylistBack.visibility != View.GONE) btnPlaylistBack.visibility = View.GONE
+                if (tvBreadcrumbBadge.visibility != View.GONE) tvBreadcrumbBadge.visibility = View.GONE
             }
             TAB_SETTINGS -> {
-                contentTopBar.visibility = View.GONE
+                if (contentTopBar.visibility != View.GONE) contentTopBar.visibility = View.GONE
                 setMainTitleHeight(ViewGroup.LayoutParams.WRAP_CONTENT)
-                tvMainTitle.text = ""
-                btnPlaylistBack.visibility = View.GONE
-                tvBreadcrumbBadge.visibility = View.GONE
+                if (!tvMainTitle.text.isNullOrEmpty()) tvMainTitle.text = ""
+                if (btnPlaylistBack.visibility != View.GONE) btnPlaylistBack.visibility = View.GONE
+                if (tvBreadcrumbBadge.visibility != View.GONE) tvBreadcrumbBadge.visibility = View.GONE
             }
         }
     }
@@ -2647,47 +2869,66 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun showRenamePlaylistDialog(playlist: Playlist) {
-        val input = EditText(this).apply {
-            setText(playlist.name)
-            setSelection(playlist.name.length)
-            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.zen_text_primary))
-            setBackgroundResource(R.drawable.bg_search_rail)
-            setPadding(32, 24, 32, 24)
-            textSize = 14f
-        }
+        val dialogView = layoutInflater.inflate(R.layout.dialog_rename_source, null)
+        val tvTitle = dialogView.findViewById<TextView>(R.id.tv_rename_dialog_title)
+        val tvLabel = dialogView.findViewById<TextView>(R.id.tv_rename_input_label)
+        val etName = dialogView.findViewById<EditText>(R.id.et_rename_value)
+        val btnCancel = dialogView.findViewById<Button>(R.id.btn_rename_cancel)
+        val btnSave = dialogView.findViewById<Button>(R.id.btn_rename_save)
 
-        val container = FrameLayout(this).apply {
-            setPadding(48, 24, 48, 12)
-            addView(input)
-        }
+        tvTitle.text = "Rename Playlist"
+        tvLabel.text = "Playlist Name"
+        etName.setText(playlist.name)
+        etName.setSelection(playlist.name.length)
 
         val dialog = AlertDialog.Builder(this, R.style.Theme_ZenTV_Dialog)
-            .setTitle("Rename Playlist")
-            .setView(container)
-            .setPositiveButton("Save") { d, _ ->
-                val newName = input.text.toString().trim()
-                if (newName.isNotEmpty() && newName != playlist.name) {
-                    lifecycleScope.launch {
-                        withContext(Dispatchers.IO) {
-                            db.renamePlaylist(playlist.id, newName)
-                        }
-                        cachedPlaylists = null
-                        favoritesDirty = true
-                        loadPlaylists()
-                    }
-                }
-                d.dismiss()
-            }
-            .setNegativeButton("Cancel") { d, _ -> d.dismiss() }
+            .setView(dialogView)
             .create()
+
+        val submitRename = {
+            val newName = etName.text.toString().trim()
+            if (newName.isNotEmpty() && newName != playlist.name) {
+                lifecycleScope.launch {
+                    withContext(Dispatchers.IO) {
+                        db.renamePlaylist(playlist.id, newName)
+                    }
+                    cachedPlaylists = null
+                    favoritesDirty = true
+                    loadPlaylists()
+                }
+            }
+            dialog.dismiss()
+        }
+
+        etName.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_DONE) {
+                submitRename()
+                true
+            } else {
+                false
+            }
+        }
+        etName.setOnKeyListener { _, keyCode, event ->
+            if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN && event.action == KeyEvent.ACTION_DOWN) {
+                btnSave.requestFocus()
+                true
+            } else {
+                false
+            }
+        }
+        btnCancel.setOnClickListener { dialog.dismiss() }
+        btnSave.setOnClickListener { submitRename() }
 
         dialog.show()
         dialog.window?.let { window ->
+            window.setBackgroundDrawableResource(android.R.color.transparent)
+            window.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
             MobileScreenHelper.applyImmersiveFullscreen(window, this)
             val dm = resources.displayMetrics
             val targetWidth = minOf((460 * dm.density).toInt(), (dm.widthPixels * 0.90f).toInt())
             window.setLayout(targetWidth, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
+        etName.requestFocus()
     }
 
     // ==========================================
@@ -2930,6 +3171,22 @@ class MainActivity : FragmentActivity() {
         restoreChannelId: String? = null
     ) {
         updateContentTopBar()
+        val query = currentSearchQuery.trim()
+        if (favoritesLoaded &&
+            !favoritesDirty &&
+            unfilteredFavoritesData != null &&
+            lastRenderedFavKey == query &&
+            restorePosition == RecyclerView.NO_POSITION &&
+            restoreChannelId == null &&
+            (rvFavorites.visibility == View.VISIBLE || layoutFavoritesEmpty.visibility == View.VISIBLE)
+        ) {
+            if (focusGrid && rvFavorites.visibility == View.VISIBLE) {
+                rvFavorites.requestFocus()
+            } else if (focusGrid && etSearchQuery.hasFocus()) {
+                navTabFavorites.requestFocus()
+            }
+            return
+        }
         if (favoritesLoaded && !favoritesDirty && unfilteredFavoritesData != null) {
             applyFavoritesFilter(
                 focusGrid = focusGrid,
@@ -2955,6 +3212,7 @@ class MainActivity : FragmentActivity() {
             unfilteredFavoritesData = rawData
             favoritesLoaded = true
             favoritesDirty = false
+            lastRenderedFavKey = null
             applyFavoritesFilter(
                 focusGrid = focusGrid,
                 restorePosition = restorePosition,
@@ -2978,6 +3236,7 @@ class MainActivity : FragmentActivity() {
     ) {
         val raw = unfilteredFavoritesData ?: return
         val query = currentSearchQuery.trim()
+        lastRenderedFavKey = query
         val allLabel = getString(R.string.category_all)
 
         val items = if (query.isEmpty()) {
@@ -3097,17 +3356,18 @@ class MainActivity : FragmentActivity() {
             }
 
             resetSearchQuerySilently()
+            val prevTab = currentTab
             returnToFavoritesOnBack = fromFavoritesTab
             homeMode = HomeMode.M3U
             stalkerController.resetToRoot()
             currentTab = TAB_HOME
-            setFlipperChildSafely(TAB_HOME)
             navTabHome.isSelected = !fromFavoritesTab
             navTabFavorites.isSelected = fromFavoritesTab
             navTabMatches.isSelected = false
             navTabSettings.isSelected = false
             updateMobileChromeForTab(TAB_HOME)
             updateMobileTabVisuals(if (fromFavoritesTab) TAB_FAVORITES else TAB_HOME)
+            setFlipperChildSafely(TAB_HOME, prevChild = prevTab, animate = true)
 
             activePlaylist = playlist ?: Playlist(
                 id = favCat.playlistId,
@@ -3373,15 +3633,24 @@ class MainActivity : FragmentActivity() {
             cachedPlayersList = it
         }
         val currentPref = settingsManager.getPreferredPlayerPackage()
-        playerAdapter.submitData(
-            newList = players,
-            currentPrefPackage = currentPref,
-            liveM3u8Enabled = settingsManager.isLiveM3u8Enabled(),
-            liveFrameMotionMode = settingsManager.getLiveFrameMotionMode(),
-            starterTab = settingsManager.getStarterTab(),
-            geminiApiKey = settingsManager.getGeminiApiKey(),
-            query = currentSearchQuery
-        )
+        val liveM3u8 = settingsManager.isLiveM3u8Enabled()
+        val motionMode = settingsManager.getLiveFrameMotionMode()
+        val starterTab = settingsManager.getStarterTab()
+        val geminiKey = settingsManager.getGeminiApiKey()
+        val query = currentSearchQuery.trim()
+        val settingsKey = "$currentPref|$liveM3u8|$motionMode|${starterTab.name}|$geminiKey|$query|${players.size}"
+        if (lastRenderedSettingsKey != settingsKey || playerAdapter.itemCount == 0) {
+            lastRenderedSettingsKey = settingsKey
+            playerAdapter.submitData(
+                newList = players,
+                currentPrefPackage = currentPref,
+                liveM3u8Enabled = liveM3u8,
+                liveFrameMotionMode = motionMode,
+                starterTab = starterTab,
+                geminiApiKey = geminiKey,
+                query = query
+            )
+        }
         if (focusGrid) {
             rvPlayers.requestFocus()
         }

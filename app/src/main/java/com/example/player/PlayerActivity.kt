@@ -22,6 +22,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.FrameLayout
+import androidx.activity.OnBackPressedCallback
 import androidx.annotation.OptIn
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
@@ -128,6 +129,24 @@ class PlayerActivity : AppCompatActivity() {
         }
         rootContainer = container
         setContentView(container)
+
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (isMatchPlayback) {
+                    val handled = matchUiController?.handleKeyEvent(
+                        KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK)
+                    ) == true
+                    if (!handled) closeAndFinishPlayer()
+                } else if (isVodPlayback) {
+                    val handled = vodUiController?.handleKeyEvent(
+                        KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK)
+                    ) == true
+                    if (!handled) closeAndFinishPlayer()
+                } else {
+                    closeAndFinishPlayer()
+                }
+            }
+        })
 
         startPlaybackFromIntent(intent)
     }
@@ -700,10 +719,6 @@ class PlayerActivity : AppCompatActivity() {
                     onSurfaceReady = { surface ->
                         if (!isFinishing && !isDestroyed && streamEngine === engine) {
                             exoPlayer.setVideoSurface(surface)
-                            val fps = exoPlayer.videoFormat?.frameRate ?: 0f
-                            if (settings.autoFrameRate && fps > 0f) {
-                                afrHelper?.applyFrameRate(fps, liveMotionSurfaceView?.holder?.surface)
-                            }
                         }
                     },
                     onFallbackToStandardSurface = { reason ->
@@ -780,8 +795,8 @@ class PlayerActivity : AppCompatActivity() {
                             videoSize.pixelWidthHeightRatio
                         )
                         val fps = exoPlayer.videoFormat?.frameRate ?: 0f
-                        if (settings.autoFrameRate && fps > 0f) {
-                            val surface = liveMotionSurfaceView?.holder?.surface ?: rawSurfaceView?.holder?.surface
+                        if (motionMode == LiveFrameMotionMode.OFF && settings.autoFrameRate && fps > 0f) {
+                            val surface = rawSurfaceView?.holder?.surface
                             afrHelper?.applyFrameRate(fps, surface)
                         }
                     }
@@ -944,7 +959,7 @@ class PlayerActivity : AppCompatActivity() {
         }
 
         when (keyCode) {
-            KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_ESCAPE -> {
+            KeyEvent.KEYCODE_ESCAPE -> {
                 closeAndFinishPlayer()
                 return true
             }

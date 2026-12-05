@@ -2,11 +2,14 @@ package com.example.ui.stalker
 
 import android.content.res.Configuration
 import android.util.Log
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
+import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ProgressBar
+import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
@@ -1673,47 +1676,68 @@ class StalkerController(
     }
 
     private fun showRenamePortalDialog(portal: StalkerPortal) {
-        val input = EditText(activity).apply {
-            setText(portal.name)
-            setSelection(portal.name.length)
-            setTextColor(ContextCompat.getColor(activity, R.color.zen_text_primary))
-            setBackgroundResource(R.drawable.bg_search_rail)
-            setPadding(32, 24, 32, 24)
-            textSize = 14f
-        }
-        val container = FrameLayout(activity).apply {
-            setPadding(48, 24, 48, 12)
-            addView(input)
-        }
+        val dialogView = activity.layoutInflater.inflate(R.layout.dialog_rename_source, null)
+        val tvTitle = dialogView.findViewById<TextView>(R.id.tv_rename_dialog_title)
+        val tvLabel = dialogView.findViewById<TextView>(R.id.tv_rename_input_label)
+        val etName = dialogView.findViewById<EditText>(R.id.et_rename_value)
+        val btnCancel = dialogView.findViewById<Button>(R.id.btn_rename_cancel)
+        val btnSave = dialogView.findViewById<Button>(R.id.btn_rename_save)
+
+        tvTitle.text = "Rename Portal"
+        tvLabel.text = "Portal Name"
+        etName.setText(portal.name)
+        etName.setSelection(portal.name.length)
+
         val dialog = AlertDialog.Builder(activity, R.style.Theme_ZenTV_Dialog)
-            .setTitle("Rename Portal")
-            .setView(container)
-            .setPositiveButton("Save") { d, _ ->
-                val newName = input.text.toString().trim()
-                if (newName.isNotEmpty() && newName != portal.name) {
-                    activity.lifecycleScope.launch {
-                        withContext(Dispatchers.IO) { db.renameStalkerPortal(portal.id, newName) }
-                        cachedPortals = null
-                        onFavoritesDirty()
-                        if (unifiedHomeMode) {
-                            onPortalsChanged?.invoke(portal.id)
-                        } else {
-                            loadPortals(focusGrid = true)
-                        }
+            .setView(dialogView)
+            .create()
+
+        val submitRename = {
+            val newName = etName.text.toString().trim()
+            if (newName.isNotEmpty() && newName != portal.name) {
+                activity.lifecycleScope.launch {
+                    withContext(Dispatchers.IO) { db.renameStalkerPortal(portal.id, newName) }
+                    cachedPortals = null
+                    onFavoritesDirty()
+                    if (unifiedHomeMode) {
+                        onPortalsChanged?.invoke(portal.id)
+                    } else {
+                        loadPortals(focusGrid = true)
                     }
                 }
-                d.dismiss()
             }
-            .setNegativeButton("Cancel") { d, _ -> d.dismiss() }
-            .create()
+            dialog.dismiss()
+        }
+
+        etName.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == android.view.inputmethod.EditorInfo.IME_ACTION_DONE) {
+                submitRename()
+                true
+            } else {
+                false
+            }
+        }
+        etName.setOnKeyListener { _, keyCode, event ->
+            if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN && event.action == KeyEvent.ACTION_DOWN) {
+                btnSave.requestFocus()
+                true
+            } else {
+                false
+            }
+        }
+        btnCancel.setOnClickListener { dialog.dismiss() }
+        btnSave.setOnClickListener { submitRename() }
 
         dialog.show()
         dialog.window?.let { window ->
+            window.setBackgroundDrawableResource(android.R.color.transparent)
+            window.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
             MobileScreenHelper.applyImmersiveFullscreen(window, activity)
             val dm = activity.resources.displayMetrics
             val targetWidth = minOf((460 * dm.density).toInt(), (dm.widthPixels * 0.90f).toInt())
             window.setLayout(targetWidth, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
+        etName.requestFocus()
     }
 
     fun handleBack(): Boolean {

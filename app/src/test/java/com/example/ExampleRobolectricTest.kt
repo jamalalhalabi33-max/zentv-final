@@ -2221,6 +2221,14 @@ class ExampleRobolectricTest {
         serverThread.start()
 
         try {
+            db.writableDatabase.delete(ZenDatabaseHelper.TABLE_PLAYLISTS, null, null)
+            db.writableDatabase.delete(ZenDatabaseHelper.TABLE_FAVORITE_CHANNELS, null, null)
+            db.writableDatabase.delete(ZenDatabaseHelper.TABLE_FAVORITE_CATEGORIES, null, null)
+            db.writableDatabase.delete(ZenDatabaseHelper.TABLE_CACHED_FAV_CAT_ITEMS, null, null)
+            db.writableDatabase.delete(ZenDatabaseHelper.TABLE_CHANNEL_LOGO_AI_CACHE, null, null)
+            db.writableDatabase.delete(ZenDatabaseHelper.TABLE_STALKER_PORTALS, null, null)
+            db.writableDatabase.delete(ZenDatabaseHelper.TABLE_STALKER_FAVORITES, null, null)
+
             val providerLogoUrl = "http://127.0.0.1:$port/provider_logo.png"
             val brokenHtmlUrl = "http://127.0.0.1:$port/broken.png"
             val aiResolvedUrl = "http://127.0.0.1:$port/espn_verified.png"
@@ -3218,6 +3226,135 @@ class ExampleRobolectricTest {
     }
 
     @Test
+    fun `Settings list removes Test Video while preserving Frame Blending and 60fps Frame Interpolation`() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val settings = com.example.data.settings.SettingsManager(context)
+        val adapter = com.example.ui.adapter.PlayerAdapter(onPlayerSelected = {})
+        adapter.submitData(
+            newList = settings.getInstalledVideoPlayers(),
+            currentPrefPackage = settings.getPreferredPlayerPackage(),
+            liveFrameMotionMode = settings.getLiveFrameMotionMode()
+        )
+
+        val rv = androidx.recyclerview.widget.RecyclerView(context).apply {
+            itemAnimator = null
+            layoutManager = androidx.recyclerview.widget.LinearLayoutManager(context)
+            this.adapter = adapter
+            measure(
+                android.view.View.MeasureSpec.makeMeasureSpec(800, android.view.View.MeasureSpec.EXACTLY),
+                android.view.View.MeasureSpec.makeMeasureSpec(1600, android.view.View.MeasureSpec.EXACTLY)
+            )
+            layout(0, 0, 800, 1600)
+        }
+
+        var hasBlending = false
+        var hasInterp = false
+        var hasTestVideo = false
+        for (i in 0 until rv.childCount) {
+            val child = rv.getChildAt(i)
+            when (child.tag) {
+                "setting_frame_blending" -> hasBlending = true
+                "setting_frame_interpolation" -> hasInterp = true
+                "setting_test_video" -> hasTestVideo = true
+            }
+        }
+        assertTrue("Frame Blending setting must remain", hasBlending)
+        assertTrue("60fps Frame Interpolation setting must remain", hasInterp)
+        assertFalse("Test Video setting must be removed", hasTestVideo)
+    }
+
+    @Test
+    fun `Rapid tab switching across mobile portrait and TV settles cleanly with zero overlapping tabs`() {
+        val scenarios = listOf(
+            // Phone portrait
+            android.content.res.Configuration(ApplicationProvider.getApplicationContext<android.content.Context>().resources.configuration).apply {
+                screenWidthDp = 390
+                screenHeightDp = 844
+                smallestScreenWidthDp = 390
+                orientation = android.content.res.Configuration.ORIENTATION_PORTRAIT
+                uiMode = (uiMode and android.content.res.Configuration.UI_MODE_TYPE_MASK.inv()) or
+                    android.content.res.Configuration.UI_MODE_TYPE_NORMAL
+            },
+            // Android TV landscape
+            android.content.res.Configuration(ApplicationProvider.getApplicationContext<android.content.Context>().resources.configuration).apply {
+                screenWidthDp = 960
+                screenHeightDp = 540
+                smallestScreenWidthDp = 540
+                orientation = android.content.res.Configuration.ORIENTATION_LANDSCAPE
+                uiMode = (uiMode and android.content.res.Configuration.UI_MODE_TYPE_MASK.inv()) or
+                    android.content.res.Configuration.UI_MODE_TYPE_TELEVISION
+            }
+        )
+
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val originalConfig = android.content.res.Configuration(context.resources.configuration)
+        try {
+            for (config in scenarios) {
+                context.resources.updateConfiguration(config, context.resources.displayMetrics)
+                val controller = org.robolectric.Robolectric.buildActivity(MainActivity::class.java).setup()
+                val activity = controller.get()
+                org.robolectric.shadows.ShadowLooper.idleMainLooper()
+
+                val flipper = activity.findViewById<android.widget.ViewFlipper>(R.id.content_flipper)
+                assertNull("Legacy software inAnimation must be disabled for RenderThread transitions", flipper.inAnimation)
+                assertNull("Legacy software outAnimation must be disabled for RenderThread transitions", flipper.outAnimation)
+
+                val root = activity.findViewById<android.view.View>(R.id.root_main_container)
+                root.measure(
+                    android.view.View.MeasureSpec.makeMeasureSpec(1080, android.view.View.MeasureSpec.EXACTLY),
+                    android.view.View.MeasureSpec.makeMeasureSpec(1920, android.view.View.MeasureSpec.EXACTLY)
+                )
+                root.layout(0, 0, 1080, 1920)
+
+                val navHome = activity.findViewById<android.view.View>(R.id.nav_tab_home)
+                val navFav = activity.findViewById<android.view.View>(R.id.nav_tab_favorites)
+                val navMatches = activity.findViewById<android.view.View>(R.id.nav_tab_matches)
+                val navSettings = activity.findViewById<android.view.View>(R.id.nav_tab_settings)
+
+                // Spam rapid back-to-back tab clicks without waiting for animations
+                navFav.performClick()
+                navMatches.performClick()
+                navSettings.performClick()
+                org.robolectric.shadows.ShadowLooper.idleMainLooper(30L, java.util.concurrent.TimeUnit.MILLISECONDS)
+                navFav.performClick()
+                org.robolectric.shadows.ShadowLooper.idleMainLooper(30L, java.util.concurrent.TimeUnit.MILLISECONDS)
+                navHome.performClick()
+
+                // Advance main looper past 220ms transition duration
+                repeat(8) {
+                    org.robolectric.shadows.ShadowLooper.idleMainLooper(50L, java.util.concurrent.TimeUnit.MILLISECONDS)
+                }
+
+                assertEquals(0, flipper.displayedChild)
+                assertTrue("Tab switches must update flipper state", activity.flipperTransitionCount >= 5)
+
+                var visibleCount = 0
+                for (i in 0 until flipper.childCount) {
+                    val child = flipper.getChildAt(i)
+                    if (child.visibility == android.view.View.VISIBLE) {
+                        visibleCount++
+                    }
+                    assertEquals(android.view.View.LAYER_TYPE_NONE, child.layerType)
+                    if (i == flipper.displayedChild) {
+                        assertEquals(android.view.View.VISIBLE, child.visibility)
+                        assertEquals(1f, child.alpha, 0.01f)
+                        assertEquals(0f, child.translationX, 0.1f)
+                        assertEquals(0f, child.translationY, 0.1f)
+                        assertEquals(1f, child.scaleX, 0.01f)
+                        assertEquals(1f, child.scaleY, 0.01f)
+                    } else {
+                        assertEquals("Non-active tab $i must not remain visible or overlap", android.view.View.GONE, child.visibility)
+                    }
+                }
+                assertEquals("Exactly one tab child must remain visible after rapid switching", 1, visibleCount)
+                controller.pause().stop().destroy()
+            }
+        } finally {
+            context.resources.updateConfiguration(originalConfig, context.resources.displayMetrics)
+        }
+    }
+
+    @Test
     fun `LiveFramePhaseEstimator tracks 25fps 40fps 50fps intervals, clamps stalls, and bypasses 60fps`() {
         val estimator = com.example.player.LiveFramePhaseEstimator()
 
@@ -4092,12 +4229,18 @@ class ExampleRobolectricTest {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
         val db = ZenDatabaseHelper.getInstance(context)
         val plId = "scoped_search_pl"
-        val ch1 = Channel("${plId}_1", plId, "Main M3U", "xyzw abcd", null, "Sports", "http://s/1", isFavorite = true, sortOrder = 1L)
-        val ch2 = Channel("${plId}_2", plId, "Main M3U", "İstanbul News", null, "News", "http://s/2", isFavorite = true, sortOrder = 2L)
-        db.insertPlaylist(Playlist(plId, "Main M3U", "URL", "http://example.com/m.m3u", 2), listOf(ch1, ch2))
+        val plName = "ScopedSearchPlaylist"
+        val ch1 = Channel("${plId}_1", plId, plName, "xyzw abcd", null, "Sports", "http://s/1", isFavorite = true, sortOrder = 1L)
+        val ch2 = Channel("${plId}_2", plId, plName, "İstanbul News", null, "News", "http://s/2", isFavorite = true, sortOrder = 2L)
+        db.insertPlaylist(Playlist(plId, plName, "URL", "http://example.com/m.m3u", 2), listOf(ch1, ch2))
+        db.setFavorite(ch1.id, true)
+        db.setFavorite(ch2.id, true)
 
         val activity = org.robolectric.Robolectric.buildActivity(MainActivity::class.java).setup().get()
-        org.robolectric.shadows.ShadowLooper.idleMainLooper()
+        repeat(15) {
+            org.robolectric.shadows.ShadowLooper.idleMainLooper(50L, java.util.concurrent.TimeUnit.MILLISECONDS)
+            Thread.sleep(20)
+        }
 
         val flipper = activity.findViewById<android.widget.ViewFlipper>(R.id.content_flipper)
         val etSearch = activity.findViewById<android.widget.EditText>(R.id.et_search_query)
@@ -4110,7 +4253,10 @@ class ExampleRobolectricTest {
         // 1. Favorites tab search stays on Favorites tab and fuzzy-matches favorite channels
         assertEquals(MainActivity.TAB_FAVORITES, flipper.displayedChild)
         etSearch.setText("hyzw")
-        org.robolectric.shadows.ShadowLooper.idleMainLooper(300L, java.util.concurrent.TimeUnit.MILLISECONDS)
+        repeat(15) {
+            org.robolectric.shadows.ShadowLooper.idleMainLooper(50L, java.util.concurrent.TimeUnit.MILLISECONDS)
+            Thread.sleep(20)
+        }
         assertEquals("Search inside Favorites must NOT redirect to Home", MainActivity.TAB_FAVORITES, flipper.displayedChild)
         val favCount = rvFav.adapter?.itemCount ?: 0
         assertTrue("Favorites should keep matching header + channel", favCount in 1..2)
@@ -4128,26 +4274,41 @@ class ExampleRobolectricTest {
 
         // 3. Home Root search filters playlists without opening browseLevel 2
         activity.findViewById<android.view.View>(R.id.nav_tab_home).performClick()
-        org.robolectric.shadows.ShadowLooper.idleMainLooper()
-        etSearch.setText("main")
-        org.robolectric.shadows.ShadowLooper.idleMainLooper(300L, java.util.concurrent.TimeUnit.MILLISECONDS)
+        repeat(15) {
+            org.robolectric.shadows.ShadowLooper.idleMainLooper(50L, java.util.concurrent.TimeUnit.MILLISECONDS)
+            Thread.sleep(20)
+        }
+        etSearch.setText("scopedsearch")
+        repeat(15) {
+            org.robolectric.shadows.ShadowLooper.idleMainLooper(50L, java.util.concurrent.TimeUnit.MILLISECONDS)
+            Thread.sleep(20)
+        }
         assertEquals(android.view.View.VISIBLE, rvPlaylists.visibility)
         assertEquals(android.view.View.GONE, rvChannels.visibility)
         assertEquals(1, rvPlaylists.adapter?.itemCount)
 
         // 4. Open playlist -> M3U Categories level: search filters categories cleanly
         activity.findViewById<android.view.View>(R.id.btn_clear_search).performClick()
-        org.robolectric.shadows.ShadowLooper.idleMainLooper()
+        repeat(15) {
+            org.robolectric.shadows.ShadowLooper.idleMainLooper(50L, java.util.concurrent.TimeUnit.MILLISECONDS)
+            Thread.sleep(20)
+        }
         rvPlaylists.measure(
             android.view.View.MeasureSpec.makeMeasureSpec(800, android.view.View.MeasureSpec.EXACTLY),
             android.view.View.MeasureSpec.makeMeasureSpec(800, android.view.View.MeasureSpec.EXACTLY)
         )
         rvPlaylists.layout(0, 0, 800, 800)
         rvPlaylists.getChildAt(0).performClick()
-        org.robolectric.shadows.ShadowLooper.idleMainLooper()
+        repeat(15) {
+            org.robolectric.shadows.ShadowLooper.idleMainLooper(50L, java.util.concurrent.TimeUnit.MILLISECONDS)
+            Thread.sleep(20)
+        }
         assertEquals(android.view.View.VISIBLE, rvCategories.visibility)
         etSearch.setText("spor")
-        org.robolectric.shadows.ShadowLooper.idleMainLooper(300L, java.util.concurrent.TimeUnit.MILLISECONDS)
+        repeat(15) {
+            org.robolectric.shadows.ShadowLooper.idleMainLooper(50L, java.util.concurrent.TimeUnit.MILLISECONDS)
+            Thread.sleep(20)
+        }
         assertEquals("Category search must keep rvCategories visible", android.view.View.VISIBLE, rvCategories.visibility)
         assertEquals("Category search must NOT jump into rvChannels", android.view.View.GONE, rvChannels.visibility)
         assertEquals(1, rvCategories.adapter?.itemCount)
@@ -4159,16 +4320,251 @@ class ExampleRobolectricTest {
         )
         rvCategories.layout(0, 0, 800, 800)
         rvCategories.getChildAt(0).performClick()
-        org.robolectric.shadows.ShadowLooper.idleMainLooper()
+        repeat(15) {
+            org.robolectric.shadows.ShadowLooper.idleMainLooper(50L, java.util.concurrent.TimeUnit.MILLISECONDS)
+            Thread.sleep(20)
+        }
         assertEquals("Entering a category clears prior category search", "", etSearch.text.toString())
         assertEquals(android.view.View.VISIBLE, rvChannels.visibility)
 
         etSearch.setText("istanbul")
-        org.robolectric.shadows.ShadowLooper.idleMainLooper(300L, java.util.concurrent.TimeUnit.MILLISECONDS)
+        repeat(15) {
+            org.robolectric.shadows.ShadowLooper.idleMainLooper(50L, java.util.concurrent.TimeUnit.MILLISECONDS)
+            Thread.sleep(20)
+        }
         assertEquals("News channel must NOT appear when searching inside Sports category", 0, rvChannels.adapter?.itemCount)
 
         etSearch.setText("yzw")
-        org.robolectric.shadows.ShadowLooper.idleMainLooper(300L, java.util.concurrent.TimeUnit.MILLISECONDS)
+        repeat(15) {
+            org.robolectric.shadows.ShadowLooper.idleMainLooper(50L, java.util.concurrent.TimeUnit.MILLISECONDS)
+            Thread.sleep(20)
+        }
         assertEquals(1, rvChannels.adapter?.itemCount)
+    }
+
+    @Test
+    fun `60fps motion interpolation and frame blend shaders maintain photometric guard and highp`() {
+        val interpShader = com.example.player.LiveFrameMotionShaders.FRAG_MOTION_INTERPOLATE_SHARP
+        val blendShader = com.example.player.LiveFrameMotionShaders.FRAG_FRAME_BLEND
+        val estShader = com.example.player.LiveFrameMotionShaders.FRAG_MOTION_ESTIMATE
+        val lumaShader = com.example.player.LiveFrameMotionShaders.FRAG_LUMA_DOWNSAMPLE
+
+        assertTrue("Interpolation shader must enable highp float when supported", interpShader.contains("precision highp float;"))
+        assertTrue("Luma downsample must compute spatial gradients", lumaShader.contains("avgLuma") && lumaShader.contains("gx") && lumaShader.contains("gy"))
+        assertTrue("Motion estimator must bound MAX_MV cleanly at 0.045", estShader.contains("MAX_MV = 0.045"))
+        assertTrue("Motion estimator must apply stripe length regularization", estShader.contains("* 0.16"))
+        assertTrue("Interpolation shader must define deadzone and goodWarp", interpShader.contains("deadzone") && interpShader.contains("goodWarp") && interpShader.contains("unwarped"))
+        assertFalse("Discontinuous nearestCrisp flip must be removed", interpShader.contains("nearestCrisp"))
+        assertTrue("Blend shader must use canonical zenSampleFrameBlend", blendShader.contains("zenSampleFrameBlend"))
+        assertEquals(128, com.example.player.LiveFrameMotionSurfaceView.MV_WIDTH)
+        assertEquals(72, com.example.player.LiveFrameMotionSurfaceView.MV_HEIGHT)
+    }
+
+    @Test
+    fun `LiveFramePhaseEstimator handles negative PTS and loop resets without corrupting 24fps interval`() {
+        val est = com.example.player.LiveFramePhaseEstimator()
+        val interval24 = 41_666_667L // ~24 fps
+
+        est.onFrameArrived(1_000_000_000L, 10_000_000_000L)
+        est.onFrameArrived(1_000_000_000L + interval24, 10_000_000_000L + interval24)
+        est.onFrameArrived(1_000_000_000L + interval24 * 2L, 10_000_000_000L + interval24 * 2L)
+        assertEquals(interval24, est.estimatedSourceIntervalNs)
+        assertFalse(est.shouldBypassForHighFps())
+
+        // FBO / ABR reset preserves calibrated source interval
+        est.resetBuffersKeepInterval()
+        assertEquals(interval24, est.estimatedSourceIntervalNs)
+        assertEquals(0, est.frameCount)
+
+        // Loop back to PTS=0 at next arrival: must not corrupt interval or trigger high-fps bypass
+        est.onFrameArrived(0L, 10_000_000_000L + interval24 * 3L)
+        // Negative / invalid PTS fallback uses arrival delta
+        est.onFrameArrived(-100L, 10_000_000_000L + interval24 * 4L)
+        assertTrue(
+            "Interval must stay near 24fps (~41.6ms), got ${est.estimatedSourceIntervalNs}",
+            est.estimatedSourceIntervalNs in 35_000_000L..50_000_000L
+        )
+        assertEquals(0.5f, est.computeAlpha(10_000_000_000L + interval24 * 4L + interval24 / 2L), 0.05f)
+    }
+
+    @Test
+    fun `SearchMatcher ThreadLocal buffers isolate back-to-back calls including over 64 char strings`() {
+        val longChannel = "Ultra Long Sports Broadcast Channel 4K UHD Live International Network Feed Stream Alpha Beta"
+        val q = com.example.data.search.SearchMatcher.prepare("interntional netwrk")!!
+        assertTrue(q.matches(longChannel))
+        // Immediately follow with short unrelated target to confirm scratch buffers reset cleanly
+        assertFalse(q.matches("BBC World"))
+        assertTrue(com.example.data.search.SearchMatcher.matches("hyzw abco", "xyzw abcd"))
+    }
+
+    @Test
+    fun `Favorite category cards show only larger category name, star, and type badge without playlist or Stalker text`() {
+        val context = androidx.appcompat.view.ContextThemeWrapper(
+            ApplicationProvider.getApplicationContext(),
+            R.style.Theme_ZenTV
+        )
+        val adapter = com.example.ui.adapter.FavoritesAdapter(
+            onCategoryClick = {},
+            onCategoryLongClick = {},
+            onChannelClick = { _, _ -> },
+            onChannelToggleFavorite = { _, _ -> }
+        )
+        val m3uCat = com.example.data.model.FavoriteCategory(
+            id = "cat_1",
+            playlistId = "pl_1",
+            playlistName = "Hidden M3U Playlist Name",
+            categoryName = "Sports HD",
+            isAllChannels = false,
+            channelCount = 42,
+            createdAt = 100L
+        )
+        val stkCat = com.example.data.stalker.StalkerFavorite(
+            id = "stk_1",
+            portalId = "p_1",
+            portalName = "Hidden Portal Name",
+            mediaType = com.example.data.stalker.StalkerMediaType.VOD,
+            itemKind = com.example.data.stalker.StalkerItemKind.CATEGORY,
+            itemId = "10",
+            categoryId = "10",
+            parentId = "",
+            name = "Action Cinema",
+            cmd = "",
+            parentCmd = "",
+            seriesNumber = 0,
+            logoUrl = null,
+            createdAt = 101L
+        )
+        adapter.submitList(
+            listOf(
+                com.example.ui.adapter.FavoriteListItem.CategoryItem(m3uCat, "Sports HD"),
+                com.example.ui.adapter.FavoriteListItem.StalkerCategoryOrFolder(stkCat)
+            )
+        )
+        val rv = androidx.recyclerview.widget.RecyclerView(context).apply {
+            itemAnimator = null
+            layoutManager = androidx.recyclerview.widget.GridLayoutManager(context, 2)
+            this.adapter = adapter
+            measure(
+                android.view.View.MeasureSpec.makeMeasureSpec(1000, android.view.View.MeasureSpec.EXACTLY),
+                android.view.View.MeasureSpec.makeMeasureSpec(600, android.view.View.MeasureSpec.EXACTLY)
+            )
+            layout(0, 0, 1000, 600)
+        }
+
+        val m3uView = rv.findViewHolderForAdapterPosition(0)!!.itemView
+        val stkView = rv.findViewHolderForAdapterPosition(1)!!.itemView
+
+        assertNull("Favorite category card must not have tv_category_playlist", m3uView.findViewById<android.view.View>(R.id.tv_category_playlist))
+        val m3uName = m3uView.findViewById<android.widget.TextView>(R.id.tv_category_name)
+        assertEquals("Sports HD", m3uName.text.toString())
+        assertTrue("Favorite category name must use enlarged readable text", m3uName.textSize >= 16f)
+        assertEquals(android.view.View.VISIBLE, m3uView.findViewById<android.view.View>(R.id.iv_category_fav_star).visibility)
+        assertEquals("LIVE TV", m3uView.findViewById<android.widget.TextView>(R.id.tv_category_count).text.toString())
+
+        val stkName = stkView.findViewById<android.widget.TextView>(R.id.tv_category_name)
+        assertEquals("Action Cinema", stkName.text.toString())
+        assertEquals(android.view.View.VISIBLE, stkView.findViewById<android.view.View>(R.id.iv_category_fav_star).visibility)
+        assertEquals("MOVIES", stkView.findViewById<android.widget.TextView>(R.id.tv_category_count).text.toString())
+    }
+
+    @Test
+    fun `Stalker portal cards display only portal name and DPAD reaches delete buttons across all columns`() {
+        val context = androidx.appcompat.view.ContextThemeWrapper(
+            ApplicationProvider.getApplicationContext(),
+            R.style.Theme_ZenTV
+        )
+        val sidebarPlaceholder = android.view.View(context).apply { isFocusable = true }
+        val adapter = com.example.ui.adapter.HomeSourceAdapter(
+            onM3uClick = {},
+            onM3uDelete = {},
+            onM3uRename = {},
+            onStalkerClick = {},
+            onStalkerDelete = {},
+            onStalkerRename = {}
+        )
+        val portal0 = com.example.data.stalker.StalkerPortal(
+            id = "p0",
+            name = "Alpha Portal",
+            portalUrl = "http://secret-url.example/c/",
+            endpointUrl = null,
+            macAddress = "00:1A:79:11:22:33",
+            serialNumber = "SER0",
+            deviceId = "DEV0",
+            lastToken = null,
+            createdAt = 1L
+        )
+        val portal1 = com.example.data.stalker.StalkerPortal(
+            id = "p1",
+            name = "Beta Portal",
+            portalUrl = "http://other-url.example/c/",
+            endpointUrl = null,
+            macAddress = "00:1A:79:44:55:66",
+            serialNumber = "SER1",
+            deviceId = "DEV1",
+            lastToken = null,
+            createdAt = 2L
+        )
+        adapter.submitList(
+            listOf(
+                com.example.ui.adapter.HomeSourceItem.StalkerItem(portal0),
+                com.example.ui.adapter.HomeSourceItem.StalkerItem(portal1)
+            )
+        )
+
+        val lm = com.example.ui.util.TvGridLayoutManager(context, 2, { sidebarPlaceholder })
+        val rv = androidx.recyclerview.widget.RecyclerView(context).apply {
+            itemAnimator = null
+            layoutManager = lm
+            this.adapter = adapter
+            measure(
+                android.view.View.MeasureSpec.makeMeasureSpec(1200, android.view.View.MeasureSpec.EXACTLY),
+                android.view.View.MeasureSpec.makeMeasureSpec(800, android.view.View.MeasureSpec.EXACTLY)
+            )
+            layout(0, 0, 1200, 800)
+        }
+
+        val card0 = rv.findViewHolderForAdapterPosition(0)!!.itemView
+        val card1 = rv.findViewHolderForAdapterPosition(1)!!.itemView
+        val del0 = card0.findViewById<android.view.View>(R.id.btn_delete_portal)
+        val del1 = card1.findViewById<android.view.View>(R.id.btn_delete_portal)
+
+        assertEquals("Alpha Portal", card0.findViewById<android.widget.TextView>(R.id.tv_portal_name).text.toString())
+        assertEquals(android.view.View.NO_ID, card0.findViewById<android.view.View?>(resourcesIdOrNull(context, "tv_portal_mac"))?.id ?: android.view.View.NO_ID)
+        assertEquals(android.view.View.NO_ID, card0.findViewById<android.view.View?>(resourcesIdOrNull(context, "tv_portal_url"))?.id ?: android.view.View.NO_ID)
+
+        // Verify symmetric TV DPAD traversal reaches delete buttons in BOTH column 0 and column 1
+        assertSame("DPAD_RIGHT on Col 0 card must reach Col 0 delete button", del0, lm.onInterceptFocusSearch(card0, android.view.View.FOCUS_RIGHT))
+        assertSame("DPAD_RIGHT on Col 0 delete must advance to Col 1 card", card1, lm.onInterceptFocusSearch(del0, android.view.View.FOCUS_RIGHT))
+        assertSame("DPAD_RIGHT on Col 1 card must reach Col 1 delete button", del1, lm.onInterceptFocusSearch(card1, android.view.View.FOCUS_RIGHT))
+        assertSame("DPAD_LEFT on Col 1 delete must return to Col 1 card", card1, lm.onInterceptFocusSearch(del1, android.view.View.FOCUS_LEFT))
+        assertSame("DPAD_LEFT on Col 1 card must reach Col 0 delete button", del0, lm.onInterceptFocusSearch(card1, android.view.View.FOCUS_LEFT))
+        assertSame("DPAD_LEFT on Col 0 delete must return to Col 0 card", card0, lm.onInterceptFocusSearch(del0, android.view.View.FOCUS_LEFT))
+        assertSame("DPAD_LEFT on Col 0 card must return to sidebar", sidebarPlaceholder, lm.onInterceptFocusSearch(card0, android.view.View.FOCUS_LEFT))
+    }
+
+    private fun resourcesIdOrNull(context: android.content.Context, name: String): Int =
+        context.resources.getIdentifier(name, "id", context.packageName)
+
+    @Test
+    fun `Rename dialog layout matches ZenTV theme and wires DPAD focus chain`() {
+        val context = androidx.appcompat.view.ContextThemeWrapper(
+            ApplicationProvider.getApplicationContext(),
+            R.style.Theme_ZenTV
+        )
+        val view = android.view.LayoutInflater.from(context).inflate(R.layout.dialog_rename_source, null)
+        val tvTitle = view.findViewById<android.widget.TextView>(R.id.tv_rename_dialog_title)
+        val etValue = view.findViewById<android.widget.EditText>(R.id.et_rename_value)
+        val btnCancel = view.findViewById<android.widget.Button>(R.id.btn_rename_cancel)
+        val btnSave = view.findViewById<android.widget.Button>(R.id.btn_rename_save)
+
+        assertNotNull(tvTitle)
+        assertNotNull(etValue)
+        assertNotNull(btnCancel)
+        assertNotNull(btnSave)
+        assertEquals(R.id.btn_rename_save, etValue.nextFocusDownId)
+        assertEquals(R.id.et_rename_value, btnSave.nextFocusUpId)
+        assertEquals(R.id.et_rename_value, btnCancel.nextFocusUpId)
+        assertEquals(R.id.btn_rename_cancel, btnSave.nextFocusLeftId)
+        assertEquals(R.id.btn_rename_save, btnCancel.nextFocusRightId)
     }
 }

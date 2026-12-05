@@ -1159,7 +1159,7 @@ class ZeroStreamEngine(
                     )
                     if (preferUniversal8Bit && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                         // Force universal 8-bit SDR hints when recovering from 10-bit/HDR decoder failures
-                        if (mf.containsKey(MediaFormat.KEY_HDR_STATIC_INFO)) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && mf.containsKey(MediaFormat.KEY_HDR_STATIC_INFO)) {
                             runCatching { mf.removeFeature(MediaFormat.KEY_HDR_STATIC_INFO) }
                         }
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && mf.containsKey("hdr10-plus-info")) {

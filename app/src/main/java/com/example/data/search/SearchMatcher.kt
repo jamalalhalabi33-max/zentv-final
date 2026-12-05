@@ -35,7 +35,8 @@ object SearchMatcher {
         fun score(target: String?): Int {
             if (target.isNullOrEmpty()) return 0
 
-            val normBuf = StringBuilder(target.length)
+            val normBuf = normScratch.get()!!
+            normBuf.setLength(0)
             val mask = normalizeInto(target, normBuf)
             val normLen = normBuf.length
             if (normLen == 0) return 0
@@ -216,8 +217,28 @@ object SearchMatcher {
         else -> 3
     }
 
+    private class DpScratch {
+        var row0 = IntArray(64)
+        var row1 = IntArray(64)
+        var row2 = IntArray(64)
+
+        fun ensureCapacity(needed: Int) {
+            if (row0.size < needed) {
+                val cap = needed.coerceAtLeast(64)
+                row0 = IntArray(cap)
+                row1 = IntArray(cap)
+                row2 = IntArray(cap)
+            }
+        }
+    }
+
+    private val normScratch = ThreadLocal.withInitial { StringBuilder(64) }
+    private val compactScratch = ThreadLocal.withInitial { StringBuilder(64) }
+    private val dpScratch = ThreadLocal.withInitial { DpScratch() }
+
     private fun buildCompact(normText: String): String {
-        val sb = StringBuilder(normText.length)
+        val sb = compactScratch.get()!!
+        sb.setLength(0)
         for (i in normText.indices) {
             val c = normText[i]
             if (c != ' ') sb.append(c)
@@ -428,9 +449,14 @@ object SearchMatcher {
         if (m == 0) return n
         if (n == 0) return m
 
-        var prev2 = IntArray(n + 1)
-        var prev1 = IntArray(n + 1) { it }
-        var curr = IntArray(n + 1)
+        val scratch = dpScratch.get()!!
+        scratch.ensureCapacity(n + 1)
+        var prev2 = scratch.row0
+        var prev1 = scratch.row1
+        var curr = scratch.row2
+        for (j in 0..n) {
+            prev1[j] = j
+        }
 
         for (i in 1..m) {
             curr[0] = i
@@ -469,9 +495,12 @@ object SearchMatcher {
         if (m == 0) return 0
         if (n == 0) return m
 
-        var prev2 = IntArray(n + 1)
-        var prev1 = IntArray(n + 1) // initialized to 0: free start position anywhere in text
-        var curr = IntArray(n + 1)
+        val scratch = dpScratch.get()!!
+        scratch.ensureCapacity(n + 1)
+        var prev2 = scratch.row0
+        var prev1 = scratch.row1 // initialized to 0: free start position anywhere in text
+        var curr = scratch.row2
+        java.util.Arrays.fill(prev1, 0, n + 1, 0)
 
         for (i in 1..m) {
             curr[0] = i

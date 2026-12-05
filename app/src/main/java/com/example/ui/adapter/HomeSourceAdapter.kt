@@ -123,8 +123,6 @@ class HomeSourceAdapter(
 
     inner class StalkerPortalViewHolder(itemView: View) : RecyclerView.ViewHolder(itemView) {
         private val tvName: TextView = itemView.findViewById(R.id.tv_portal_name)
-        private val tvMac: TextView = itemView.findViewById(R.id.tv_portal_mac)
-        private val tvUrl: TextView = itemView.findViewById(R.id.tv_portal_url)
         private val btnDelete: ImageButton = itemView.findViewById(R.id.btn_delete_portal)
         private var boundPortal: StalkerPortal? = null
 
@@ -157,8 +155,6 @@ class HomeSourceAdapter(
         fun bind(portal: StalkerPortal) {
             boundPortal = portal
             tvName.text = portal.name
-            tvMac.text = portal.macAddress
-            tvUrl.text = portal.portalUrl
         }
     }
 }

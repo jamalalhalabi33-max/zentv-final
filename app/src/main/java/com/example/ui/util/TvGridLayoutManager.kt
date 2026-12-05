@@ -75,7 +75,7 @@ class TvGridLayoutManager(
                 while (scan >= 0) {
                     if (spanSizeLookup.getSpanGroupIndex(scan, spanCount) != currentGroup) break
                     if (isPositionFocusable?.invoke(scan) != false) {
-                        val target = findViewByPosition(scan)?.let { findFocusableInItem(it) }
+                        val target = findViewByPosition(scan)?.let { findLastFocusableInItem(it) }
                         if (target != null) return target
                     }
                     scan--
@@ -84,8 +84,9 @@ class TvGridLayoutManager(
             }
 
             View.FOCUS_RIGHT -> {
-                if (focused !== itemView) {
-                    return focused
+                val innerRight = findNextFocusableChildRight(itemView, focused)
+                if (innerRight != null) {
+                    return innerRight
                 }
                 var scan = pos + 1
                 while (scan < itemCount) {
@@ -96,7 +97,7 @@ class TvGridLayoutManager(
                     }
                     scan++
                 }
-                findNextFocusableChildRight(itemView, focused) ?: focused
+                focused
             }
 
             View.FOCUS_DOWN, View.FOCUS_UP -> {
@@ -257,16 +258,35 @@ class TvGridLayoutManager(
         return null
     }
 
-    private fun findNextFocusableChildRight(root: View, current: View): View? {
-        if (root !is android.view.ViewGroup) return null
-        val list = ArrayList<View>(4)
-        root.addFocusables(list, View.FOCUS_RIGHT)
-        for (v in list) {
-            if (v !== current && v !== root && v.isFocusable && v.visibility == View.VISIBLE) {
-                return v
+    private fun findLastFocusableInItem(item: View): View? {
+        if (item.visibility != View.VISIBLE) return null
+        if (item is android.view.ViewGroup) {
+            for (i in item.childCount - 1 downTo 0) {
+                val found = findLastFocusableInItem(item.getChildAt(i))
+                if (found != null) return found
             }
         }
-        return null
+        return if (item.isFocusable) item else null
+    }
+
+    private fun findNextFocusableChildRight(root: View, current: View): View? {
+        if (root !is android.view.ViewGroup) return null
+        var seenCurrent = (current === root)
+        fun walk(node: View): View? {
+            if (node.visibility != View.VISIBLE) return null
+            if (node !== root && node.isFocusable) {
+                if (seenCurrent) return node
+                if (node === current) seenCurrent = true
+            }
+            if (node is android.view.ViewGroup) {
+                for (i in 0 until node.childCount) {
+                    val found = walk(node.getChildAt(i))
+                    if (found != null) return found
+                }
+            }
+            return null
+        }
+        return walk(root)
     }
 }
 

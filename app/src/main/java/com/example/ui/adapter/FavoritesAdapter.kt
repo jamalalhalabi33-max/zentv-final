@@ -137,7 +137,7 @@ class FavoritesAdapter(
                 inflater.inflate(R.layout.item_favorites_header, parent, false)
             )
             VIEW_TYPE_CATEGORY -> FavCategoryViewHolder(
-                inflater.inflate(R.layout.item_category_card, parent, false)
+                inflater.inflate(R.layout.item_favorite_category_card, parent, false)
             )
             VIEW_TYPE_STALKER_POSTER -> FavStalkerPosterViewHolder(
                 inflater.inflate(R.layout.item_stalker_media_card, parent, false)
@@ -195,7 +195,6 @@ class FavoritesAdapter(
     inner class FavCategoryViewHolder(itemView: View) : RecyclerView.ViewHolder(itemView) {
         private val ivIcon: ImageView = itemView.findViewById(R.id.iv_category_icon)
         private val tvName: TextView = itemView.findViewById(R.id.tv_category_name)
-        private val tvPlaylist: TextView = itemView.findViewById(R.id.tv_category_playlist)
         private val ivFavStar: ImageView = itemView.findViewById(R.id.iv_category_fav_star)
         private val tvCount: TextView = itemView.findViewById(R.id.tv_category_count)
         private var boundCategory: FavoriteCategory? = null
@@ -245,9 +244,7 @@ class FavoritesAdapter(
             val cat = item.category
             boundCategory = cat
             tvName.text = item.displayTitle
-            tvPlaylist.text = cat.playlistName
-            tvPlaylist.visibility = View.VISIBLE
-            tvCount.text = "${cat.channelCount} CH"
+            tvCount.text = "LIVE TV"
             ivFavStar.visibility = View.VISIBLE
 
             if (cat.isAllChannels) {
@@ -267,8 +264,6 @@ class FavoritesAdapter(
             boundCategory = null
             boundStalkerFav = fav
             tvName.text = fav.name
-            tvPlaylist.text = "${fav.portalName} • Stalker"
-            tvPlaylist.visibility = View.VISIBLE
             tvCount.text = when (fav.itemKind) {
                 StalkerItemKind.FOLDER -> "FOLDER"
                 else -> fav.mediaType.label.uppercase()

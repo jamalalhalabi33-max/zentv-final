@@ -130,6 +130,7 @@ class LiveCueCaptureBuffer {
         }
     }
 
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     fun onCuesParsed(cuesWithTiming: CuesWithTiming) {
         val startUs = cuesWithTiming.startTimeUs
         if (startUs < 0L) return
