@@ -176,8 +176,15 @@ class VodExoPlayerEngine(
             }
         }
 
-        val renderersFactory = Universal8BitRenderersFactory(context, silentAudioProcessor).apply {
-            setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF)
+        val downmixStereo = PlayerStreamHelpers.shouldDownmixSurroundToStereo(context, forceStereoPcm)
+        val renderersFactory = Universal8BitRenderersFactory(context, downmixStereo, silentAudioProcessor).apply {
+            setExtensionRendererMode(
+                if (forceSoftwareAudio) {
+                    DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER
+                } else {
+                    DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON
+                }
+            )
             setEnableDecoderFallback(true)
             setMediaCodecSelector(buildCodecSelector())
         }
@@ -702,6 +709,7 @@ class VodExoPlayerEngine(
      */
     private class Universal8BitRenderersFactory(
         context: Context,
+        private val downmixStereo: Boolean,
         private val silentAudioProcessor: SilentAudioDetectorProcessor
     ) : DefaultRenderersFactory(context) {
         override fun buildAudioSink(
@@ -709,10 +717,12 @@ class VodExoPlayerEngine(
             enableFloatOutput: Boolean,
             enableAudioTrackPlaybackParams: Boolean
         ): AudioSink {
+            val downmixProcessor = StereoDownmixAudioProcessor(enabled = downmixStereo)
+            val normalizerProcessor = BroadcastVolumeNormalizerAudioProcessor()
             return DefaultAudioSink.Builder(context)
                 .setEnableFloatOutput(enableFloatOutput)
                 .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
-                .setAudioProcessors(arrayOf(silentAudioProcessor))
+                .setAudioProcessors(arrayOf(downmixProcessor, normalizerProcessor, silentAudioProcessor))
                 .build()
         }
         override fun buildVideoRenderers(

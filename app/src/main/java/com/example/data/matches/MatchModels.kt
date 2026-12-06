@@ -22,7 +22,10 @@ data class SportMatch(
     val startEpochMs: Long,
     val localTimeText: String,
     val status: MatchStatus,
-    val watchUrl: String
+    val watchUrl: String,
+    val stopEpochMs: Long = 0L,
+    val beinChannelNumber: Int = 0,
+    val channelLabel: String = ""
 ) {
     fun hasScore(): Boolean = !homeScore.isNullOrBlank() && !awayScore.isNullOrBlank()
 
@@ -32,12 +35,14 @@ data class SportMatch(
     /**
      * Lightweight O(1) check against wall-clock time:
      * returns true when explicitly marked live by source OR when current time is within
-     * [startEpochMs, startEpochMs + LIVE_WINDOW_MS) and match isn't finished.
+     * [startEpochMs, stopEpochMs] (or LIVE_WINDOW_MS fallback) and match isn't finished.
      */
     fun isLiveNow(nowMs: Long = System.currentTimeMillis()): Boolean {
+        if (stopEpochMs > startEpochMs && nowMs >= stopEpochMs) return false
         if (status == MatchStatus.LIVE) return true
         if (status == MatchStatus.FINISHED) return false
-        return startEpochMs > 0L && nowMs >= startEpochMs && nowMs < startEpochMs + LIVE_WINDOW_MS
+        val endMs = if (stopEpochMs > startEpochMs) stopEpochMs else startEpochMs + LIVE_WINDOW_MS
+        return startEpochMs > 0L && nowMs >= startEpochMs && nowMs < endMs
     }
 
     fun getDisplayStatusText(
@@ -45,9 +50,11 @@ data class SportMatch(
         liveNowLabel: String = "LIVE NOW",
         finishedLabel: String = "FT"
     ): String {
+        val effectiveFinished = status == MatchStatus.FINISHED ||
+            (stopEpochMs > startEpochMs && nowMs >= stopEpochMs)
         return when {
             isLiveNow(nowMs) -> liveNowLabel
-            status == MatchStatus.FINISHED -> getFinalScoreText().ifBlank { finishedLabel }
+            effectiveFinished -> getFinalScoreText().ifBlank { finishedLabel }
             localTimeText.isNotBlank() -> localTimeText
             else -> rawTimeText.ifBlank { "TBD" }
         }

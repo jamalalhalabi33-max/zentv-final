@@ -98,10 +98,22 @@ class TvImageLoader private constructor(context: Context) {
                 if (orig.header("Accept") == null) {
                     reqBuilder.header(
                         "Accept",
-                        "image/webp,image/png,image/jpeg,image/svg+xml,image/*,*/*;q=0.8"
+                        "image/avif,image/webp,image/apng,image/png,image/svg+xml,image/*,*/*;q=0.8"
                     )
                 }
-                chain.proceed(reqBuilder.build())
+                val builtReq = reqBuilder.build()
+                val response = chain.proceed(builtReq)
+                if ((response.code == 403 || response.code == 406) && orig.header("Referer") == null) {
+                    response.close()
+                    val originReferer = "${builtReq.url.scheme}://${builtReq.url.host}/"
+                    chain.proceed(
+                        builtReq.newBuilder()
+                            .header("Referer", originReferer)
+                            .build()
+                    )
+                } else {
+                    response
+                }
             }
             .build()
 
@@ -135,7 +147,7 @@ class TvImageLoader private constructor(context: Context) {
             .diskCachePolicy(CachePolicy.ENABLED)
             .networkCachePolicy(CachePolicy.ENABLED)
             .allowHardware(false)
-            .allowRgb565(true)
+            .allowRgb565(false)
             .crossfade(false)
             .build()
     }
@@ -157,6 +169,51 @@ class TvImageLoader private constructor(context: Context) {
             return instance ?: synchronized(this) {
                 instance ?: TvImageLoader(context).also { instance = it }
             }
+        }
+
+        private val HTML_IMG_SRC_REGEX = Regex("""src\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+        private val CSS_URL_REGEX = Regex("""url\(\s*["']?([^"')]+)["']?\s*\)""", RegexOption.IGNORE_CASE)
+        private val MD_IMG_REGEX = Regex("""!\[[^\]]*\]\(\s*([^)\s]+)[^)]*\)""")
+
+        /**
+         * Normalizes CDN image URLs or pasted HTML/Markdown/CSS image snippets:
+         * - Extracts URL from `<img src="...">`, `url(...)`, or `![...](...)`
+         * - Unescapes `&amp;` / `&#38;` / `&#x2F;`
+         * - Upgrades protocol-relative `//cdn...` to `https://cdn...`
+         */
+        fun normalizeImageUrl(raw: String?): String? {
+            if (raw.isNullOrBlank()) return null
+            var cleaned = raw.trim()
+                .removeSurrounding("\"")
+                .removeSurrounding("'")
+                .removeSurrounding("`")
+                .trim()
+            if (cleaned.isEmpty()) return null
+
+            val lower = cleaned.lowercase()
+            if (!lower.startsWith("data:image/")) {
+                HTML_IMG_SRC_REGEX.find(cleaned)?.groupValues?.getOrNull(1)?.let { cleaned = it.trim() }
+                    ?: CSS_URL_REGEX.find(cleaned)?.groupValues?.getOrNull(1)?.let { cleaned = it.trim() }
+                    ?: MD_IMG_REGEX.find(cleaned)?.groupValues?.getOrNull(1)?.let { cleaned = it.trim() }
+
+                cleaned = cleaned
+                    .replace("&amp;", "&", ignoreCase = true)
+                    .replace("&#38;", "&")
+                    .replace("&#x26;", "&", ignoreCase = true)
+                    .replace("&#x2F;", "/", ignoreCase = true)
+                    .replace("\\/", "/")
+                    .trim()
+            }
+
+            if (cleaned.startsWith("//")) {
+                cleaned = "https:$cleaned"
+            }
+            return cleaned.takeIf { it.isNotEmpty() }
+        }
+
+        internal fun isLikelyOpaqueJpeg(url: String): Boolean {
+            val path = url.substringBefore('?').substringBefore('#').lowercase()
+            return path.endsWith(".jpg") || path.endsWith(".jpeg") || path.endsWith(".jfif")
         }
 
         internal fun sha256Hex(input: String): String {
@@ -249,9 +306,8 @@ class TvImageLoader private constructor(context: Context) {
         }
     }
 
-    private fun isSupportedImageUrl(url: String?): Boolean {
-        if (url.isNullOrBlank()) return false
-        val trimmed = url.trim()
+    fun isSupportedImageUrl(url: String?): Boolean {
+        val trimmed = normalizeImageUrl(url) ?: return false
         return trimmed.startsWith("http://", ignoreCase = true) ||
             trimmed.startsWith("https://", ignoreCase = true) ||
             trimmed.startsWith("data:image/", ignoreCase = true) ||
@@ -295,7 +351,7 @@ class TvImageLoader private constructor(context: Context) {
     }
 
     fun load(imageView: ImageView, url: String?) {
-        val cleanUrl = url?.trim()
+        val cleanUrl = normalizeImageUrl(url)
         if (!isSupportedImageUrl(cleanUrl)) {
             imageView.setTag(R.id.iv_channel_logo, null)
             imageView.dispose()
@@ -330,7 +386,8 @@ class TvImageLoader private constructor(context: Context) {
                 scale(Scale.FIT)
                 precision(Precision.INEXACT)
                 allowHardware(false)
-                allowRgb565(true)
+                // Preserve full alpha transparency for PNG/WebP/SVG/extensionless CDN logos; allow 565 only for opaque JPEGs
+                allowRgb565(isLikelyOpaqueJpeg(validUrl))
                 crossfade(false)
                 listener(
                     onError = { _, _ ->
@@ -409,7 +466,7 @@ class TvImageLoader private constructor(context: Context) {
         url: String?,
         headers: Map<String, String> = emptyMap()
     ) {
-        val cleanUrl = url?.trim()
+        val cleanUrl = normalizeImageUrl(url)
         if (!isSupportedImageUrl(cleanUrl)) {
             imageView.setTag(R.id.iv_channel_logo, null)
             imageView.dispose()
@@ -446,7 +503,7 @@ class TvImageLoader private constructor(context: Context) {
                 scale(Scale.FIT)
                 precision(Precision.INEXACT)
                 allowHardware(false)
-                allowRgb565(true)
+                allowRgb565(isLikelyOpaqueJpeg(validUrl))
                 crossfade(false)
                 if (builtHeaders != null) {
                     headers(builtHeaders)
@@ -533,7 +590,7 @@ class TvImageLoader private constructor(context: Context) {
      * Loads and caches a logo into app cache ONLY for favorited channels.
      */
     fun cacheFavoriteLogo(context: Context, url: String?) {
-        val cleanUrl = url?.trim()
+        val cleanUrl = normalizeImageUrl(url)
         if (!isSupportedImageUrl(cleanUrl)) return
         val validUrl = requireNotNull(cleanUrl)
         val permFile = getExistingPermanentLogoFile(appContext, validUrl)
@@ -551,7 +608,7 @@ class TvImageLoader private constructor(context: Context) {
                 .scale(Scale.FIT)
                 .precision(Precision.INEXACT)
                 .allowHardware(false)
-                .allowRgb565(true)
+                .allowRgb565(isLikelyOpaqueJpeg(validUrl))
                 .listener(
                     onError = { _, _ ->
                         if (permFile == null) {
@@ -575,7 +632,7 @@ class TvImageLoader private constructor(context: Context) {
         url: String?,
         headers: Map<String, String> = emptyMap()
     ): File? = withContext(Dispatchers.IO) {
-        val cleanUrl = url?.trim()
+        val cleanUrl = normalizeImageUrl(url)
         if (!isSupportedImageUrl(cleanUrl)) return@withContext null
         val validUrl = requireNotNull(cleanUrl)
         getExistingPermanentLogoFile(context, validUrl)?.let { return@withContext it }
@@ -700,7 +757,8 @@ class TvImageLoader private constructor(context: Context) {
             val bytes = if (isBase64) {
                 Base64.decode(payload, Base64.DEFAULT)
             } else {
-                payload.toByteArray(Charsets.UTF_8)
+                val decoded = if (payload.contains('%')) Uri.decode(payload) else payload
+                decoded.toByteArray(Charsets.UTF_8)
             }
             bytes.takeIf { it.isNotEmpty() }
         }.getOrNull()
@@ -789,7 +847,8 @@ class TvImageLoader private constructor(context: Context) {
                 val bytes = if (isBase64) {
                     Base64.decode(payload, Base64.DEFAULT)
                 } else {
-                    payload.toByteArray(Charsets.UTF_8)
+                    val decoded = if (payload.contains('%')) Uri.decode(payload) else payload
+                    decoded.toByteArray(Charsets.UTF_8)
                 }
                 if (bytes.isEmpty()) return null
                 val buffer = Buffer().write(bytes)

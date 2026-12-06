@@ -133,12 +133,12 @@ class MatchExoPlayerEngine(
         val baseUpstreamFactory: DataSource.Factory = DefaultDataSource.Factory(context, httpDataSourceFactory)
         val dataSourceFactory: DataSource.Factory = LiveBufferedDataSource.Factory(baseUpstreamFactory)
         val liveLoadErrorPolicy = LiveLoadErrorHandlingPolicy()
+        val tsFlags = DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
+            DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS or
+            DefaultTsPayloadReaderFactory.FLAG_ENABLE_HDMV_DTS_AUDIO_STREAMS
         val extractorsFactory = DefaultExtractorsFactory()
-            .setTsExtractorFlags(
-                DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
-                    DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS
-            )
-            .setTsExtractorTimestampSearchBytes(350 * 188)
+            .setTsExtractorFlags(tsFlags)
+            .setTsExtractorTimestampSearchBytes(600 * 188)
 
         val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory)
             .setLoadErrorHandlingPolicy(liveLoadErrorPolicy)
@@ -149,13 +149,9 @@ class MatchExoPlayerEngine(
             .setLiveMaxSpeed(1.0f)
         defaultMediaSourceFactory = mediaSourceFactory
         hlsMediaSourceFactory = HlsMediaSource.Factory(dataSourceFactory)
-            .setAllowChunklessPreparation(true)
+            .setAllowChunklessPreparation(false)
             .setExtractorFactory(
-                DefaultHlsExtractorFactory(
-                    DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
-                        DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS,
-                    true
-                )
+                DefaultHlsExtractorFactory(tsFlags, true)
             )
             .setLoadErrorHandlingPolicy(liveLoadErrorPolicy)
 
@@ -168,15 +164,19 @@ class MatchExoPlayerEngine(
                 200,
                 600
             )
-            .setTargetBufferBytes(if (constrained) 12 * 1024 * 1024 else 24 * 1024 * 1024)
+            .setTargetBufferBytes(if (constrained) 14 * 1024 * 1024 else 32 * 1024 * 1024)
             .setPrioritizeTimeOverSizeThresholds(true)
             .setBackBuffer(0, false)
             .build()
 
+        val (capW, capH) = PlayerStreamHelpers.resolveDisplayCapSize(context)
+        val downmixStereo = PlayerStreamHelpers.shouldDownmixSurroundToStereo(context, forceStereoPcm)
+
         val trackSelector = DefaultTrackSelector(context).apply {
             val builder = buildUponParameters()
                 .setTunnelingEnabled(false)
-                .setExceedRendererCapabilitiesIfNecessary(true)
+                .setMaxVideoSize(capW, capH)
+                .setExceedRendererCapabilitiesIfNecessary(false)
                 .setExceedVideoConstraintsIfNecessary(true)
                 .setExceedAudioConstraintsIfNecessary(true)
             if (forceStereoPcm) {
@@ -185,8 +185,14 @@ class MatchExoPlayerEngine(
             parameters = builder.build()
         }
 
-        val renderersFactory = MatchRenderersFactory(context, silentAudioProcessor).apply {
-            setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF)
+        val renderersFactory = MatchRenderersFactory(context, downmixStereo, silentAudioProcessor).apply {
+            setExtensionRendererMode(
+                if (forceSoftwareAudio) {
+                    DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER
+                } else {
+                    DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON
+                }
+            )
             setEnableDecoderFallback(true)
             setMediaCodecSelector(buildCodecSelector())
             if (!forceSoftwareVideo && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -465,6 +471,7 @@ class MatchExoPlayerEngine(
 
     private class MatchRenderersFactory(
         context: Context,
+        private val downmixStereo: Boolean,
         private val silentAudioProcessor: SilentAudioDetectorProcessor
     ) : DefaultRenderersFactory(context) {
         override fun buildAudioSink(
@@ -473,15 +480,17 @@ class MatchExoPlayerEngine(
             enableAudioTrackPlaybackParams: Boolean
         ): AudioSink {
             val bufferSizeProvider = DefaultAudioTrackBufferSizeProvider.Builder()
-                .setMinPcmBufferDurationUs(350_000)
-                .setMaxPcmBufferDurationUs(1_200_000)
-                .setPcmBufferMultiplicationFactor(6)
+                .setMinPcmBufferDurationUs(250_000)
+                .setMaxPcmBufferDurationUs(900_000)
+                .setPcmBufferMultiplicationFactor(4)
                 .build()
+            val downmixProcessor = StereoDownmixAudioProcessor(enabled = downmixStereo)
+            val normalizerProcessor = BroadcastVolumeNormalizerAudioProcessor()
             return DefaultAudioSink.Builder(context)
                 .setEnableFloatOutput(enableFloatOutput)
                 .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
                 .setAudioTrackBufferSizeProvider(bufferSizeProvider)
-                .setAudioProcessors(arrayOf(silentAudioProcessor))
+                .setAudioProcessors(arrayOf(downmixProcessor, normalizerProcessor, silentAudioProcessor))
                 .build()
         }
 

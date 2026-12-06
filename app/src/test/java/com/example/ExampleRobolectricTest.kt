@@ -1347,8 +1347,8 @@ class ExampleRobolectricTest {
             geminiApiKey = ""
         )
 
-        // 3 chunk section headers + installed players + 5 settings rows
-        assertEquals(players.size + 8, adapter.itemCount)
+        // 3 chunk section headers + installed players + 6 settings rows
+        assertEquals(players.size + 9, adapter.itemCount)
         val geminiIdx = adapter.itemCount - 1
         val parent = android.widget.FrameLayout(context)
         val holder = adapter.onCreateViewHolder(parent, adapter.getItemViewType(geminiIdx))
@@ -4892,5 +4892,311 @@ class ExampleRobolectricTest {
             org.robolectric.shadows.ShadowLooper.idleMainLooper()
         }
     }
+
+    @Test
+    fun `FFmpeg audio decoder extension, stereo surround downmix, and FHD 4K adaptive cap work cleanly`() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+
+        // FFmpeg extension class from org.jellyfin.media3:media3-ffmpeg-decoder must exist on classpath
+        val ffmpegCls = Class.forName("androidx.media3.decoder.ffmpeg.FfmpegAudioRenderer")
+        assertNotNull(ffmpegCls)
+        assertTrue(com.example.player.ZeroStreamEngine.isSoftwareCodecName("libffmpeg"))
+
+        // FHD display cap resolves to 1920x1080 on FHD/smaller displays
+        val (capW, capH) = com.example.player.PlayerStreamHelpers.resolveDisplayCapSize(context)
+        assertTrue(capW >= 1920 && capH >= 1080)
+
+        // ZeroStreamEngine initializes cleanly with FFmpeg extension & FHD track selector constraints
+        val engine = com.example.player.ZeroStreamEngine(
+            context = context,
+            settings = com.example.settings.SettingsManager(context).getSettings(),
+            isVodContent = false
+        )
+        val player = engine.initPlayer()
+        assertNotNull(player)
+        engine.release()
+
+        // 5.1 PCM downmixer passes stereo untouched and converts 6ch PCM16 to 2ch stereo
+        val downmixer = com.example.player.StereoDownmixAudioProcessor(enabled = true)
+        val stereoCfg = downmixer.configure(
+            androidx.media3.common.audio.AudioProcessor.AudioFormat(48_000, 2, androidx.media3.common.C.ENCODING_PCM_16BIT)
+        )
+        assertEquals(androidx.media3.common.audio.AudioProcessor.AudioFormat.NOT_SET, stereoCfg)
+
+        val surroundCfg = downmixer.configure(
+            androidx.media3.common.audio.AudioProcessor.AudioFormat(48_000, 6, androidx.media3.common.C.ENCODING_PCM_16BIT)
+        )
+        assertEquals(2, surroundCfg.channelCount)
+        downmixer.flush()
+
+        val inBuf = java.nio.ByteBuffer.allocateDirect(12).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        inBuf.putShort(2000) // FL
+        inBuf.putShort(1000) // FR
+        inBuf.putShort(4000) // FC
+        inBuf.putShort(0)    // LFE
+        inBuf.putShort(1000) // BL
+        inBuf.putShort(1000) // BR
+        inBuf.flip()
+        downmixer.queueInput(inBuf)
+        val outBuf = downmixer.output.order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        assertEquals("1 frame stereo = 4 bytes", 4, outBuf.remaining())
+        assertTrue("Left channel must preserve mixed dialogue", outBuf.short.toInt() > 2500)
+        assertTrue("Right channel must preserve mixed dialogue", outBuf.short.toInt() > 2000)
+    }
+
+    @Test
+    fun `TvImageLoader normalizes CDN snippets, protocol-relative links, transparent PNGs, and encoded SVG data URIs`() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val loader = com.example.data.image.TvImageLoader.get(context)
+
+        assertEquals(
+            "https://cdn.example.com/logo.png?token=abc&size=large",
+            com.example.data.image.TvImageLoader.normalizeImageUrl(
+                "<img src=\"//cdn.example.com/logo.png?token=abc&amp;size=large\" />"
+            )
+        )
+        assertEquals(
+            "https://static.cdn.net/ch/beinsports.webp",
+            com.example.data.image.TvImageLoader.normalizeImageUrl(
+                "background-image: url('https://static.cdn.net/ch/beinsports.webp')"
+            )
+        )
+        assertTrue(loader.isSupportedImageUrl("https://cdn.example.com/channels/123"))
+        assertFalse(com.example.data.image.TvImageLoader.isLikelyOpaqueJpeg("https://cdn.example.com/logo.png"))
+        assertFalse(com.example.data.image.TvImageLoader.isLikelyOpaqueJpeg("https://cdn.example.com/image?id=42"))
+        assertTrue(com.example.data.image.TvImageLoader.isLikelyOpaqueJpeg("https://cdn.example.com/photo.jpeg?w=200"))
+        assertTrue(
+            loader.isSupportedImageUrl(
+                "data:image/svg+xml;utf8,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%3E%3C%2Fsvg%3E"
+            )
+        )
+    }
+
+    @Test
+    fun `Favorites DB and adapter support renaming categories, renaming channels, custom channel logos, and long-click menus`() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val db = ZenDatabaseHelper.getInstance(context)
+
+        val playlist = com.example.data.model.Playlist(
+            id = "p_fav_menu",
+            name = "My IPTV",
+            sourceType = "URL",
+            sourcePath = "http://example.com/list.m3u",
+            channelCount = 1
+        )
+        val ch = com.example.data.model.Channel(
+            id = "ch_fav_menu_1",
+            playlistId = playlist.id,
+            playlistName = playlist.name,
+            name = "Original Sports HD",
+            logoUrl = "https://old.example.com/old.png",
+            groupTitle = "Sports Feeds",
+            streamUrl = "http://example.com/stream.ts",
+            sortOrder = 1L
+        )
+        db.insertPlaylist(playlist, listOf(ch))
+        assertTrue(db.toggleFavoriteWithLogo(ch.id).isFavorite)
+
+        val favCatId = db.buildFavoriteCategoryId(playlist.id, "Sports Feeds", isAllChannels = false)
+        assertTrue(db.toggleFavoriteCategory(playlist.id, playlist.name, "Sports Feeds", isAllChannels = false, channelCount = 1))
+
+        // Rename channel & custom image URL
+        assertTrue(db.renameFavoriteChannel(ch.id, "Custom Sports 4K"))
+        val newImgUrl = "https://cdn.example.com/transparent_sports.png?v=2"
+        assertTrue(db.updateFavoriteChannelLogo(ch.id, newImgUrl))
+
+        val savedCh = db.getFavorites().first { it.id == ch.id }
+        assertEquals("Custom Sports 4K", savedCh.name)
+        assertEquals(newImgUrl, savedCh.logoUrl)
+
+        // Rename category display name while preserving underlying categoryName lookup key
+        assertTrue(db.renameFavoriteCategory(favCatId, "Matchday"))
+        val savedCat = db.getFavoriteCategories().first { it.id == favCatId }
+        assertEquals("Sports Feeds", savedCat.categoryName)
+        assertEquals("Matchday", savedCat.effectiveName("All Channels"))
+
+        // Verify FavoritesAdapter routes long clicks on categories and channels to menu callbacks
+        var catLongClicked: com.example.data.model.FavoriteCategory? = null
+        var chLongClicked: com.example.data.model.Channel? = null
+        val adapter = com.example.ui.adapter.FavoritesAdapter(
+            onCategoryClick = {},
+            onCategoryLongClick = { catLongClicked = it },
+            onChannelClick = { _, _ -> },
+            onChannelToggleFavorite = { _, _ -> },
+            onChannelLongClick = { c, _ -> chLongClicked = c }
+        )
+        adapter.submitList(
+            listOf(
+                com.example.ui.adapter.FavoriteListItem.CategoryItem(savedCat, savedCat.effectiveName("All Channels")),
+                com.example.ui.adapter.FavoriteListItem.ChannelItem(savedCh)
+            )
+        )
+        val rv = androidx.recyclerview.widget.RecyclerView(context).apply {
+            itemAnimator = null
+            layoutManager = androidx.recyclerview.widget.LinearLayoutManager(context)
+            this.adapter = adapter
+            measure(
+                android.view.View.MeasureSpec.makeMeasureSpec(1200, android.view.View.MeasureSpec.EXACTLY),
+                android.view.View.MeasureSpec.makeMeasureSpec(800, android.view.View.MeasureSpec.EXACTLY)
+            )
+            layout(0, 0, 1200, 800)
+        }
+        val catHolder = rv.findViewHolderForAdapterPosition(0)!!
+        catHolder.itemView.performLongClick()
+        assertEquals(favCatId, catLongClicked?.id)
+
+        val chHolder = rv.findViewHolderForAdapterPosition(1)!!
+        chHolder.itemView.findViewById<android.view.View>(R.id.channel_card_root).performLongClick()
+        assertEquals(ch.id, chLongClicked?.id)
+    }
+
+    @Test
+    fun `BroadcastVolumeNormalizerAudioProcessor boosts quiet PCM, attenuates loud PCM without clipping, and keeps silence at zero`() {
+        val processor = com.example.player.BroadcastVolumeNormalizerAudioProcessor()
+        val format = androidx.media3.common.audio.AudioProcessor.AudioFormat(
+            48_000,
+            2,
+            androidx.media3.common.C.ENCODING_PCM_16BIT
+        )
+        assertEquals(format, processor.configure(format))
+        processor.flush()
+
+        fun makeStereoPcmBlock(amplitude: Short, frames: Int = 960): java.nio.ByteBuffer {
+            val buf = java.nio.ByteBuffer.allocateDirect(frames * 4).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            for (i in 0 until frames) {
+                val signed = if (i % 2 == 0) amplitude else (-amplitude).toShort()
+                buf.putShort(signed)
+                buf.putShort(signed)
+            }
+            buf.flip()
+            return buf
+        }
+
+        fun peakAbsPcm16(out: java.nio.ByteBuffer): Int {
+            var peak = 0
+            while (out.remaining() >= 2) {
+                val s = kotlin.math.abs(out.getShort().toInt())
+                if (s > peak) peak = s
+            }
+            return peak
+        }
+
+        // Silence remains strictly 0 (preserves SilentAudioDetectorProcessor accuracy)
+        processor.queueInput(makeStereoPcmBlock(0, frames = 480))
+        assertEquals(0, peakAbsPcm16(processor.getOutput()))
+
+        // Very quiet speech/stream (~600 peak) gets smoothly boosted substantially above input
+        var boostedPeak = 0
+        for (block in 0 until 25) {
+            processor.queueInput(makeStereoPcmBlock(600))
+            boostedPeak = peakAbsPcm16(processor.getOutput())
+        }
+        assertTrue("Quiet PCM must be boosted cleanly (got $boostedPeak)", boostedPeak in 1600..30000)
+
+        // Blasting loud stream (~31000 peak) gets attenuated cleanly with zero clipping
+        var attenuatedPeak = 32767
+        for (block in 0 until 15) {
+            processor.queueInput(makeStereoPcmBlock(31_000))
+            attenuatedPeak = peakAbsPcm16(processor.getOutput())
+        }
+        assertTrue("Loud PCM must attenuate below input without wrapping/clipping (got $attenuatedPeak)", attenuatedPeak < 26000)
+    }
+
+    @Test
+    fun `BeinArabicEpgRepository parses strictly Arabic beIN 1-9 feeds, maps team logos, and ignores English or replays`() {
+        val nowCal = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("GMT+03:00")).apply {
+            set(java.util.Calendar.HOUR_OF_DAY, 18)
+            set(java.util.Calendar.MINUTE, 30)
+            set(java.util.Calendar.SECOND, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
+        }
+        val nowMs = nowCal.timeInMillis
+        val dateStamp = java.text.SimpleDateFormat("yyyyMMdd", java.util.Locale.US).apply {
+            timeZone = java.util.TimeZone.getTimeZone("GMT+03:00")
+        }.format(java.util.Date(nowMs))
+        val (dayStartMs, dayEndMs) = com.example.data.matches.BeinArabicEpgRepository.computeLocalDayBounds(nowMs)
+
+        val sampleXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <tv>
+              <channel id="beIN_SPORTS1_DIGITAL_Mono_AR.bein">
+                <display-name lang="ar">beIN SPORTS 1</display-name>
+              </channel>
+              <channel id="beIN_SPORTS2_DIGITAL_Mono_EN.bein">
+                <display-name lang="en">beIN SPORTS 2 English</display-name>
+              </channel>
+              <channel id="logos-_beINSPORTS9_AR.bein">
+                <display-name lang="ar">beIN SPORTS 9</display-name>
+              </channel>
+              <programme start="${dateStamp}180000 +0300" stop="${dateStamp}200000 +0300" channel="beIN_SPORTS1_DIGITAL_Mono_AR.bein">
+                <title lang="ar">الدوري الإسباني: ريال مدريد ضد برشلونة</title>
+              </programme>
+              <programme start="${dateStamp}180000 +0300" stop="${dateStamp}200000 +0300" channel="beIN_SPORTS2_DIGITAL_Mono_EN.bein">
+                <title lang="en">Premier League: Arsenal vs Chelsea</title>
+              </programme>
+              <programme start="${dateStamp}210000 +0300" stop="${dateStamp}230000 +0300" channel="logos-_beINSPORTS9_AR.bein">
+                <title lang="ar">إعادة: أرسنال ضد تشيلسي</title>
+              </programme>
+              <programme start="${dateStamp}210000 +0300" stop="${dateStamp}230000 +0300" channel="logos-_beINSPORTS9_AR.bein">
+                <title lang="ar">ليفربول × مانشستر سيتي</title>
+              </programme>
+            </tv>
+        """.trimIndent()
+
+        val parsed = com.example.data.matches.BeinArabicEpgRepository.parseXmltvText(
+            xmlText = sampleXml,
+            dayStartMs = dayStartMs,
+            dayEndMs = dayEndMs,
+            nowMs = nowMs
+        )
+        assertEquals("Only 2 Arabic live/upcoming matches should parse (EN & Replay excluded)", 2, parsed.size)
+
+        val elClasico = parsed[0]
+        assertEquals(1, elClasico.beinChannelNumber)
+        assertEquals("ريال مدريد", elClasico.homeName)
+        assertEquals("برشلونة", elClasico.awayName)
+        assertTrue(elClasico.isLiveNow(nowMs))
+
+        val secondMatch = parsed[1]
+        assertEquals(9, secondMatch.beinChannelNumber)
+        assertEquals("ليفربول", secondMatch.homeName)
+        assertEquals("مانشستر سيتي", secondMatch.awayName)
+        assertFalse(secondMatch.isLiveNow(nowMs))
+
+        val rmLogo = com.example.data.matches.FootballTeamLogoResolver.lookupBuiltInPngUrl("ريال مدريد")
+        val fcbLogo = com.example.data.matches.FootballTeamLogoResolver.lookupBuiltInPngUrl("برشلونة")
+        assertEquals("https://a.espncdn.com/i/teamlogos/soccer/500/86.png", rmLogo)
+        assertEquals("https://a.espncdn.com/i/teamlogos/soccer/500/83.png", fcbLogo)
+    }
+
+    @Test
+    fun `BeinChannelResolver maps ordered 1-9 favorite channels safely and SettingsManager persists MatchSourceMode`() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val settings = com.example.data.settings.SettingsManager(context)
+        settings.setMatchSourceMode(com.example.data.settings.MatchSourceMode.BEIN_SPORTS_AR)
+        settings.setBeinFavoriteCategory("m3u:bein_fav", "beIN 4K")
+        assertEquals(com.example.data.settings.MatchSourceMode.BEIN_SPORTS_AR, settings.getMatchSourceMode())
+        assertEquals("m3u:bein_fav", settings.getBeinFavoriteCategoryId())
+        assertEquals("beIN 4K", settings.getBeinFavoriteCategoryName())
+
+        val orderedList = (1..9).map { idx -> "beIN SPORTS $idx 4K 60fps" }
+        for (n in 1..9) {
+            val picked = com.example.data.matches.BeinChannelResolver.pickChannelForNumber(orderedList, n) { it }
+            assertEquals("beIN SPORTS $n 4K 60fps", picked)
+        }
+
+        // Guard test: if an intro/News channel shifted indices, conflicting number triggers explicit fallback
+        val shiftedList = listOf(
+            "beIN SPORTS News",
+            "beIN SPORTS 1 HD",
+            "beIN SPORTS 2 HD",
+            "beIN SPORTS 3 HD"
+        )
+        val pickedTwo = com.example.data.matches.BeinChannelResolver.pickChannelForNumber(shiftedList, 2) { it }
+        assertEquals("beIN SPORTS 2 HD", pickedTwo)
+        val missingEight = com.example.data.matches.BeinChannelResolver.pickChannelForNumber(shiftedList, 8) { it }
+        assertNull("Out-of-bounds missing channel must return null rather than wrong channel", missingEight)
+    }
 }
+
 

@@ -410,6 +410,12 @@ class PlayerActivity : AppCompatActivity() {
                     if (videoSize.width > 0 && videoSize.height > 0) {
                         currentVideoWidth = videoSize.width
                         currentVideoHeight = videoSize.height
+                        if ((videoSize.width > 1920 || videoSize.height > 1080) &&
+                            liveMotionSurfaceView != null &&
+                            PlayerStreamHelpers.isFhdOrSmallerDisplay(this@PlayerActivity)
+                        ) {
+                            bypassMotionViewToHardwareSurface(exo, pv)
+                        }
                         liveMotionSurfaceView?.setVideoSize(videoSize.width, videoSize.height)
                         if (liveMotionSurfaceView != null) {
                             adjustAspectRatio(
@@ -845,16 +851,29 @@ class PlayerActivity : AppCompatActivity() {
                     if (videoSize.width > 0 && videoSize.height > 0) {
                         currentVideoWidth = videoSize.width
                         currentVideoHeight = videoSize.height
+                        if ((videoSize.width > 1920 || videoSize.height > 1080) &&
+                            liveMotionSurfaceView != null &&
+                            PlayerStreamHelpers.isFhdOrSmallerDisplay(this@PlayerActivity)
+                        ) {
+                            bypassLiveMotionToSurfaceView(exoPlayer, container)
+                        }
                         liveMotionSurfaceView?.setVideoSize(videoSize.width, videoSize.height)
                         adjustAspectRatio(
                             videoSize.width,
                             videoSize.height,
                             videoSize.pixelWidthHeightRatio
                         )
-                        val fps = exoPlayer.videoFormat?.frameRate ?: 0f
-                        if (motionMode == LiveFrameMotionMode.OFF && settings.autoFrameRate && fps > 0f) {
+                        val rawFps = exoPlayer.videoFormat?.frameRate ?: 0f
+                        val effectiveFps = if (rawFps > 0f) {
+                            rawFps
+                        } else if (videoSize.width > 1920 || videoSize.height > 1080) {
+                            60f
+                        } else {
+                            0f
+                        }
+                        if (liveMotionSurfaceView == null && settings.autoFrameRate && effectiveFps > 0f) {
                             val surface = rawSurfaceView?.holder?.surface
-                            afrHelper?.applyFrameRate(fps, surface)
+                            afrHelper?.applyFrameRate(effectiveFps, surface)
                         }
                     }
                 }
@@ -867,6 +886,38 @@ class PlayerActivity : AppCompatActivity() {
             Log.e(tag, "Live TV playback error caught safely: ${t.message}", t)
             showStandaloneDismissDialog(t.localizedMessage ?: getString(R.string.vod_error_playback))
         }
+    }
+
+    private fun bypassMotionViewToHardwareSurface(exo: androidx.media3.exoplayer.ExoPlayer, pv: PlayerView) {
+        val mv = liveMotionSurfaceView ?: return
+        Log.i(tag, "4K stream on <=1080p display: switching seamlessly to HWC PlayerView for 60fps playback")
+        liveMotionSurfaceView = null
+        pv.visibility = View.VISIBLE
+        pv.player = exo
+        runCatching { rootContainer?.removeView(mv) }
+        mv.release()
+    }
+
+    private fun bypassLiveMotionToSurfaceView(exo: androidx.media3.exoplayer.ExoPlayer, container: FrameLayout) {
+        val mv = liveMotionSurfaceView ?: return
+        Log.i(tag, "4K Live TV on <=1080p display: switching seamlessly to HWC SurfaceView for 60fps downscale")
+        liveMotionSurfaceView = null
+        val surfaceView = SurfaceView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                android.view.Gravity.CENTER
+            )
+            isClickable = false
+            isFocusable = false
+            holder.setKeepScreenOn(true)
+            holder.setFormat(PixelFormat.OPAQUE)
+        }
+        rawSurfaceView = surfaceView
+        container.addView(surfaceView, 0)
+        exo.setVideoSurfaceView(surfaceView)
+        runCatching { container.removeView(mv) }
+        mv.release()
     }
 
     private fun startStalkerKeepAliveIfNeeded() {

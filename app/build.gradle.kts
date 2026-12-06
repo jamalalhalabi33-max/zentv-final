@@ -98,6 +98,7 @@ dependencies {
   implementation(libs.androidx.media3.exoplayer.rtsp)
   implementation(libs.androidx.media3.datasource.okhttp)
   implementation(libs.androidx.media3.ui)
+  implementation(libs.jellyfin.media3.ffmpeg)
   implementation(platform(libs.firebase.bom))
   implementation(libs.firebase.ai)
   implementation(libs.firebase.appcheck.recaptcha)

@@ -181,6 +181,8 @@ class MatchesAdapter(
             imageLoader.loadMatchTeamLogo(ivAwayLogo, match.awayLogo)
 
             val liveNow = match.isLiveNow(nowMs)
+            val isFinished = match.status == MatchStatus.FINISHED ||
+                (match.stopEpochMs > match.startEpochMs && nowMs >= match.stopEpochMs)
             when {
                 liveNow -> {
                     itemView.setBackgroundResource(R.drawable.bg_match_card_live)
@@ -198,7 +200,7 @@ class MatchesAdapter(
                     tvCenterSub.alpha = 1.0f
                     tvCenterSub.visibility = View.GONE
                 }
-                match.status == MatchStatus.FINISHED -> {
+                isFinished -> {
                     itemView.setBackgroundResource(R.drawable.bg_match_card_ended)
                     itemView.setOnClickListener(null)
                     itemView.isClickable = false

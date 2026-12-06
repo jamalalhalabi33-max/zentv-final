@@ -1,0 +1,698 @@
+package com.example.data.matches
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import okhttp3.CacheControl
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.xmlpull.v1.XmlPullParser
+import org.xmlpull.v1.XmlPullParserFactory
+import java.io.BufferedInputStream
+import java.io.InputStream
+import java.io.StringReader
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+import java.util.concurrent.TimeUnit
+import java.util.zip.GZIPInputStream
+
+/**
+ * Arabic beIN SPORTS (channels 1-9) permanent XMLTV EPG repository.
+ *
+ * Fetches today's live and upcoming/finished matches exclusively from Arabic beIN SPORTS feeds
+ * (`epgshare01.online` / GitHub mirror `epg_ripper_BEIN1.xml.gz`, strictly selecting `_AR` channels
+ * 1..9 and excluding English/French/Turkish feeds), parses match teams & broadcast windows,
+ * enriches team crests via [FootballTeamLogoResolver], and maps each match to `beinChannelNumber` (1..9).
+ */
+object BeinArabicEpgRepository {
+
+    val PRIMARY_EPG_URLS = listOf(
+        "https://epgshare01.online/epgshare01/epg_ripper_BEIN1.xml.gz",
+        "https://raw.githubusercontent.com/epgshare01/share01/master/epg_ripper_BEIN1.xml.gz"
+    )
+
+    private val epgClient: OkHttpClient by lazy {
+        MatchRepository.getHttpClient().newBuilder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(25, TimeUnit.SECONDS)
+            .writeTimeout(10, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private val localTimeFmt = object : ThreadLocal<SimpleDateFormat>() {
+        override fun initialValue(): SimpleDateFormat =
+            SimpleDateFormat("HH:mm", Locale.US).apply {
+                timeZone = TimeZone.getDefault()
+            }
+    }
+
+    private val xmltvOffsetFmts = object : ThreadLocal<List<SimpleDateFormat>>() {
+        override fun initialValue(): List<SimpleDateFormat> = listOf(
+            SimpleDateFormat("yyyyMMddHHmmss Z", Locale.US),
+            SimpleDateFormat("yyyyMMddHHmmssZ", Locale.US),
+            SimpleDateFormat("yyyyMMddHHmm Z", Locale.US)
+        ).onEach { it.isLenient = true }
+    }
+
+    private val xmltvNoOffsetFmt = object : ThreadLocal<SimpleDateFormat>() {
+        override fun initialValue(): SimpleDateFormat =
+            SimpleDateFormat("yyyyMMddHHmmss", Locale.US).apply {
+                isLenient = true
+                // MENA beIN official EPG uses AST (+0300)
+                timeZone = TimeZone.getTimeZone("GMT+03:00")
+            }
+    }
+
+    private val EXCLUDED_LANG_MARKERS = listOf(
+        "_en", ".en", "english", "_fr", ".fr", "french", "_tr", ".tr", "turk",
+        "_es", "spain", "espanol", "aus", "usa", "hk", "my", "sg", "th", "id", "ph", "nz"
+    )
+    private val NON_MATCH_PREFIX_OR_WORD = listOf(
+        "إعادة", "اعادة", "ملخص", "أهداف", "اهداف", "استوديو", "ستوديو",
+        "نشرة", "أخبار", "اخبار", "مجلة", "برنامج", "مقابلة", "تقرير", "كواليس",
+        "replay", "highlights", "highlight", "recap", "studio", "magazine",
+        "news", "interview", "preview", "countdown", "review", "documentary",
+        "classic match", "all access", "weekly"
+    )
+    private val SPORTS66_REGEX = Regex("""sports\s*66""", RegexOption.IGNORE_CASE)
+    private val BEIN_CHAN_NUM_REGEX =
+        Regex("""(?:bein(?:[_\s-]*sports)?(?:[_\s-]*(?:hd|uhd|4k))?[_\s-]*)([1-9])(?![0-9])""", RegexOption.IGNORE_CASE)
+    private val ISOLATED_DIGIT_REGEX = Regex("""(?<!\d)([1-9])(?![0-9])""")
+    private val LEAGUE_PREFIX_REGEX = Regex("""^[^:|\-–—]{2,48}[:|]\s*(.+)$""")
+    private val LIVE_TAG_REGEX =
+        Regex("""^(?:بث مباشر|مباشر|مباراة|match|live)\s*[:\-–—|]*\s*""", RegexOption.IGNORE_CASE)
+    private val SCORE_REGEX = Regex("""\b(\d{1,2})\s*[-–:]\s*(\d{1,2})\b""")
+    private val TEAM_SPLIT_PATTERNS = listOf(
+        Regex("""\s+(?:ضد|أمام|امام|في مواجهة|x|vs\.?|v\.?)\s+""", RegexOption.IGNORE_CASE),
+        Regex("""\s*[×]\s*"""),
+        Regex("""\s+[-–—]\s+""")
+    )
+
+    internal data class RawEpgProgramme(
+        val channelId: String,
+        val channelNumber: Int,
+        val channelName: String,
+        val title: String,
+        val subTitle: String,
+        val desc: String,
+        val startMs: Long,
+        val stopMs: Long
+    )
+
+    suspend fun fetchTodayBeinMatches(
+        nowMs: Long = System.currentTimeMillis()
+    ): Result<List<SportMatch>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val (dayStartMs, dayEndMs) = computeLocalDayBounds(nowMs)
+            var parsedMatches: List<SportMatch> = emptyList()
+            var lastError: Throwable? = null
+
+            for (url in PRIMARY_EPG_URLS) {
+                try {
+                    val fetched = fetchAndParseXmltvUrl(url, dayStartMs, dayEndMs, nowMs)
+                    if (fetched.isNotEmpty()) {
+                        parsedMatches = fetched
+                        break
+                    }
+                } catch (t: Throwable) {
+                    if (t is kotlinx.coroutines.CancellationException) throw t
+                    lastError = t
+                }
+            }
+
+            if (parsedMatches.isEmpty()) {
+                val fallback = runCatching {
+                    fetchBeinWebFallbackMatches(nowMs, dayStartMs, dayEndMs)
+                }.getOrDefault(emptyList())
+                if (fallback.isNotEmpty()) {
+                    parsedMatches = fallback
+                } else if (lastError != null) {
+                    throw lastError
+                }
+            }
+
+            enrichWithLogosAndOrder(parsedMatches, nowMs)
+        }
+    }
+
+    private fun fetchAndParseXmltvUrl(
+        url: String,
+        dayStartMs: Long,
+        dayEndMs: Long,
+        nowMs: Long
+    ): List<SportMatch> {
+        val req = Request.Builder()
+            .url(url)
+            .cacheControl(CacheControl.FORCE_NETWORK)
+            .header("User-Agent", MatchRepository.DEFAULT_USER_AGENT)
+            .header("Accept", "application/xml,text/xml,application/gzip,*/*;q=0.9")
+            .build()
+
+        epgClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw java.io.IOException("EPG HTTP ${resp.code}")
+            }
+            val rawStream = resp.body?.byteStream() ?: return emptyList()
+            val buffered = BufferedInputStream(rawStream, 16 * 1024)
+            buffered.mark(4)
+            val b0 = buffered.read()
+            val b1 = buffered.read()
+            buffered.reset()
+            val isGzip = (b0 == 0x1F && b1 == 0x8B)
+            val xmlStream: InputStream = if (isGzip) {
+                GZIPInputStream(buffered, 16 * 1024)
+            } else {
+                buffered
+            }
+            xmlStream.use { stream ->
+                val parser = XmlPullParserFactory.newInstance().apply {
+                    isNamespaceAware = false
+                }.newPullParser()
+                parser.setInput(stream, "UTF-8")
+                return parseXmltvFromParser(parser, dayStartMs, dayEndMs, nowMs)
+            }
+        }
+    }
+
+    internal fun parseXmltvText(
+        xmlText: String,
+        dayStartMs: Long,
+        dayEndMs: Long,
+        nowMs: Long
+    ): List<SportMatch> {
+        val parser = XmlPullParserFactory.newInstance().apply {
+            isNamespaceAware = false
+        }.newPullParser()
+        parser.setInput(StringReader(xmlText))
+        return parseXmltvFromParser(parser, dayStartMs, dayEndMs, nowMs)
+    }
+
+    private fun parseXmltvFromParser(
+        parser: XmlPullParser,
+        dayStartMs: Long,
+        dayEndMs: Long,
+        nowMs: Long
+    ): List<SportMatch> {
+        // channelId -> Pair(channelNumber 1..9, displayName)
+        val arabicBeinChannels = LinkedHashMap<String, Pair<Int, String>>(12)
+        val programmes = ArrayList<RawEpgProgramme>(48)
+
+        var eventType = parser.eventType
+        var currentTag: String? = null
+        var inChannel = false
+        var inProgramme = false
+
+        var curChanId = ""
+        var curChanDisplays = ArrayList<String>(2)
+
+        var progChanId = ""
+        var progStartStr = ""
+        var progStopStr = ""
+        var progTitle = ""
+        var progSubTitle = ""
+        var progDesc = ""
+
+        val textBuf = StringBuilder(128)
+
+        while (eventType != XmlPullParser.END_DOCUMENT) {
+            when (eventType) {
+                XmlPullParser.START_TAG -> {
+                    val tag = parser.name?.lowercase(Locale.US).orEmpty()
+                    currentTag = tag
+                    textBuf.setLength(0)
+                    when (tag) {
+                        "channel" -> {
+                            inChannel = true
+                            curChanId = parser.getAttributeValue(null, "id")?.trim().orEmpty()
+                            curChanDisplays.clear()
+                        }
+                        "programme" -> {
+                            val chId = parser.getAttributeValue(null, "channel")?.trim().orEmpty()
+                            if (arabicBeinChannels.containsKey(chId)) {
+                                inProgramme = true
+                                progChanId = chId
+                                progStartStr = parser.getAttributeValue(null, "start")?.trim().orEmpty()
+                                progStopStr = parser.getAttributeValue(null, "stop")?.trim().orEmpty()
+                                progTitle = ""
+                                progSubTitle = ""
+                                progDesc = ""
+                            }
+                        }
+                    }
+                }
+
+                XmlPullParser.TEXT -> {
+                    if (inChannel || inProgramme) {
+                        textBuf.append(parser.text.orEmpty())
+                    }
+                }
+
+                XmlPullParser.END_TAG -> {
+                    val tag = parser.name?.lowercase(Locale.US).orEmpty()
+                    val text = textBuf.toString().trim()
+                    if (inChannel) {
+                        when (tag) {
+                            "display-name" -> if (text.isNotEmpty()) curChanDisplays.add(text)
+                            "channel" -> {
+                                val mapped = resolveArabicBeinChannel1To9(curChanId, curChanDisplays)
+                                if (mapped != null) {
+                                    arabicBeinChannels[curChanId] = mapped
+                                }
+                                inChannel = false
+                            }
+                        }
+                    } else if (inProgramme) {
+                        when (tag) {
+                            "title" -> if (progTitle.isEmpty()) progTitle = text
+                            "sub-title" -> if (progSubTitle.isEmpty()) progSubTitle = text
+                            "desc" -> if (progDesc.isEmpty()) progDesc = text
+                            "programme" -> {
+                                inProgramme = false
+                                val chanInfo = arabicBeinChannels[progChanId]
+                                if (chanInfo != null) {
+                                    val startMs = parseXmltvEpochMs(progStartStr)
+                                    val rawStopMs = parseXmltvEpochMs(progStopStr)
+                                    val stopMs = if (rawStopMs > startMs) rawStopMs else startMs + 115L * 60_000L
+                                    if (startMs > 0L && overlapsDayWindow(startMs, stopMs, dayStartMs, dayEndMs)) {
+                                        programmes.add(
+                                            RawEpgProgramme(
+                                                channelId = progChanId,
+                                                channelNumber = chanInfo.first,
+                                                channelName = chanInfo.second,
+                                                title = progTitle,
+                                                subTitle = progSubTitle,
+                                                desc = progDesc,
+                                                startMs = startMs,
+                                                stopMs = stopMs
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    textBuf.setLength(0)
+                    currentTag = null
+                }
+            }
+            eventType = parser.next()
+        }
+
+        val matches = ArrayList<SportMatch>(programmes.size)
+        val seenKeys = HashSet<String>(programmes.size)
+        val timeFormatter = localTimeFmt.get()
+
+        for (prog in programmes) {
+            val match = convertProgrammeToMatch(prog, nowMs, timeFormatter) ?: continue
+            val dedupeKey = "${match.beinChannelNumber}:${match.startEpochMs}:${match.homeName}:${match.awayName}"
+            if (seenKeys.add(dedupeKey)) {
+                matches.add(match)
+            }
+        }
+        return matches
+    }
+
+    /**
+     * Strictly resolves Arabic beIN SPORTS channels 1..9 only.
+     * Excludes `_EN` / `_FR` / `_TR` / `XTRA` / `MAX` / `NEWS` feeds so the matches grid
+     * reflects only official Arabic beIN SPORTS 1..9 broadcasts.
+     */
+    internal fun resolveArabicBeinChannel1To9(
+        channelId: String,
+        displayNames: List<String>
+    ): Pair<Int, String>? {
+        val idLower = channelId.lowercase(Locale.US)
+        val joinedDisplay = displayNames.joinToString(" ").trim()
+        val combinedLower = "$idLower ${joinedDisplay.lowercase(Locale.US)}"
+
+        if (!combinedLower.contains("bein")) return null
+        if (combinedLower.contains("xtra") ||
+            combinedLower.contains("extra") ||
+            combinedLower.contains("news") ||
+            combinedLower.contains("afc") ||
+            combinedLower.contains("nba")
+        ) {
+            return null
+        }
+
+        for (marker in EXCLUDED_LANG_MARKERS) {
+            if (idLower.contains(marker) || combinedLower.contains(marker)) {
+                return null
+            }
+        }
+
+        val hasArabicIndicator = idLower.contains("_ar") ||
+            idLower.contains(".ar") ||
+            joinedDisplay.any { it in '\u0600'..'\u06FF' } ||
+            combinedLower.contains("arabic") ||
+            combinedLower.contains("العربية")
+        if (!hasArabicIndicator) return null
+
+        val normalizedDigitsId = normalizeArabicDigits(channelId).let {
+            SPORTS66_REGEX.replace(it, "SPORTS6")
+        }
+        val normalizedDigitsDisplay = normalizeArabicDigits(joinedDisplay).let {
+            SPORTS66_REGEX.replace(it, "SPORTS6")
+        }
+
+        val chNum = extractChannelNumber1To9(normalizedDigitsId)
+            ?: extractChannelNumber1To9(normalizedDigitsDisplay)
+            ?: return null
+
+        val label = displayNames.firstOrNull { it.isNotBlank() }?.trim() ?: "beIN SPORTS $chNum"
+        return chNum to label
+    }
+
+    private fun extractChannelNumber1To9(raw: String): Int? {
+        if (raw.isBlank()) return null
+        val no4k = raw.replace(Regex("""\b4k\b""", RegexOption.IGNORE_CASE), " ")
+        BEIN_CHAN_NUM_REGEX.find(no4k)?.groupValues?.get(1)?.toIntOrNull()?.let {
+            if (it in 1..9) return it
+        }
+        val allDigits = ISOLATED_DIGIT_REGEX.findAll(no4k).mapNotNull { it.groupValues[1].toIntOrNull() }.toList()
+        return if (allDigits.size == 1 && allDigits[0] in 1..9) allDigits[0] else null
+    }
+
+    internal fun convertProgrammeToMatch(
+        prog: RawEpgProgramme,
+        nowMs: Long,
+        timeFormatter: SimpleDateFormat?
+    ): SportMatch? {
+        val rawCombined = listOf(prog.title, prog.subTitle, prog.desc)
+            .filter { it.isNotBlank() }
+            .joinToString(" | ")
+        val lowerCombined = rawCombined.lowercase(Locale.US)
+
+        val isExcludedProgram = NON_MATCH_PREFIX_OR_WORD.any { word ->
+            prog.title.lowercase(Locale.US).startsWith(word) ||
+                prog.title.lowercase(Locale.US).contains(" $word") ||
+                lowerCombined.contains(word) && !hasMatchSeparator(prog.title)
+        }
+        if (isExcludedProgram) return null
+
+        val (home, away) = extractTeams(prog.title, prog.subTitle, prog.desc) ?: return null
+        val scores = extractScoreIfFinished(prog.title, prog.desc, nowMs >= prog.stopMs)
+
+        val status = when {
+            nowMs >= prog.stopMs -> MatchStatus.FINISHED
+            nowMs in prog.startMs until prog.stopMs -> MatchStatus.LIVE
+            prog.startMs - nowMs in 1L..20L * 60_000L -> MatchStatus.COMING_SOON
+            else -> MatchStatus.NOT_STARTED
+        }
+
+        val localTime = runCatching {
+            timeFormatter?.format(Date(prog.startMs)).orEmpty()
+        }.getOrDefault("")
+
+        return SportMatch(
+            id = "bein_ar_${prog.channelNumber}_${prog.startMs}",
+            externalMatchId = "bein_ch_${prog.channelNumber}",
+            homeName = home,
+            awayName = away,
+            homeLogo = "",
+            awayLogo = "",
+            homeScore = scores?.first,
+            awayScore = scores?.second,
+            rawTimeText = localTime.ifBlank { "TBD" },
+            startEpochMs = prog.startMs,
+            localTimeText = localTime.ifBlank { "TBD" },
+            status = status,
+            watchUrl = "bein://channel/${prog.channelNumber}",
+            stopEpochMs = prog.stopMs,
+            beinChannelNumber = prog.channelNumber,
+            channelLabel = "beIN SPORTS ${prog.channelNumber}"
+        )
+    }
+
+    internal fun extractTeams(title: String, subTitle: String, desc: String): Pair<String, String>? {
+        val candidates = listOf(title, subTitle, desc).filter { it.isNotBlank() }
+        for (raw in candidates) {
+            var cleaned = raw.trim()
+            cleaned = LIVE_TAG_REGEX.replace(cleaned, "")
+            // If prefix looks like "الدوري الإنجليزي: أرسنال ضد تشيلسي", unwrap after ':'/'|'
+            val prefixed = LEAGUE_PREFIX_REGEX.find(cleaned)
+            if (prefixed != null && hasMatchSeparator(prefixed.groupValues[1])) {
+                cleaned = prefixed.groupValues[1].trim()
+            }
+            cleaned = cleaned.replace(Regex("""\([^)]*\)"""), " ").trim()
+
+            for (regex in TEAM_SPLIT_PATTERNS) {
+                val parts = cleaned.split(regex, limit = 2)
+                if (parts.size == 2) {
+                    val left = cleanTeamPiece(parts[0])
+                    val right = cleanTeamPiece(parts[1])
+                    if (isValidTeamPiece(left) && isValidTeamPiece(right)) {
+                        return left to right
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    private fun hasMatchSeparator(text: String): Boolean {
+        return TEAM_SPLIT_PATTERNS.any { it.containsMatchIn(text) }
+    }
+
+    private fun cleanTeamPiece(piece: String): String {
+        return piece
+            .substringBefore("|")
+            .substringBefore("(")
+            .replace(Regex("""\b\d{1,2}\s*[-:]\s*\d{1,2}\b"""), "")
+            .replace(Regex("""^[:\-–—\s]+|[:\-–—\s]+$"""), "")
+            .trim()
+    }
+
+    private fun isValidTeamPiece(name: String): Boolean {
+        if (name.length < 2 || name.length > 46) return false
+        if (name.all { it.isDigit() || !it.isLetterOrDigit() }) return false
+        return true
+    }
+
+    private fun extractScoreIfFinished(
+        title: String,
+        desc: String,
+        isEnded: Boolean
+    ): Pair<String, String>? {
+        if (!isEnded) return null
+        val m = SCORE_REGEX.find(title) ?: SCORE_REGEX.find(desc) ?: return null
+        return m.groupValues[1] to m.groupValues[2]
+    }
+
+    private suspend fun enrichWithLogosAndOrder(
+        rawMatches: List<SportMatch>,
+        nowMs: Long
+    ): List<SportMatch> = coroutineScope {
+        if (rawMatches.isEmpty()) return@coroutineScope emptyList()
+
+        val scoreboard = runCatching {
+            FootballTeamLogoResolver.getTodayScoreboard(epgClient, nowMs)
+        }.getOrDefault(emptyList())
+
+        val semaphore = Semaphore(6)
+        val enriched = rawMatches.map { match ->
+            async(Dispatchers.IO) {
+                semaphore.withPermit {
+                    val fx = FootballTeamLogoResolver.matchScoreboardFixture(
+                        homeRaw = match.homeName,
+                        awayRaw = match.awayName,
+                        scoreboard = scoreboard
+                    )
+                    val homeLogo = fx?.homeLogo?.takeIf { it.isNotBlank() }
+                        ?: FootballTeamLogoResolver.resolveLogoUrl(epgClient, match.homeName, scoreboard)
+                    val awayLogo = fx?.awayLogo?.takeIf { it.isNotBlank() }
+                        ?: FootballTeamLogoResolver.resolveLogoUrl(epgClient, match.awayName, scoreboard)
+
+                    val finalHomeScore = match.homeScore ?: fx?.homeScore
+                    val finalAwayScore = match.awayScore ?: fx?.awayScore
+                    val updatedStatus = when {
+                        fx?.isCompleted == true && nowMs >= match.startEpochMs -> MatchStatus.FINISHED
+                        match.status == MatchStatus.FINISHED -> MatchStatus.FINISHED
+                        fx?.isLive == true -> MatchStatus.LIVE
+                        else -> match.status
+                    }
+                    match.copy(
+                        homeLogo = homeLogo,
+                        awayLogo = awayLogo,
+                        homeScore = finalHomeScore,
+                        awayScore = finalAwayScore,
+                        status = updatedStatus
+                    )
+                }
+            }
+        }.awaitAll()
+
+        enriched.sortedWith(
+            compareBy<SportMatch> { m ->
+                when {
+                    m.isLiveNow(nowMs) -> 0
+                    m.status != MatchStatus.FINISHED && !(m.stopEpochMs > m.startEpochMs && nowMs >= m.stopEpochMs) -> 1
+                    else -> 2
+                }
+            }.thenBy { m ->
+                if (m.status == MatchStatus.FINISHED) -m.startEpochMs else m.startEpochMs
+            }.thenBy { it.beinChannelNumber }
+        )
+    }
+
+    /**
+     * Secondary Arabic fallback: scrapes public beIN official Arabic today's schedule page if XMLTV
+     * servers are temporarily down. Returns empty cleanly if HTML structure isn't match-populated.
+     */
+    private fun fetchBeinWebFallbackMatches(
+        nowMs: Long,
+        dayStartMs: Long,
+        dayEndMs: Long
+    ): List<SportMatch> {
+        val urls = listOf(
+            "https://www.bein.com/ar/todays-schedule/",
+            "https://www.bein.com/ar/epg/"
+        )
+        for (url in urls) {
+            val html = runCatching {
+                val req = Request.Builder()
+                    .url(url)
+                    .cacheControl(CacheControl.FORCE_NETWORK)
+                    .header("User-Agent", MatchRepository.DEFAULT_USER_AGENT)
+                    .header("Accept-Language", "ar,en-US;q=0.7")
+                    .build()
+                epgClient.newCall(req).execute().use { resp ->
+                    if (resp.isSuccessful) resp.body?.string().orEmpty() else ""
+                }
+            }.getOrDefault("")
+            if (html.isBlank()) continue
+
+            val parsed = parseBeinArabicHtmlSchedule(html, nowMs, dayStartMs)
+            if (parsed.isNotEmpty()) return parsed
+        }
+        return emptyList()
+    }
+
+    private fun parseBeinArabicHtmlSchedule(
+        html: String,
+        nowMs: Long,
+        dayStartMs: Long
+    ): List<SportMatch> {
+        val itemRegex = Regex(
+            """beIN\s*SPORTS\s*(?:HD\s*)?([1-9])(?![0-9]).{0,220}?(\d{1,2}:\d{2}).{0,180}?([^\n<>]{4,80}?(?:\s+(?:ضد|أمام|vs|x)\s+|[-–×])[^\n<>]{4,80})""",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+        )
+        val out = ArrayList<SportMatch>()
+        val seen = HashSet<String>()
+        val timeFmt = localTimeFmt.get()
+        for (m in itemRegex.findAll(html)) {
+            val ch = m.groupValues[1].toIntOrNull() ?: continue
+            val hhmm = m.groupValues[2].trim()
+            val titleRaw = m.groupValues[3].replace(Regex("<[^>]*>"), "").trim()
+            val teams = extractTeams(titleRaw, "", "") ?: continue
+            val startMs = parseTodayClockMs(hhmm, dayStartMs)
+            if (startMs <= 0L) continue
+            val stopMs = startMs + 115L * 60_000L
+            val status = when {
+                nowMs >= stopMs -> MatchStatus.FINISHED
+                nowMs in startMs until stopMs -> MatchStatus.LIVE
+                else -> MatchStatus.NOT_STARTED
+            }
+            val localTime = runCatching { timeFmt?.format(Date(startMs)).orEmpty() }.getOrDefault(hhmm)
+            val id = "bein_ar_web_${ch}_$startMs"
+            if (seen.add(id)) {
+                out.add(
+                    SportMatch(
+                        id = id,
+                        externalMatchId = "bein_ch_$ch",
+                        homeName = teams.first,
+                        awayName = teams.second,
+                        homeLogo = "",
+                        awayLogo = "",
+                        rawTimeText = localTime,
+                        startEpochMs = startMs,
+                        localTimeText = localTime,
+                        status = status,
+                        watchUrl = "bein://channel/$ch",
+                        stopEpochMs = stopMs,
+                        beinChannelNumber = ch,
+                        channelLabel = "beIN SPORTS $ch"
+                    )
+                )
+            }
+        }
+        return out
+    }
+
+    internal fun parseXmltvEpochMs(raw: String): Long {
+        val clean = raw.trim()
+        if (clean.isEmpty()) return 0L
+        xmltvOffsetFmts.get()?.forEach { fmt ->
+            runCatching { fmt.parse(clean) }.getOrNull()?.let { return it.time }
+        }
+        val compact = clean.substringBefore(' ').trim()
+        if (compact.length >= 14) {
+            runCatching { xmltvNoOffsetFmt.get()?.parse(compact.substring(0, 14)) }
+                .getOrNull()?.let { return it.time }
+        }
+        return 0L
+    }
+
+    private fun parseTodayClockMs(hhmm: String, dayStartMs: Long): Long {
+        val parts = hhmm.split(':')
+        val h = parts.getOrNull(0)?.toIntOrNull() ?: return 0L
+        val m = parts.getOrNull(1)?.toIntOrNull() ?: return 0L
+        if (h !in 0..23 || m !in 0..59) return 0L
+        val cal = Calendar.getInstance().apply {
+            timeInMillis = dayStartMs
+            set(Calendar.HOUR_OF_DAY, h)
+            set(Calendar.MINUTE, m)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        return cal.timeInMillis
+    }
+
+    internal fun computeLocalDayBounds(nowMs: Long): Pair<Long, Long> {
+        val cal = Calendar.getInstance().apply {
+            timeInMillis = nowMs
+            set(Calendar.HOUR_OF_DAY, 0)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        val start = cal.timeInMillis
+        cal.add(Calendar.DAY_OF_MONTH, 1)
+        val end = cal.timeInMillis
+        return start to end
+    }
+
+    private fun overlapsDayWindow(startMs: Long, stopMs: Long, dayStartMs: Long, dayEndMs: Long): Boolean {
+        val paddedStart = dayStartMs - 60L * 60_000L
+        val paddedEnd = dayEndMs + 3L * 60L * 60_000L
+        return stopMs > dayStartMs && startMs < paddedEnd && stopMs > paddedStart
+    }
+
+    internal fun normalizeArabicDigits(input: String): String {
+        if (input.isEmpty()) return input
+        val sb = StringBuilder(input.length)
+        for (ch in input) {
+            when (ch) {
+                '٠' -> sb.append('0')
+                '١' -> sb.append('1')
+                '٢' -> sb.append('2')
+                '٣' -> sb.append('3')
+                '٤' -> sb.append('4')
+                '٥' -> sb.append('5')
+                '٦' -> sb.append('6')
+                '٧' -> sb.append('7')
+                '٨' -> sb.append('8')
+                '٩' -> sb.append('9')
+                else -> sb.append(ch)
+            }
+        }
+        return sb.toString()
+    }
+}

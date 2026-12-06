@@ -141,6 +141,6 @@ internal class LiveBufferedDataSource(
     }
 
     companion object {
-        const val DEFAULT_BUFFER_SIZE_BYTES = 64 * 1024
+        const val DEFAULT_BUFFER_SIZE_BYTES = 256 * 1024
     }
 }

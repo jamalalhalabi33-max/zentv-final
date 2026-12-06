@@ -59,7 +59,7 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
 
     companion object {
         private const val DATABASE_NAME = "zentv.db"
-        private const val DATABASE_VERSION = 9
+        private const val DATABASE_VERSION = 10
 
         const val TABLE_PLAYLISTS = "playlists"
         const val TABLE_FAVORITE_CHANNELS = "favorite_channels"
@@ -95,6 +95,7 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
         private const val COL_FC_PLAYLIST_ID = "playlist_id"
         private const val COL_FC_PLAYLIST_NAME = "playlist_name"
         private const val COL_FC_CATEGORY_NAME = "category_name"
+        private const val COL_FC_DISPLAY_NAME = "display_name"
         private const val COL_FC_IS_ALL_CHANNELS = "is_all_channels"
         private const val COL_FC_CHANNEL_COUNT = "channel_count"
         private const val COL_FC_CREATED_AT = "created_at"
@@ -197,6 +198,7 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
                 $COL_FC_PLAYLIST_ID TEXT NOT NULL,
                 $COL_FC_PLAYLIST_NAME TEXT NOT NULL,
                 $COL_FC_CATEGORY_NAME TEXT NOT NULL,
+                $COL_FC_DISPLAY_NAME TEXT,
                 $COL_FC_IS_ALL_CHANNELS INTEGER NOT NULL DEFAULT 0,
                 $COL_FC_CHANNEL_COUNT INTEGER NOT NULL DEFAULT 0,
                 $COL_FC_CREATED_AT INTEGER NOT NULL
@@ -246,6 +248,9 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
             )
             createCachedFavoriteCategoryItemsTable(db)
             createChannelLogoAiCacheTable(db)
+        }
+        if (oldVersion < 10) {
+            ensureColumnExists(db, TABLE_FAVORITE_CATEGORIES, COL_FC_DISPLAY_NAME, "TEXT")
         }
     }
 
@@ -924,6 +929,7 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
             val pIdIdx = it.getColumnIndexOrThrow(COL_FC_PLAYLIST_ID)
             val pNameIdx = it.getColumnIndexOrThrow(COL_FC_PLAYLIST_NAME)
             val catIdx = it.getColumnIndexOrThrow(COL_FC_CATEGORY_NAME)
+            val dispIdx = it.getColumnIndex(COL_FC_DISPLAY_NAME)
             val allIdx = it.getColumnIndexOrThrow(COL_FC_IS_ALL_CHANNELS)
             val countIdx = it.getColumnIndexOrThrow(COL_FC_CHANNEL_COUNT)
             val timeIdx = it.getColumnIndexOrThrow(COL_FC_CREATED_AT)
@@ -937,12 +943,71 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
                         categoryName = it.getString(catIdx),
                         isAllChannels = it.getInt(allIdx) == 1,
                         channelCount = it.getInt(countIdx),
-                        createdAt = it.getLong(timeIdx)
+                        createdAt = it.getLong(timeIdx),
+                        displayName = if (dispIdx >= 0) it.getString(dispIdx) else null
                     )
                 )
             }
         }
         return list
+    }
+
+    fun renameFavoriteCategory(favoriteCategoryId: String, newName: String): Boolean {
+        val trimmed = newName.trim()
+        if (trimmed.isEmpty()) return false
+        val db = writableDatabase
+        val cv = ContentValues().apply { put(COL_FC_DISPLAY_NAME, trimmed) }
+        return db.update(TABLE_FAVORITE_CATEGORIES, cv, "$COL_FC_ID = ?", arrayOf(favoriteCategoryId)) > 0
+    }
+
+    fun renameFavoriteChannel(channelId: String, newName: String): Boolean {
+        val trimmed = newName.trim()
+        if (trimmed.isEmpty()) return false
+        val db = writableDatabase
+        val cv = ContentValues().apply { put(COL_C_NAME, trimmed) }
+        return db.update(TABLE_FAVORITE_CHANNELS, cv, "$COL_C_ID = ?", arrayOf(channelId)) > 0
+    }
+
+    fun updateFavoriteChannelLogo(channelId: String, newLogoUrl: String?): Boolean {
+        val clean = newLogoUrl?.trim()?.takeIf { it.isNotEmpty() }
+        val db = writableDatabase
+        val cv = ContentValues().apply {
+            if (clean != null) {
+                put(COL_C_LOGO_URL, clean)
+                put("has_provider_logo", 1)
+                put("ai_logo_status", LOGO_STATUS_RESOLVED)
+            } else {
+                putNull(COL_C_LOGO_URL)
+                put("has_provider_logo", 0)
+                put("ai_logo_status", LOGO_STATUS_UNCHECKED)
+            }
+        }
+        return db.update(TABLE_FAVORITE_CHANNELS, cv, "$COL_C_ID = ?", arrayOf(channelId)) > 0
+    }
+
+    fun renameStalkerFavorite(favoriteId: String, newName: String): Boolean {
+        val trimmed = newName.trim()
+        if (trimmed.isEmpty()) return false
+        val db = writableDatabase
+        val cv = ContentValues().apply { put("name", trimmed) }
+        return db.update(TABLE_STALKER_FAVORITES, cv, "id = ?", arrayOf(favoriteId)) > 0
+    }
+
+    fun updateStalkerFavoriteLogo(favoriteId: String, newLogoUrl: String?): Boolean {
+        val clean = newLogoUrl?.trim()?.takeIf { it.isNotEmpty() }
+        val db = writableDatabase
+        val cv = ContentValues().apply {
+            if (clean != null) {
+                put("logo_url", clean)
+                put("has_provider_logo", 1)
+                put("ai_logo_status", LOGO_STATUS_RESOLVED)
+            } else {
+                putNull("logo_url")
+                put("has_provider_logo", 0)
+                put("ai_logo_status", LOGO_STATUS_UNCHECKED)
+            }
+        }
+        return db.update(TABLE_STALKER_FAVORITES, cv, "id = ?", arrayOf(favoriteId)) > 0
     }
 
     private fun readFavoriteChannelsFromCursor(cursor: Cursor, outList: MutableList<Channel>) {

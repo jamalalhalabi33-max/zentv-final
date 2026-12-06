@@ -79,4 +79,24 @@
     <string name="vod_dismiss">Dismiss</string>
     <string name="error_url_download">Download failed</string>
     <string name="error_file_read">Read failed</string>
+    <string name="fav_opt_change_image">Change channel image</string>
+    <string name="fav_opt_rename_channel">Rename channel</string>
+    <string name="fav_opt_remove_channel">Remove channel from favorites</string>
+    <string name="fav_opt_rename_category">Rename category</string>
+    <string name="fav_opt_remove_category">Remove from favorites</string>
+    <string name="fav_image_dialog_title">Change Channel Image</string>
+    <string name="fav_image_dialog_label">Image URL</string>
+    <string name="fav_image_dialog_hint">Paste CDN image link (PNG, SVG, WebP, JPG) or code…</string>
+    <string name="fav_image_invalid_url">Enter a valid http(s)://, //cdn…, data:image/, or &lt;img src=…&gt; link</string>
+    <string name="setting_matches_source_title">Matches Source</string>
+    <string name="matches_source_dialog_title">Matches Source</string>
+    <string name="match_source_default_name">Default</string>
+    <string name="match_source_bein_name">beIN SPORTS</string>
+    <string name="match_source_bein_badge">BEIN SPORTS</string>
+    <string name="match_source_bein_subtitle">Arabic EPG (beIN 1–9)</string>
+    <string name="match_source_default_subtitle">Built-in Live Sports</string>
+    <string name="bein_pick_category_header">Select your beIN SPORTS 1–9 Favorites category</string>
+    <string name="bein_pick_category_empty">No Favorite categories found. Star your beIN SPORTS category in Home first.</string>
+    <string name="bein_setup_required_toast">Select your beIN SPORTS 1–9 Favorites category first</string>
+    <string name="bein_channel_missing_toast">beIN SPORTS %1$d was not found in the selected Favorites category</string>
 </resources>

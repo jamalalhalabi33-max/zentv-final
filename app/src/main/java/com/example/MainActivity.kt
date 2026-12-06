@@ -54,6 +54,9 @@ import com.example.ai.configureAppCheck
 import com.example.data.db.ChannelPagingSource
 import com.example.data.db.ZenDatabaseHelper
 import com.example.data.image.TvImageLoader
+import com.example.data.matches.BeinArabicEpgRepository
+import com.example.data.matches.BeinChannelResolver
+import com.example.data.matches.BeinChannelTarget
 import com.example.data.matches.MatchRepository
 import com.example.data.matches.SportMatch
 import com.example.data.model.CategorySummary
@@ -62,10 +65,12 @@ import com.example.data.model.FavoriteCategory
 import com.example.data.model.Playlist
 import com.example.data.search.SearchMatcher
 import com.example.data.settings.LiveFrameMotionMode
+import com.example.data.settings.MatchSourceMode
 import com.example.data.settings.SettingsManager
 import com.example.data.settings.StarterTab
 import com.example.data.stalker.StalkerFavorite
 import com.example.data.stalker.StalkerItemKind
+import com.example.data.stalker.StalkerPlaybackContext
 import com.example.data.stalker.StalkerPortal
 import com.example.data.stalker.StalkerPortalClient
 import com.example.player.PlayerActivity
@@ -81,6 +86,7 @@ import com.example.ui.adapter.PlayerAdapter
 import com.example.ui.dialog.AddPlaylistDialog
 import com.example.ui.dialog.AddSourceTypeDialog
 import com.example.ui.dialog.GeminiApiKeyDialog
+import com.example.ui.dialog.MatchesSourceDialog
 import com.example.ui.dialog.StarterTabPickerDialog
 import com.example.ui.stalker.StalkerController
 import com.example.ui.util.FocusUtils
@@ -1563,7 +1569,7 @@ class MainActivity : FragmentActivity() {
                 lastSelectedFavId = favCat.id
                 openFavoriteCategory(favCat, fromFavoritesTab = true)
             },
-            onCategoryLongClick = { favCat -> removeFavoriteCategoryFromTab(favCat) },
+            onCategoryLongClick = { favCat -> showFavoriteCategoryOptionsMenu(favCat) },
             onChannelClick = { channel, pos ->
                 lastPlayedInFavorites = true
                 lastPlayedInStalker = false
@@ -1584,7 +1590,9 @@ class MainActivity : FragmentActivity() {
                 lastSelectedFavId = fav.id
                 stalkerController.openFavorite(fav, pos)
             },
-            onStalkerFavoriteRemove = { fav, _ -> removeStalkerFavoriteFromTab(fav) }
+            onStalkerFavoriteRemove = { fav, _ -> removeStalkerFavoriteFromTab(fav) },
+            onChannelLongClick = { channel, pos -> showFavoriteChannelOptionsMenu(channel, pos) },
+            onStalkerFavoriteLongClick = { fav, pos -> showStalkerFavoriteOptionsMenu(fav, pos) }
         )
         rvFavorites.adapter = favoritesAdapter
 
@@ -1604,6 +1612,7 @@ class MainActivity : FragmentActivity() {
                 settingsManager.setLiveFrameMotionMode(mode)
             },
             onStarterTabClick = { showStarterTabPickerDialog() },
+            onMatchSourceClick = { showMatchesSourcePickerDialog() },
             onGeminiApiKeyClick = {
                 GeminiApiKeyDialog(
                     context = this,
@@ -2787,7 +2796,10 @@ class MainActivity : FragmentActivity() {
                             if (tvMainTitle.typeface !== unboundedRegular) tvMainTitle.typeface = unboundedRegular
                             setMainTitleSizeSp(if (!isTv && screenWidthDp < 480) 16f else 18f)
                             val pName = activePlaylist?.name ?: ""
-                            val catName = activeCategory ?: getString(R.string.category_all)
+                            val allLabel = getString(R.string.category_all)
+                            val catName = showingCachedFavoriteCategory?.effectiveName(allLabel)
+                                ?: activeCategory
+                                ?: allLabel
                             val nextTitle = "$pName • $catName"
                             if (tvMainTitle.text?.toString() != nextTitle) tvMainTitle.text = nextTitle
                             val nextCrumb = if (returnToFavoritesOnBack) {
@@ -3141,8 +3153,9 @@ class MainActivity : FragmentActivity() {
         val totalCats = categories.size + stkContainers.size
         if (totalCats > 0) {
             items.add(FavoriteListItem.Header(getString(R.string.favorites_categories_header), totalCats))
+            val allLabel = getString(R.string.category_all)
             for (cat in categories) {
-                val title = if (cat.isAllChannels) getString(R.string.category_all) else cat.categoryName
+                val title = cat.effectiveName(allLabel)
                 items.add(FavoriteListItem.CategoryItem(cat, title))
             }
             for (fav in stkContainers) {
@@ -3253,7 +3266,7 @@ class MainActivity : FragmentActivity() {
             buildFavoriteItems(raw.categories, raw.channels, raw.stalkerFavs, raw.headersByPortal)
         } else {
             val filteredCats = SearchMatcher.filterAndRank(raw.categories, query) { cat ->
-                val title = if (cat.isAllChannels) allLabel else cat.categoryName
+                val title = cat.effectiveName(allLabel)
                 if (cat.playlistName.isNotBlank()) "$title ${cat.playlistName}" else title
             }
             val filteredChs = SearchMatcher.filterAndRank(raw.channels, query) { it.name }
@@ -3448,6 +3461,170 @@ class MainActivity : FragmentActivity() {
         }
     }
 
+    private fun showFavoriteChannelOptionsMenu(channel: Channel, position: Int) {
+        com.example.ui.FavoriteMenuDialogs.showOptionsMenu(
+            activity = this,
+            title = channel.name,
+            subtitle = channel.playlistName,
+            isCategory = false,
+            onChangeImage = {
+                com.example.ui.FavoriteMenuDialogs.showChangeImageDialog(
+                    activity = this,
+                    channelName = channel.name,
+                    currentLogoUrl = channel.logoUrl
+                ) { newUrl ->
+                    updateFavoriteChannelImage(channel, position, newUrl)
+                }
+            },
+            onRename = {
+                com.example.ui.FavoriteMenuDialogs.showRenameDialog(
+                    activity = this,
+                    dialogTitle = getString(R.string.fav_opt_rename_channel),
+                    inputLabel = "Channel Name",
+                    currentName = channel.name
+                ) { newName ->
+                    lifecycleScope.launch {
+                        withContext(Dispatchers.IO) {
+                            db.renameFavoriteChannel(channel.id, newName)
+                        }
+                        favoritesDirty = true
+                        loadFavorites(
+                            focusGrid = true,
+                            restorePosition = position,
+                            restoreChannelId = channel.id
+                        )
+                    }
+                }
+            },
+            onRemove = {
+                toggleFavoriteInFavoritesTab(channel, position)
+            }
+        )
+    }
+
+    private fun updateFavoriteChannelImage(channel: Channel, position: Int, newLogoUrl: String) {
+        val oldUrl = channel.logoUrl
+        lifecycleScope.launch {
+            withContext(Dispatchers.IO) {
+                db.updateFavoriteChannelLogo(channel.id, newLogoUrl)
+                val loader = TvImageLoader.get(this@MainActivity)
+                if (!oldUrl.isNullOrBlank() && oldUrl != newLogoUrl && !db.isLogoUrlStillReferencedInFavorites(oldUrl)) {
+                    loader.evictLogo(oldUrl, deletePermanent = true, context = this@MainActivity)
+                }
+                loader.evictLogo(newLogoUrl, deletePermanent = false, context = this@MainActivity)
+                loader.cacheFavoriteLogoPermanently(this@MainActivity, newLogoUrl)
+            }
+            favoritesDirty = true
+            loadFavorites(
+                focusGrid = true,
+                restorePosition = position,
+                restoreChannelId = channel.id
+            )
+        }
+    }
+
+    private fun showFavoriteCategoryOptionsMenu(favCat: FavoriteCategory) {
+        val currentDisplay = favCat.effectiveName(getString(R.string.category_all))
+        com.example.ui.FavoriteMenuDialogs.showOptionsMenu(
+            activity = this,
+            title = currentDisplay,
+            subtitle = favCat.playlistName,
+            isCategory = true,
+            onRename = {
+                com.example.ui.FavoriteMenuDialogs.showRenameDialog(
+                    activity = this,
+                    dialogTitle = getString(R.string.fav_opt_rename_category),
+                    inputLabel = "Category Name",
+                    currentName = currentDisplay
+                ) { newName ->
+                    lifecycleScope.launch {
+                        withContext(Dispatchers.IO) {
+                            db.renameFavoriteCategory(favCat.id, newName)
+                        }
+                        favoritesDirty = true
+                        loadFavorites(focusGrid = true, restoreChannelId = favCat.id)
+                    }
+                }
+            },
+            onRemove = {
+                removeFavoriteCategoryFromTab(favCat)
+            }
+        )
+    }
+
+    private fun showStalkerFavoriteOptionsMenu(fav: StalkerFavorite, position: Int) {
+        val isCategoryOrFolder = fav.itemKind == StalkerItemKind.CATEGORY || fav.itemKind == StalkerItemKind.FOLDER
+        com.example.ui.FavoriteMenuDialogs.showOptionsMenu(
+            activity = this,
+            title = fav.name,
+            subtitle = fav.portalName,
+            isCategory = isCategoryOrFolder,
+            onChangeImage = if (isCategoryOrFolder) null else {
+                {
+                    com.example.ui.FavoriteMenuDialogs.showChangeImageDialog(
+                        activity = this,
+                        channelName = fav.name,
+                        currentLogoUrl = fav.logoUrl
+                    ) { newUrl ->
+                        updateStalkerFavoriteImage(fav, position, newUrl)
+                    }
+                }
+            },
+            onRename = {
+                val renameTitle = if (isCategoryOrFolder) {
+                    getString(R.string.fav_opt_rename_category)
+                } else {
+                    getString(R.string.fav_opt_rename_channel)
+                }
+                val inputLbl = if (isCategoryOrFolder) "Category Name" else "Channel Name"
+                com.example.ui.FavoriteMenuDialogs.showRenameDialog(
+                    activity = this,
+                    dialogTitle = renameTitle,
+                    inputLabel = inputLbl,
+                    currentName = fav.name
+                ) { newName ->
+                    lifecycleScope.launch {
+                        withContext(Dispatchers.IO) {
+                            db.renameStalkerFavorite(fav.id, newName)
+                        }
+                        favoritesDirty = true
+                        loadFavorites(
+                            focusGrid = true,
+                            restorePosition = position,
+                            restoreChannelId = fav.id
+                        )
+                    }
+                }
+            },
+            onRemove = {
+                removeStalkerFavoriteFromTab(fav)
+            }
+        )
+    }
+
+    private fun updateStalkerFavoriteImage(fav: StalkerFavorite, position: Int, newLogoUrl: String) {
+        val oldUrl = fav.logoUrl
+        lifecycleScope.launch {
+            withContext(Dispatchers.IO) {
+                db.updateStalkerFavoriteLogo(fav.id, newLogoUrl)
+                val loader = TvImageLoader.get(this@MainActivity)
+                if (!oldUrl.isNullOrBlank() && oldUrl != newLogoUrl && !db.isLogoUrlStillReferencedInFavorites(oldUrl)) {
+                    loader.evictLogo(oldUrl, deletePermanent = true, context = this@MainActivity)
+                }
+                loader.evictLogo(newLogoUrl, deletePermanent = false, context = this@MainActivity)
+                val portal = db.getStalkerPortalById(fav.portalId)
+                val headers = if (portal != null) StalkerPortalClient.buildImageHeaders(portal) else emptyMap()
+                loader.cacheFavoriteLogoPermanently(this@MainActivity, newLogoUrl, headers)
+            }
+            favoritesDirty = true
+            loadFavorites(
+                focusGrid = true,
+                restorePosition = position,
+                restoreChannelId = fav.id
+            )
+        }
+    }
+
     private fun removeFavoriteCategoryFromTab(favCat: FavoriteCategory) {
         m3uCategoryCacheJobs.remove(favCat.id)?.cancel()
         lifecycleScope.launch {
@@ -3537,7 +3714,10 @@ class MainActivity : FragmentActivity() {
 
         matchesLoadJob = lifecycleScope.launch {
             try {
-                val result = MatchRepository.fetchTodayMatches()
+                val result = when (settingsManager.getMatchSourceMode()) {
+                    MatchSourceMode.BEIN_SPORTS_AR -> BeinArabicEpgRepository.fetchTodayBeinMatches()
+                    MatchSourceMode.DEFAULT -> MatchRepository.fetchTodayMatches()
+                }
                 if (currentTab != TAB_MATCHES || isFinishing || isDestroyed) return@launch
 
                 result.onSuccess { list ->
@@ -3572,7 +3752,7 @@ class MainActivity : FragmentActivity() {
             unfilteredMatches
         } else {
             SearchMatcher.filterAndRank(unfilteredMatches, query) { match ->
-                "${match.homeName} ${match.awayName}"
+                "${match.homeName} ${match.awayName} ${match.channelLabel}"
             }
         }
         if (visible.isEmpty()) {
@@ -3608,6 +3788,11 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun playMatch(match: SportMatch, position: Int) {
+        if (match.beinChannelNumber in 1..9) {
+            playBeinEpgMatch(match, position)
+            return
+        }
+
         lastPlayedInMatches = true
         lastPlayedInFavorites = false
         lastPlayedInStalker = false
@@ -3634,6 +3819,103 @@ class MainActivity : FragmentActivity() {
         }
     }
 
+    private fun playBeinEpgMatch(match: SportMatch, position: Int) {
+        val catId = settingsManager.getBeinFavoriteCategoryId()
+        if (catId.isBlank()) {
+            android.widget.Toast.makeText(
+                this,
+                getString(R.string.bein_setup_required_toast),
+                android.widget.Toast.LENGTH_SHORT
+            ).show()
+            showMatchesSourcePickerDialog(focusCategoriesImmediately = true)
+            return
+        }
+
+        progressLoading.visibility = View.VISIBLE
+        lifecycleScope.launch {
+            try {
+                val target = BeinChannelResolver.resolveChannelForMatch(
+                    db = db,
+                    selectedCategoryId = catId,
+                    channelNumber = match.beinChannelNumber
+                )
+                if (isFinishing || isDestroyed) return@launch
+
+                when (target) {
+                    null -> {
+                        progressLoading.visibility = View.GONE
+                        android.widget.Toast.makeText(
+                            this@MainActivity,
+                            getString(R.string.bein_channel_missing_toast, match.beinChannelNumber),
+                            android.widget.Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                    is BeinChannelTarget.M3uChannelTarget -> {
+                        progressLoading.visibility = View.GONE
+                        val ch = target.channel
+                        val intent = settingsManager.buildStreamIntent(
+                            streamUrl = ch.streamUrl,
+                            forceNewTask = true,
+                            isVod = false,
+                            streamTitle = ch.name
+                        )
+                        if (intent == null) return@launch
+                        lastPlayedInMatches = true
+                        lastPlayedInFavorites = false
+                        lastPlayedInStalker = false
+                        lastPlayedMatchPos = position
+                        awaitingPlayerReturn = true
+                        persistNavigationState(awaitingPlayer = true)
+                        startActivity(intent)
+                    }
+                    is BeinChannelTarget.StalkerChannelTarget -> {
+                        val (updatedPortal, streamUrl) = withContext(Dispatchers.IO) {
+                            StalkerPortalClient().resolvePlaybackUrl(target.portal, target.item) { hs ->
+                                db.updateStalkerPortalSession(target.portal.id, hs.endpointUrl, hs.token)
+                            }
+                        }
+                        progressLoading.visibility = View.GONE
+                        if (streamUrl.isNullOrBlank() || !StalkerPortalClient.isValidPlayableUrl(streamUrl)) {
+                            android.widget.Toast.makeText(
+                                this@MainActivity,
+                                getString(R.string.bein_channel_missing_toast, match.beinChannelNumber),
+                                android.widget.Toast.LENGTH_SHORT
+                            ).show()
+                            return@launch
+                        }
+                        val headers = StalkerPortalClient.buildStreamPlaybackHeaders(updatedPortal, streamUrl)
+                        val playbackCtx = StalkerPlaybackContext.from(
+                            portal = updatedPortal,
+                            item = target.item,
+                            watchdogTimeoutSec = StalkerPortalClient.getWatchdogTimeoutSec(updatedPortal.id)
+                        )
+                        val intent = settingsManager.buildStreamIntent(
+                            streamUrl = streamUrl,
+                            forceNewTask = true,
+                            headers = headers,
+                            isVod = false,
+                            streamTitle = target.item.name,
+                            stalkerContextJson = playbackCtx.toJsonString()
+                        )
+                        if (intent == null) return@launch
+                        lastPlayedInMatches = true
+                        lastPlayedInFavorites = false
+                        lastPlayedInStalker = false
+                        lastPlayedMatchPos = position
+                        awaitingPlayerReturn = true
+                        persistNavigationState(awaitingPlayer = true)
+                        startActivity(intent)
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Throwable) {
+                progressLoading.visibility = View.GONE
+                Log.w("ZenTV", "beIN match launch failed: ${e.message}")
+            }
+        }
+    }
+
     // ==========================================
     // SETTINGS TAB
     // ==========================================
@@ -3646,9 +3928,11 @@ class MainActivity : FragmentActivity() {
         val liveM3u8 = settingsManager.isLiveM3u8Enabled()
         val motionMode = settingsManager.getLiveFrameMotionMode()
         val starterTab = settingsManager.getStarterTab()
+        val matchSourceMode = settingsManager.getMatchSourceMode()
+        val beinCatName = settingsManager.getBeinFavoriteCategoryName()
         val geminiKey = settingsManager.getGeminiApiKey()
         val query = currentSearchQuery.trim()
-        val settingsKey = "$currentPref|$liveM3u8|$motionMode|${starterTab.name}|$geminiKey|$query|${players.size}"
+        val settingsKey = "$currentPref|$liveM3u8|$motionMode|${starterTab.name}|${matchSourceMode.name}|$beinCatName|$geminiKey|$query|${players.size}"
         if (lastRenderedSettingsKey != settingsKey || playerAdapter.itemCount == 0) {
             lastRenderedSettingsKey = settingsKey
             playerAdapter.submitData(
@@ -3657,12 +3941,50 @@ class MainActivity : FragmentActivity() {
                 liveM3u8Enabled = liveM3u8,
                 liveFrameMotionMode = motionMode,
                 starterTab = starterTab,
+                matchSourceMode = matchSourceMode,
+                beinCategoryName = beinCatName,
                 geminiApiKey = geminiKey,
                 query = query
             )
         }
         if (focusGrid) {
             rvPlayers.requestFocus()
+        }
+    }
+
+    private fun showMatchesSourcePickerDialog(focusCategoriesImmediately: Boolean = false) {
+        lifecycleScope.launch {
+            val categories = withContext(Dispatchers.IO) {
+                BeinChannelResolver.loadFavoriteCategoryOptions(db)
+            }
+            if (isFinishing || isDestroyed) return@launch
+            MatchesSourceDialog(
+                context = this@MainActivity,
+                currentMode = settingsManager.getMatchSourceMode(),
+                currentBeinCategoryId = settingsManager.getBeinFavoriteCategoryId(),
+                favoriteCategories = categories,
+                onSourceSaved = { chosenMode, chosenCat ->
+                    settingsManager.setMatchSourceMode(chosenMode)
+                    if (chosenCat != null) {
+                        settingsManager.setBeinFavoriteCategory(chosenCat.id, chosenCat.displayTitle)
+                    }
+                    unfilteredMatches = emptyList()
+                    matchesAdapter.submitMatches(emptyList())
+                    val effectiveCatName = chosenCat?.displayTitle ?: settingsManager.getBeinFavoriteCategoryName()
+                    playerAdapter.updateMatchSource(chosenMode, effectiveCatName)
+                    lastRenderedSettingsKey = ""
+                    if (currentTab == TAB_SETTINGS) {
+                        rvPlayers.requestFocus()
+                    } else if (currentTab == TAB_MATCHES) {
+                        loadTodayMatches(focusGrid = true)
+                    }
+                },
+                onCancelled = {
+                    if (currentTab == TAB_SETTINGS) {
+                        rvPlayers.requestFocus()
+                    }
+                }
+            ).show(focusCategoriesImmediately = focusCategoriesImmediately)
         }
     }
 

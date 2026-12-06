@@ -44,6 +44,22 @@ enum class LiveFrameMotionMode {
     }
 }
 
+enum class MatchSourceMode {
+    DEFAULT,
+    BEIN_SPORTS_AR;
+
+    fun getDisplayName(context: Context): String = when (this) {
+        DEFAULT -> context.getString(R.string.match_source_default_name)
+        BEIN_SPORTS_AR -> context.getString(R.string.match_source_bein_name)
+    }
+
+    companion object {
+        fun fromStored(value: String?): MatchSourceMode {
+            return entries.firstOrNull { it.name == value } ?: DEFAULT
+        }
+    }
+}
+
 class SettingsManager(private val context: Context) {
 
     private val prefs: SharedPreferences =
@@ -57,6 +73,9 @@ class SettingsManager(private val context: Context) {
         private const val KEY_LIVE_FRAME_MOTION_MODE = "live_frame_motion_mode"
         private const val KEY_STARTER_TAB = "starter_app_tab"
         private const val KEY_GEMINI_API_KEY = "gemini_api_key"
+        private const val KEY_MATCH_SOURCE_MODE = "matches_source_mode"
+        private const val KEY_BEIN_FAV_CAT_ID = "bein_fav_category_id"
+        private const val KEY_BEIN_FAV_CAT_NAME = "bein_fav_category_name"
         const val PACKAGE_BUILT_IN = "zentv_built_in_player"
 
         private val EXT_TS_REGEX = Regex("""([?&])extension=ts(?=&|$|#)""", RegexOption.IGNORE_CASE)
@@ -113,6 +132,33 @@ class SettingsManager(private val context: Context) {
 
     fun setStarterTab(tab: StarterTab) {
         prefs.edit().putString(KEY_STARTER_TAB, tab.name).apply()
+    }
+
+    fun getMatchSourceMode(): MatchSourceMode =
+        MatchSourceMode.fromStored(prefs.getString(KEY_MATCH_SOURCE_MODE, null))
+
+    fun setMatchSourceMode(mode: MatchSourceMode) {
+        prefs.edit().putString(KEY_MATCH_SOURCE_MODE, mode.name).apply()
+    }
+
+    fun getBeinFavoriteCategoryId(): String =
+        prefs.getString(KEY_BEIN_FAV_CAT_ID, "")?.trim().orEmpty()
+
+    fun getBeinFavoriteCategoryName(): String =
+        prefs.getString(KEY_BEIN_FAV_CAT_NAME, "")?.trim().orEmpty()
+
+    fun setBeinFavoriteCategory(categoryId: String, categoryName: String) {
+        prefs.edit()
+            .putString(KEY_BEIN_FAV_CAT_ID, categoryId.trim())
+            .putString(KEY_BEIN_FAV_CAT_NAME, categoryName.trim())
+            .apply()
+    }
+
+    fun clearBeinFavoriteCategory() {
+        prefs.edit()
+            .remove(KEY_BEIN_FAV_CAT_ID)
+            .remove(KEY_BEIN_FAV_CAT_NAME)
+            .apply()
     }
 
     fun getGeminiApiKey(): String = prefs.getString(KEY_GEMINI_API_KEY, "")?.trim().orEmpty()

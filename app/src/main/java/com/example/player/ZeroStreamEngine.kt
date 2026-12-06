@@ -319,12 +319,13 @@ class ZeroStreamEngine(
             LiveBufferedDataSource.Factory(baseUpstreamFactory)
         }
 
+        val tsFlags = DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
+            DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS or
+            DefaultTsPayloadReaderFactory.FLAG_ENABLE_HDMV_DTS_AUDIO_STREAMS
+
         val extractorsFactory = DefaultExtractorsFactory()
-            .setTsExtractorFlags(
-                DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
-                    DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS
-            )
-            .setTsExtractorTimestampSearchBytes(if (isVodContent) 600 * 188 else 350 * 188)
+            .setTsExtractorFlags(tsFlags)
+            .setTsExtractorTimestampSearchBytes(600 * 188)
             .setMp4ExtractorFlags(Mp4Extractor.FLAG_WORKAROUND_IGNORE_EDIT_LISTS)
             .setFragmentedMp4ExtractorFlags(FragmentedMp4Extractor.FLAG_WORKAROUND_IGNORE_EDIT_LISTS)
 
@@ -345,14 +346,12 @@ class ZeroStreamEngine(
                 .setLiveMinSpeed(1.0f)
                 .setLiveMaxSpeed(1.0f)
 
+            // Must probe first TS segment (allowChunklessPreparation = false) so muxed MP2/AC3/E-AC3
+            // audio tracks omitted from HLS master/variant manifests are never silently dropped.
             hlsMediaSourceFactory = HlsMediaSource.Factory(upstreamDataSourceFactory)
-                .setAllowChunklessPreparation(true)
+                .setAllowChunklessPreparation(false)
                 .setExtractorFactory(
-                    DefaultHlsExtractorFactory(
-                        DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
-                            DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS,
-                        true
-                    )
+                    DefaultHlsExtractorFactory(tsFlags, true)
                 )
                 .setLoadErrorHandlingPolicy(liveLoadErrorPolicy)
         }
@@ -377,26 +376,31 @@ class ZeroStreamEngine(
             DefaultLoadControl.Builder()
                 .setAllocator(DefaultAllocator(true, 64 * 1024))
                 .setBufferDurationsMs(
-                    if (constrainedHeap) 6_000 else 10_000,
-                    if (constrainedHeap) 15_000 else 25_000,
-                    250,
-                    1_000
+                    if (constrainedHeap) 8_000 else 12_000,
+                    if (constrainedHeap) 20_000 else 30_000,
+                    450,
+                    1_200
                 )
-                .setTargetBufferBytes(if (constrainedHeap) 12 * 1024 * 1024 else 24 * 1024 * 1024)
+                .setTargetBufferBytes(if (constrainedHeap) 18 * 1024 * 1024 else 44 * 1024 * 1024)
                 .setPrioritizeTimeOverSizeThresholds(true)
-                .setBackBuffer(0, false)
+                .setBackBuffer(2_000, false)
                 .build()
         }
+
+        val (capVideoW, capVideoH) = PlayerStreamHelpers.resolveDisplayCapSize(context)
+        val downmixSurroundToStereo = PlayerStreamHelpers.shouldDownmixSurroundToStereo(context, forceStereoPcm)
+        val isRealAmlogic = PlayerStreamHelpers.isAmlogicSoC()
 
         val trackSelector = DefaultTrackSelector(context).apply {
             val builder = buildUponParameters()
                 .setTunnelingEnabled(false)
-                .setAllowVideoMixedMimeTypeAdaptiveness(true)
+                .setMaxVideoSize(capVideoW, capVideoH)
+                .setAllowVideoMixedMimeTypeAdaptiveness(false)
                 .setAllowVideoNonSeamlessAdaptiveness(true)
                 .setAllowAudioMixedMimeTypeAdaptiveness(true)
                 .setAllowAudioMixedSampleRateAdaptiveness(true)
                 .setAllowAudioMixedChannelCountAdaptiveness(true)
-                .setExceedRendererCapabilitiesIfNecessary(true)
+                .setExceedRendererCapabilitiesIfNecessary(false)
                 .setExceedVideoConstraintsIfNecessary(true)
                 .setExceedAudioConstraintsIfNecessary(true)
             if (forceStereoPcm) {
@@ -408,19 +412,30 @@ class ZeroStreamEngine(
         val renderersFactory = UniversalRenderersFactory(
             context = context,
             preferUniversal8Bit = preferUniversal8Bit || forceSoftwareVideo,
+            downmixSurroundToStereo = downmixSurroundToStereo,
+            isRealAmlogic = isRealAmlogic,
             silentAudioProcessor = silentAudioProcessor
         ).apply {
-            setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF)
+            setExtensionRendererMode(
+                if (forceSoftwareAudio || !settings.hardwareAudioDecoding) {
+                    DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER
+                } else {
+                    DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON
+                }
+            )
             setAllowedVideoJoiningTimeMs(5000L)
             setEnableDecoderFallback(true)
             setMediaCodecSelector(buildCodecSelector())
-            if (!isVodContent && !settings.amlogicFix && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            if (!isVodContent && !forceSoftwareVideo &&
+                (!settings.amlogicFix || !isRealAmlogic) &&
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+            ) {
                 forceEnableMediaCodecAsynchronousQueueing()
             }
         }
 
         val bandwidthMeter = DefaultBandwidthMeter.Builder(context)
-            .setInitialBitrateEstimate(12_000_000L)
+            .setInitialBitrateEstimate(20_000_000L)
             .build()
 
         val audioAttributes = AudioAttributes.Builder()
@@ -1250,6 +1265,8 @@ class ZeroStreamEngine(
     private class UniversalRenderersFactory(
         context: Context,
         private val preferUniversal8Bit: Boolean,
+        private val downmixSurroundToStereo: Boolean,
+        private val isRealAmlogic: Boolean,
         private val silentAudioProcessor: SilentAudioDetectorProcessor
     ) : DefaultRenderersFactory(context) {
         override fun buildAudioSink(
@@ -1258,15 +1275,17 @@ class ZeroStreamEngine(
             enableAudioTrackPlaybackParams: Boolean
         ): AudioSink {
             val bufferSizeProvider = DefaultAudioTrackBufferSizeProvider.Builder()
-                .setMinPcmBufferDurationUs(350_000)
-                .setMaxPcmBufferDurationUs(1_200_000)
-                .setPcmBufferMultiplicationFactor(6)
+                .setMinPcmBufferDurationUs(250_000)
+                .setMaxPcmBufferDurationUs(900_000)
+                .setPcmBufferMultiplicationFactor(4)
                 .build()
+            val downmixProcessor = StereoDownmixAudioProcessor(enabled = downmixSurroundToStereo)
+            val normalizerProcessor = BroadcastVolumeNormalizerAudioProcessor()
             return DefaultAudioSink.Builder(context)
                 .setEnableFloatOutput(enableFloatOutput)
                 .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
                 .setAudioTrackBufferSizeProvider(bufferSizeProvider)
-                .setAudioProcessors(arrayOf(silentAudioProcessor))
+                .setAudioProcessors(arrayOf(downmixProcessor, normalizerProcessor, silentAudioProcessor))
                 .build()
         }
         override fun buildVideoRenderers(
@@ -1305,6 +1324,18 @@ class ZeroStreamEngine(
                         deviceNeedsNoPostProcessWorkaround,
                         tunnelingAudioSessionId
                     )
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !isRealAmlogic) {
+                        // Priority 0 = realtime decoding clock (prevents DVFS throttling & mid-GOP drops on Live TV)
+                        runCatching { mf.setInteger(MediaFormat.KEY_PRIORITY, 0) }
+                        if (format.width >= 1280 || format.height >= 720) {
+                            val fps = if (format.frameRate > 0f) {
+                                kotlin.math.ceil(format.frameRate.toDouble()).toInt().coerceIn(60, 120)
+                            } else {
+                                60
+                            }
+                            runCatching { mf.setInteger(MediaFormat.KEY_OPERATING_RATE, fps) }
+                        }
+                    }
                     if (preferUniversal8Bit && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                         // Force universal 8-bit SDR hints when recovering from 10-bit/HDR decoder failures
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && mf.containsKey(MediaFormat.KEY_HDR_STATIC_INFO)) {
@@ -1331,8 +1362,8 @@ class ZeroStreamEngine(
         private const val MAX_BUFFERING_STALL_MS = 10_000L
         private const val READY_FREEZE_STALL_MS = 5_000L
         private const val LIVE_TARGET_OFFSET_MS = 2_500L
-        private const val LIVE_MIN_OFFSET_MS = 1_000L
-        private const val LIVE_MAX_OFFSET_MS = 12_000L
+        private const val LIVE_MIN_OFFSET_MS = 1_200L
+        private const val LIVE_MAX_OFFSET_MS = 15_000L
 
         private val CODEC_NAME_REGEX = Regex("""Decoder(?:\s+init)?\s+failed:\s*([^\s,]+)""", RegexOption.IGNORE_CASE)
 
@@ -1368,6 +1399,7 @@ class ZeroStreamEngine(
             return name.startsWith("OMX.google.", ignoreCase = true) ||
                 name.startsWith("c2.android.", ignoreCase = true) ||
                 name.startsWith("OMX.ffmpeg.", ignoreCase = true) ||
+                name.contains("ffmpeg", ignoreCase = true) ||
                 name.contains(".sw.", ignoreCase = true)
         }
 

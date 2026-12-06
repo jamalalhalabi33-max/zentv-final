@@ -62,7 +62,9 @@ class FavoritesAdapter(
     private val onChannelClick: (Channel, Int) -> Unit,
     private val onChannelToggleFavorite: (Channel, Int) -> Unit,
     private val onStalkerFavoriteClick: (StalkerFavorite, Int) -> Unit = { _, _ -> },
-    private val onStalkerFavoriteRemove: (StalkerFavorite, Int) -> Unit = { _, _ -> }
+    private val onStalkerFavoriteRemove: (StalkerFavorite, Int) -> Unit = { _, _ -> },
+    private val onChannelLongClick: (Channel, Int) -> Unit = { ch, pos -> onChannelToggleFavorite(ch, pos) },
+    private val onStalkerFavoriteLongClick: (StalkerFavorite, Int) -> Unit = { fav, pos -> onStalkerFavoriteRemove(fav, pos) }
 ) : ListAdapter<FavoriteListItem, RecyclerView.ViewHolder>(DIFF) {
 
     @Volatile
@@ -214,7 +216,7 @@ class FavoritesAdapter(
             }
 
             itemView.setOnLongClickListener {
-                triggerRemove()
+                triggerLongClickMenu()
                 true
             }
 
@@ -223,7 +225,7 @@ class FavoritesAdapter(
                     if (event.action == KeyEvent.ACTION_DOWN) {
                         if (event.repeatCount == 0) event.startTracking()
                     } else if (event.action == KeyEvent.ACTION_UP && event.isLongPress) {
-                        triggerRemove()
+                        triggerLongClickMenu()
                         return@setOnKeyListener true
                     }
                 }
@@ -231,11 +233,11 @@ class FavoritesAdapter(
             }
         }
 
-        private fun triggerRemove() {
+        private fun triggerLongClickMenu() {
             boundCategory?.let(onCategoryLongClick)
             val pos = bindingAdapterPosition
             boundStalkerFav?.let { fav ->
-                if (pos != RecyclerView.NO_POSITION) onStalkerFavoriteRemove(fav, pos)
+                if (pos != RecyclerView.NO_POSITION) onStalkerFavoriteLongClick(fav, pos)
             }
         }
 
@@ -309,7 +311,7 @@ class FavoritesAdapter(
             ivFavStar.setOnClickListener { triggerRemove() }
 
             cardRoot.setOnLongClickListener {
-                triggerRemove()
+                triggerLongClickMenu()
                 true
             }
 
@@ -318,12 +320,19 @@ class FavoritesAdapter(
                     if (event.action == KeyEvent.ACTION_DOWN) {
                         if (event.repeatCount == 0) event.startTracking()
                     } else if (event.action == KeyEvent.ACTION_UP && event.isLongPress) {
-                        triggerRemove()
+                        triggerLongClickMenu()
                         return@setOnKeyListener true
                     }
                 }
                 false
             }
+        }
+
+        private fun triggerLongClickMenu() {
+            val pos = bindingAdapterPosition
+            if (pos == RecyclerView.NO_POSITION) return
+            boundChannel?.let { ch -> onChannelLongClick(ch, pos) }
+            boundStalkerFav?.let { fav -> onStalkerFavoriteLongClick(fav, pos) }
         }
 
         private fun triggerRemove() {

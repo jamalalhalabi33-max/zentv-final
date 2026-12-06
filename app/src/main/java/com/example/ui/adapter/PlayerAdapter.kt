@@ -13,6 +13,7 @@ import com.example.R
 import com.example.data.model.VideoPlayerApp
 import com.example.data.search.SearchMatcher
 import com.example.data.settings.LiveFrameMotionMode
+import com.example.data.settings.MatchSourceMode
 import com.example.data.settings.StarterTab
 import com.example.ui.util.FocusUtils
 
@@ -23,6 +24,7 @@ sealed class PlayerListRow {
     data class FrameBlendingSetting(val enabled: Boolean) : PlayerListRow()
     data class FrameInterpolationSetting(val enabled: Boolean) : PlayerListRow()
     data class StarterTabSetting(val starterTab: StarterTab) : PlayerListRow()
+    data class MatchSourceSetting(val mode: MatchSourceMode, val beinCategoryName: String) : PlayerListRow()
     data class GeminiApiKeySetting(val apiKey: String) : PlayerListRow()
 }
 
@@ -31,6 +33,7 @@ class PlayerAdapter(
     private val onLiveM3u8Toggled: (Boolean) -> Unit = {},
     private val onLiveFrameMotionChanged: (LiveFrameMotionMode) -> Unit = {},
     private val onStarterTabClick: () -> Unit = {},
+    private val onMatchSourceClick: () -> Unit = {},
     private val onGeminiApiKeyClick: () -> Unit = {}
 ) : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
 
@@ -40,6 +43,8 @@ class PlayerAdapter(
     private var liveM3u8Enabled: Boolean = false
     private var motionMode: LiveFrameMotionMode = LiveFrameMotionMode.OFF
     private var starterTab: StarterTab = StarterTab.FAVORITES
+    private var matchSourceMode: MatchSourceMode = MatchSourceMode.DEFAULT
+    private var beinCategoryName: String = ""
     private var geminiApiKey: String = ""
     private var searchQuery: String = ""
     private var boundContext: Context? = null
@@ -52,6 +57,7 @@ class PlayerAdapter(
         private const val VIEW_TYPE_SETTING_FRAME_INTERPOLATION = 4
         private const val VIEW_TYPE_SETTING_STARTER_TAB = 5
         private const val VIEW_TYPE_HEADER = 6
+        private const val VIEW_TYPE_SETTING_MATCH_SOURCE = 7
     }
 
     fun isRowFocusable(position: Int): Boolean {
@@ -64,6 +70,8 @@ class PlayerAdapter(
         liveM3u8Enabled: Boolean = false,
         liveFrameMotionMode: LiveFrameMotionMode = LiveFrameMotionMode.OFF,
         starterTab: StarterTab = StarterTab.FAVORITES,
+        matchSourceMode: MatchSourceMode = MatchSourceMode.DEFAULT,
+        beinCategoryName: String = "",
         geminiApiKey: String = "",
         query: String = searchQuery
     ) {
@@ -72,6 +80,8 @@ class PlayerAdapter(
         this.liveM3u8Enabled = liveM3u8Enabled
         this.motionMode = liveFrameMotionMode
         this.starterTab = starterTab
+        this.matchSourceMode = matchSourceMode
+        this.beinCategoryName = beinCategoryName
         this.geminiApiKey = geminiApiKey
         this.searchQuery = query.trim()
         rebuildVisibleItems(boundContext)
@@ -133,13 +143,20 @@ class PlayerAdapter(
             items.addAll(motionRows)
         }
 
-        val generalRows = ArrayList<PlayerListRow>(2)
+        val generalRows = ArrayList<PlayerListRow>(3)
         if (prepared == null || context == null ||
             prepared.matches(
                 "${context.getString(R.string.setting_starter_tab_title)} ${starterTab.getDisplayName(context)}"
             )
         ) {
             generalRows.add(PlayerListRow.StarterTabSetting(starterTab))
+        }
+        if (prepared == null || context == null ||
+            prepared.matches(
+                "${context.getString(R.string.setting_matches_source_title)} ${matchSourceMode.getDisplayName(context)} $beinCategoryName"
+            )
+        ) {
+            generalRows.add(PlayerListRow.MatchSourceSetting(matchSourceMode, beinCategoryName))
         }
         if (prepared == null || context == null ||
             prepared.matches(context.getString(R.string.setting_gemini_title))
@@ -157,6 +174,18 @@ class PlayerAdapter(
         val idx = items.indexOfFirst { it is PlayerListRow.StarterTabSetting }
         if (idx >= 0) {
             items[idx] = PlayerListRow.StarterTabSetting(newTab)
+            notifyItemChanged(idx)
+        } else {
+            notifyDataSetChanged()
+        }
+    }
+
+    fun updateMatchSource(mode: MatchSourceMode, categoryName: String) {
+        this.matchSourceMode = mode
+        this.beinCategoryName = categoryName
+        val idx = items.indexOfFirst { it is PlayerListRow.MatchSourceSetting }
+        if (idx >= 0) {
+            items[idx] = PlayerListRow.MatchSourceSetting(mode, categoryName)
             notifyItemChanged(idx)
         } else {
             notifyDataSetChanged()
@@ -202,6 +231,7 @@ class PlayerAdapter(
             is PlayerListRow.FrameBlendingSetting -> VIEW_TYPE_SETTING_FRAME_BLENDING
             is PlayerListRow.FrameInterpolationSetting -> VIEW_TYPE_SETTING_FRAME_INTERPOLATION
             is PlayerListRow.StarterTabSetting -> VIEW_TYPE_SETTING_STARTER_TAB
+            is PlayerListRow.MatchSourceSetting -> VIEW_TYPE_SETTING_MATCH_SOURCE
             is PlayerListRow.GeminiApiKeySetting -> VIEW_TYPE_SETTING_GEMINI
         }
     }
@@ -219,6 +249,7 @@ class PlayerAdapter(
             VIEW_TYPE_SETTING_FRAME_BLENDING -> FrameMotionToggleViewHolder(view, isInterpolation = false)
             VIEW_TYPE_SETTING_FRAME_INTERPOLATION -> FrameMotionToggleViewHolder(view, isInterpolation = true)
             VIEW_TYPE_SETTING_STARTER_TAB -> StarterTabViewHolder(view)
+            VIEW_TYPE_SETTING_MATCH_SOURCE -> MatchSourceViewHolder(view)
             VIEW_TYPE_SETTING_GEMINI -> GeminiKeyViewHolder(view)
             else -> PlayerViewHolder(view)
         }
@@ -236,6 +267,7 @@ class PlayerAdapter(
                 motionMode == LiveFrameMotionMode.FRAME_INTERPOLATION_60FPS
             )
             is PlayerListRow.StarterTabSetting -> (holder as StarterTabViewHolder).bind(starterTab)
+            is PlayerListRow.MatchSourceSetting -> (holder as MatchSourceViewHolder).bind(row.mode, row.beinCategoryName)
             is PlayerListRow.GeminiApiKeySetting -> (holder as GeminiKeyViewHolder).bind(geminiApiKey)
         }
     }
@@ -479,6 +511,49 @@ class PlayerAdapter(
 
             itemView.setOnClickListener {
                 onGeminiApiKeyClick()
+            }
+        }
+    }
+
+    inner class MatchSourceViewHolder(itemView: View) : RecyclerView.ViewHolder(itemView) {
+        private val ivIcon: ImageView = itemView.findViewById(R.id.iv_player_icon)
+        private val tvName: TextView = itemView.findViewById(R.id.tv_player_name)
+        private val tvBadge: TextView = itemView.findViewById(R.id.tv_player_selected)
+        private val ivCheck: ImageView = itemView.findViewById(R.id.iv_setting_check)
+        private val ivChevron: ImageView = itemView.findViewById(R.id.iv_setting_chevron)
+
+        init {
+            FocusUtils.applyFocusHighlight(itemView, scale = 1.0f, elevationDp = 0f)
+            FocusUtils.applyPressFeedback(itemView)
+        }
+
+        fun bind(mode: MatchSourceMode, categoryName: String) {
+            val ctx = itemView.context
+            ivIcon.setImageResource(R.drawable.ic_nav_matches)
+            ivIcon.setColorFilter(ContextCompat.getColor(ctx, R.color.zen_gold))
+            tvName.text = ctx.getString(R.string.setting_matches_source_title)
+            itemView.tag = "setting_matches_source"
+
+            ivCheck.visibility = View.GONE
+            ivChevron.visibility = View.VISIBLE
+            tvBadge.visibility = View.VISIBLE
+            if (mode == MatchSourceMode.BEIN_SPORTS_AR) {
+                val label = if (categoryName.isNotBlank()) {
+                    "${ctx.getString(R.string.match_source_bein_badge)} • $categoryName"
+                } else {
+                    ctx.getString(R.string.match_source_bein_badge)
+                }
+                tvBadge.text = label.uppercase()
+                tvBadge.setBackgroundResource(R.drawable.bg_badge_gold)
+                tvBadge.setTextColor(0xFF121212.toInt())
+            } else {
+                tvBadge.text = ctx.getString(R.string.match_source_default_name).uppercase()
+                tvBadge.setBackgroundResource(R.drawable.bg_badge_neutral)
+                tvBadge.setTextColor(ContextCompat.getColor(ctx, R.color.zen_text_secondary))
+            }
+
+            itemView.setOnClickListener {
+                onMatchSourceClick()
             }
         }
     }
