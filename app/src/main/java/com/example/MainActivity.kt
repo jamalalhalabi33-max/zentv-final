@@ -1628,23 +1628,27 @@ class MainActivity : FragmentActivity() {
     private fun setupNavigation() {
         navTabHome.setOnClickListener {
             returnToFavoritesOnBack = false
+            if (!it.isInTouchMode && !it.isFocused) it.requestFocus()
             if (currentTab == TAB_HOME && (homeMode != HomeMode.ROOT || browseLevel > 0 || stalkerController.level > 0)) {
-                exitToHomeRoot(focusGrid = true)
+                exitToHomeRoot(focusGrid = false)
             } else {
-                selectTab(TAB_HOME)
+                selectTab(TAB_HOME, focusTarget = false)
             }
         }
         navTabFavorites.setOnClickListener {
             returnToFavoritesOnBack = false
-            selectTab(TAB_FAVORITES)
+            if (!it.isInTouchMode && !it.isFocused) it.requestFocus()
+            selectTab(TAB_FAVORITES, focusTarget = false)
         }
         navTabMatches.setOnClickListener {
             returnToFavoritesOnBack = false
-            selectTab(TAB_MATCHES)
+            if (!it.isInTouchMode && !it.isFocused) it.requestFocus()
+            selectTab(TAB_MATCHES, focusTarget = false)
         }
         navTabSettings.setOnClickListener {
             returnToFavoritesOnBack = false
-            selectTab(TAB_SETTINGS)
+            if (!it.isInTouchMode && !it.isFocused) it.requestFocus()
+            selectTab(TAB_SETTINGS, focusTarget = false)
         }
 
         // D-pad right from any navigation rail item jumps smoothly to active content
@@ -1986,7 +1990,7 @@ class MainActivity : FragmentActivity() {
                 }
 
                 if (currentTab != TAB_FAVORITES) {
-                    selectTab(TAB_FAVORITES)
+                    selectTab(TAB_FAVORITES, focusTarget = false)
                     navTabFavorites.requestFocus()
                     return
                 }
@@ -2037,6 +2041,7 @@ class MainActivity : FragmentActivity() {
                 child.setLayerType(View.LAYER_TYPE_NONE, null)
             }
             (child as? ViewGroup)?.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+            child.translationZ = 0f
             if (i != targetChild) {
                 child.alpha = 1f
                 child.translationX = 0f
@@ -2069,6 +2074,7 @@ class MainActivity : FragmentActivity() {
             incoming.alpha = 1f
             incoming.translationX = 0f
             incoming.translationY = 0f
+            incoming.translationZ = 0f
             incoming.scaleX = 1f
             incoming.scaleY = 1f
             outgoing?.visibility = View.GONE
@@ -2078,18 +2084,19 @@ class MainActivity : FragmentActivity() {
         val forward = targetChild > prevChild
         val isHorizontalTabs = !MobileScreenHelper.isTelevisionDevice(this) &&
             MobileScreenHelper.isPortrait(this, latestConfig ?: resources.configuration)
-        val shiftPx = dpToPx(if (isHorizontalTabs) 14f else 11f).toFloat() * (if (forward) 1f else -1f)
+        val shiftPx = dpToPx(if (isHorizontalTabs) 12f else 8f).toFloat() * (if (forward) 1f else -1f)
 
         if (outgoing != null && !prevWasMidTransition) {
             activeOutgoingTabChild = outgoing
             outgoing.visibility = View.VISIBLE
+            outgoing.translationZ = 0f
             (outgoing as? ViewGroup)?.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
             if (outgoing.isAttachedToWindow) {
                 outgoing.setLayerType(View.LAYER_TYPE_HARDWARE, null)
             }
             val outAnim = outgoing.animate()
                 .alpha(0f)
-                .setDuration(90L)
+                .setDuration(110L)
                 .setInterpolator(appleExitInterpolator)
             if (isHorizontalTabs) {
                 outAnim.translationX(-shiftPx * 0.35f)
@@ -2106,6 +2113,7 @@ class MainActivity : FragmentActivity() {
                     outgoing.alpha = 1f
                     outgoing.translationX = 0f
                     outgoing.translationY = 0f
+                    outgoing.translationZ = 0f
                     outgoing.scaleX = 1f
                     outgoing.scaleY = 1f
                     if (activeOutgoingTabChild === outgoing) {
@@ -2117,12 +2125,12 @@ class MainActivity : FragmentActivity() {
             outgoing?.visibility = View.GONE
         }
 
+        // Keep entering view above outgoing regardless of ViewFlipper child index (fixes entering Home index 0)
         incoming.visibility = View.VISIBLE
-        incoming.pivotX = contentFlipper.width * 0.5f
-        incoming.pivotY = contentFlipper.height * 0.5f
+        incoming.translationZ = 4f
         incoming.alpha = 0f
-        incoming.scaleX = 0.988f
-        incoming.scaleY = 0.988f
+        incoming.scaleX = 1f
+        incoming.scaleY = 1f
         if (isHorizontalTabs) {
             incoming.translationX = shiftPx
             incoming.translationY = 0f
@@ -2137,9 +2145,7 @@ class MainActivity : FragmentActivity() {
             .alpha(1f)
             .translationX(0f)
             .translationY(0f)
-            .scaleX(1f)
-            .scaleY(1f)
-            .setDuration(220L)
+            .setDuration(200L)
             .setInterpolator(appleFluidInterpolator)
             .withEndAction {
                 if (tabTransitionEpoch == epoch) {
@@ -2149,6 +2155,7 @@ class MainActivity : FragmentActivity() {
                     incoming.alpha = 1f
                     incoming.translationX = 0f
                     incoming.translationY = 0f
+                    incoming.translationZ = 0f
                     incoming.scaleX = 1f
                     incoming.scaleY = 1f
                 }
@@ -2265,6 +2272,9 @@ class MainActivity : FragmentActivity() {
         stalkerController.resetToRoot()
         if (rvChannels.adapter !== channelAdapter) {
             rvChannels.adapter = channelAdapter
+        }
+        if (unfilteredHomeSources.isEmpty() && rvPlaylists.visibility != View.VISIBLE) {
+            layoutPlaylistEmpty.visibility = View.GONE
         }
         updateContentTopBar()
 

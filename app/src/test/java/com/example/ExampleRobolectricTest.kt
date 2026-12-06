@@ -4815,5 +4815,82 @@ class ExampleRobolectricTest {
             refreshServer.close()
         }
     }
+
+    @Test
+    fun `TV sidebar tab clicks stay focused in sidebar until DPAD_RIGHT and Home entry elevates over outgoing tab smoothly`() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        org.robolectric.Shadows.shadowOf(context.packageManager)
+            .setSystemFeature(android.content.pm.PackageManager.FEATURE_LEANBACK, true)
+
+        val controller = org.robolectric.Robolectric.buildActivity(MainActivity::class.java).setup()
+        val activity = controller.get()
+        try {
+            androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().setInTouchMode(false)
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+
+            val navHome = activity.findViewById<android.view.View>(R.id.nav_tab_home)
+            val navFav = activity.findViewById<android.view.View>(R.id.nav_tab_favorites)
+            val navMatches = activity.findViewById<android.view.View>(R.id.nav_tab_matches)
+            val navSettings = activity.findViewById<android.view.View>(R.id.nav_tab_settings)
+            val flipper = activity.findViewById<android.widget.ViewFlipper>(R.id.content_flipper)
+            val topBar = activity.findViewById<android.view.View>(R.id.content_top_bar)
+            val rvPlayers = activity.findViewById<androidx.recyclerview.widget.RecyclerView>(R.id.rv_players)
+
+            // Ensure steady top bar minHeight prevents Home entry vertical jump
+            val expectedMinHeight = (46 * activity.resources.displayMetrics.density).toInt()
+            assertTrue("Top bar minHeight must be >= 46dp", topBar.minimumHeight >= expectedMinHeight)
+
+            // Layout root so animation branch in setFlipperChildSafely executes
+            val root = activity.window.decorView
+            root.measure(
+                android.view.View.MeasureSpec.makeMeasureSpec(1280, android.view.View.MeasureSpec.EXACTLY),
+                android.view.View.MeasureSpec.makeMeasureSpec(720, android.view.View.MeasureSpec.EXACTLY)
+            )
+            root.layout(0, 0, 1280, 720)
+
+            // Switching to Settings from sidebar keeps focus on nav_tab_settings
+            assertTrue("Non-touch TV mode should allow sidebar focus", navSettings.requestFocus())
+            assertSame(navSettings, root.findFocus())
+            navSettings.performClick()
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+            assertEquals(3, flipper.displayedChild)
+            assertSame("Clicking Settings in sidebar must keep focus on sidebar tab", navSettings, root.findFocus())
+            assertFalse("Clicking Settings must not auto-focus content list", rvPlayers.hasFocus())
+
+            // Pressing DPAD_RIGHT on nav_tab_settings enters Settings content
+            val rightDown = android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_DPAD_RIGHT)
+            navSettings.dispatchKeyEvent(rightDown)
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+            assertTrue("Pressing DPAD_RIGHT must enter Settings list", rvPlayers.hasFocus())
+
+            // Going back to sidebar nav_tab_home and clicking Home stays in sidebar and animates Home on top of Settings
+            assertTrue(navHome.requestFocus())
+            navHome.performClick()
+            val homeChild = flipper.getChildAt(0)
+            assertEquals(0, flipper.displayedChild)
+            assertTrue(
+                "Home entering animation must elevate above higher-indexed outgoing tab",
+                homeChild.translationZ > flipper.getChildAt(3).translationZ
+            )
+            assertEquals(1f, homeChild.scaleX, 0.001f)
+            assertEquals(1f, homeChild.scaleY, 0.001f)
+
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+            assertSame("Clicking Home in sidebar must keep focus on nav_tab_home", navHome, root.findFocus())
+
+            assertTrue(navMatches.requestFocus())
+            navMatches.performClick()
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+            assertSame("Matches click must keep focus on nav_tab_matches", navMatches, root.findFocus())
+
+            assertTrue(navFav.requestFocus())
+            navFav.performClick()
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+            assertSame("Favorites click must keep focus on nav_tab_favorites", navFav, root.findFocus())
+        } finally {
+            controller.pause().stop().destroy()
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+        }
+    }
 }
 
