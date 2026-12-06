@@ -24,7 +24,8 @@ class StalkerPortalClient(
     companion object {
         private const val MAG_USER_AGENT =
             "Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG200 stbapp ver: 2 rev: 250 Safari/533.3"
-        private const val MAG_X_USER_AGENT = "Model: MAG250; Link: WiFi"
+        private const val MAG_X_USER_AGENT = "Model: MAG424; Link: WiFi"
+        const val DEFAULT_WATCHDOG_TIMEOUT_SEC = 25
 
         private val STREAM_SCHEMES = listOf("http://", "https://", "rtsp://", "rtmp://", "rtmps://", "udp://", "rtp://", "mms://", "mmsh://")
         private val LOOPBACK_HOSTS = setOf("localhost", "127.0.0.1", "0.0.0.0", "::1", "[::1]")
@@ -32,6 +33,19 @@ class StalkerPortalClient(
 
         // Per-host session cookies (e.g. PHPSESSID, portal cookies) shared between API & stream playback
         private val hostSessionCookies = ConcurrentHashMap<String, ConcurrentHashMap<String, String>>()
+        // Per-portal watchdog interval (seconds) returned by get_profile / watchdog_timeout
+        private val portalWatchdogTimeouts = ConcurrentHashMap<String, Int>()
+
+        fun getWatchdogTimeoutSec(portalId: String?): Int {
+            if (portalId.isNullOrBlank()) return DEFAULT_WATCHDOG_TIMEOUT_SEC
+            return (portalWatchdogTimeouts[portalId] ?: DEFAULT_WATCHDOG_TIMEOUT_SEC).coerceIn(10, 60)
+        }
+
+        fun getSessionCookiesForHost(host: String?): Map<String, String> {
+            val key = host?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return emptyMap()
+            val jar = hostSessionCookies[key] ?: return emptyMap()
+            return LinkedHashMap(jar)
+        }
 
         fun defaultClient(): OkHttpClient {
             return OkHttpClient.Builder()
@@ -1073,13 +1087,13 @@ class StalkerPortalClient(
                     token.ifBlank { portal.lastToken }
                 )
 
-                // Authenticate STB profile (critical for Ministra / strict Stalker servers)
+                // Authenticate STB profile (critical for Ministra / strict Stalker servers; MAG424 Generic profile)
                 val metricsJson = JSONObject().apply {
                     put("mac", portal.macAddress)
                     put("sn", portal.serialNumber)
-                    put("model", "MAG250")
+                    put("model", "MAG424")
                     put("type", "STB")
-                    put("uid", "")
+                    put("uid", portal.deviceId)
                     put("random", optClean(jsObj, "random"))
                 }.toString()
 
@@ -1087,10 +1101,10 @@ class StalkerPortalClient(
                     "type" to "stb",
                     "action" to "get_profile",
                     "hd" to "1",
-                    "ver" to "ImageDescription: 0.2.18-r14-pub-250; ImageDate: Fri Jan 15 15:20:44 EET 2016; PORTAL version: 5.3.1; API Version: JS API version: 328; STB API version: 134; Player Engine version: 0x566",
+                    "ver" to "ImageDescription: 0.2.18-r23-pub-424; ImageDate: Tue Oct 16 14:30:22 EEST 2018; PORTAL version: 5.5.0; API Version: JS API version: 343; STB API version: 146; Player Engine version: 0x566",
                     "num_banks" to "2",
                     "sn" to portal.serialNumber,
-                    "stb_type" to "MAG250",
+                    "stb_type" to "MAG424",
                     "image_version" to "218",
                     "video_out" to "hdmi",
                     "device_id" to portal.deviceId,
@@ -1101,6 +1115,7 @@ class StalkerPortalClient(
                     "not_valid_token" to "0",
                     "client_type" to "STB",
                     "hw_version_2" to deriveDeviceId(portal.macAddress, "HW2").take(32),
+                    "api_signature" to "263",
                     "metrics" to metricsJson,
                     "JsHttpRequest" to "1-xml"
                 )
@@ -1111,6 +1126,10 @@ class StalkerPortalClient(
                         val pJs = pRoot.optJSONObject("js")
                         val refreshed = optClean(pJs, "token").ifBlank { optClean(pRoot, "token") }
                         if (refreshed.isNotBlank()) token = refreshed
+                        val wdTimeout = optIntSafe(pJs, "watchdog_timeout")
+                        if (wdTimeout > 0) {
+                            portalWatchdogTimeouts[portal.id] = wdTimeout.coerceIn(10, 120)
+                        }
                     }
                 } catch (_: Exception) {
                     // Some lightweight Stalker clones skip get_profile after handshake
@@ -1732,6 +1751,136 @@ class StalkerPortalClient(
         }
 
         return current to null
+    }
+
+    /**
+     * Emulates MAG STB / STB Emu Pro watchdog keep-alive polling (`type=watchdog&action=get_events`).
+     * Ministra and Stalker portals drop active streams or invalidate tokens after ~20-30s
+     * if the STB stops sending periodic watchdog heartbeats.
+     */
+    fun sendWatchdogHeartbeat(
+        portal: StalkerPortal,
+        curPlayType: Int = 1,
+        init: Int = 0,
+        eventActiveId: String = "0",
+        onSessionUpdated: ((HandshakeResult) -> Unit)? = null
+    ): StalkerPortal {
+        val params = linkedMapOf(
+            "type" to "watchdog",
+            "action" to "get_events",
+            "cur_play_type" to curPlayType.toString(),
+            "event_active_id" to eventActiveId,
+            "init" to init.toString(),
+            "JsHttpRequest" to "1-xml"
+        )
+        val (updated, body) = executeAuthenticated(portal, params, onSessionUpdated)
+        if (body.trimStart().startsWith("{")) {
+            try {
+                val root = JSONObject(body)
+                val js = root.optJSONObject("js")
+                val wdTimeout = optIntSafe(js, "watchdog_timeout")
+                if (wdTimeout > 0) {
+                    portalWatchdogTimeouts[updated.id] = wdTimeout.coerceIn(10, 120)
+                }
+            } catch (_: Exception) {}
+        }
+        return updated
+    }
+
+    /**
+     * Notifies the Stalker/Ministra portal that Live TV playback started:
+     * sends initial watchdog (`init=1`), `itv/set_played`, and `stb/log` (best effort).
+     */
+    fun notifyPlaybackStarted(
+        portal: StalkerPortal,
+        item: StalkerMediaItem,
+        curPlayType: Int = 1,
+        onSessionUpdated: ((HandshakeResult) -> Unit)? = null
+    ): StalkerPortal {
+        var current = try {
+            sendWatchdogHeartbeat(
+                portal = portal,
+                curPlayType = curPlayType,
+                init = 1,
+                onSessionUpdated = onSessionUpdated
+            )
+        } catch (_: Exception) {
+            portal
+        }
+        val endpoint = current.endpointUrl ?: return current
+        val headers = buildHeadersForPortal(current)
+        val channelId = item.streamId.ifBlank { item.id }.takeIf {
+            it.isNotBlank() && !it.startsWith("row_")
+        }.orEmpty()
+
+        if (item.mediaType == StalkerMediaType.ITV && channelId.isNotBlank()) {
+            runCatching {
+                executeGet(
+                    endpoint,
+                    linkedMapOf(
+                        "type" to "itv",
+                        "action" to "set_played",
+                        "itv_id" to channelId,
+                        "JsHttpRequest" to "1-xml"
+                    ),
+                    headers
+                )
+            }
+        }
+
+        val logParam = item.cmd.ifBlank { item.parentCmd }.ifBlank { channelId }
+        if (logParam.isNotBlank() || channelId.isNotBlank()) {
+            runCatching {
+                executeGet(
+                    endpoint,
+                    linkedMapOf(
+                        "type" to "stb",
+                        "action" to "log",
+                        "real_action" to "play",
+                        "param" to logParam,
+                        "content_id" to channelId,
+                        "tmp_type" to curPlayType.toString(),
+                        "JsHttpRequest" to "1-xml"
+                    ),
+                    headers
+                )
+            }
+        }
+        return current
+    }
+
+    /**
+     * Notifies the Stalker/Ministra portal that Live TV playback stopped (`cur_play_type=0`),
+     * releasing single-connection active stream slots cleanly on channel change or exit.
+     */
+    fun notifyPlaybackStopped(portal: StalkerPortal) {
+        val endpoint = portal.endpointUrl?.takeIf { it.isNotBlank() } ?: return
+        val params = linkedMapOf(
+            "type" to "watchdog",
+            "action" to "get_events",
+            "cur_play_type" to "0",
+            "event_active_id" to "0",
+            "init" to "0",
+            "JsHttpRequest" to "1-xml"
+        )
+        runCatching {
+            val fastClient = httpClient.newBuilder()
+                .connectTimeout(2500, TimeUnit.MILLISECONDS)
+                .readTimeout(2500, TimeUnit.MILLISECONDS)
+                .build()
+            val sep = if (endpoint.contains('?')) '&' else '?'
+            val query = params.entries.joinToString("&") { (k, v) ->
+                "${encodeQueryComponent(k)}=${encodeQueryComponent(v)}"
+            }
+            val reqBuilder = Request.Builder().url("$endpoint$sep$query").get()
+            for ((k, v) in buildHeadersForPortal(portal)) {
+                val cleanVal = sanitizeHeaderValue(v)
+                if (k.isNotBlank() && cleanVal.isNotEmpty()) {
+                    reqBuilder.header(k, cleanVal)
+                }
+            }
+            fastClient.newCall(reqBuilder.build()).execute().close()
+        }
     }
 
     private fun storeCookiesFromResponse(url: String, headers: okhttp3.Headers) {

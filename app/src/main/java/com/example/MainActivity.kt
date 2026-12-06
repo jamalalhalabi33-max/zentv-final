@@ -1421,8 +1421,8 @@ class MainActivity : FragmentActivity() {
                 loadPlaylists(focusGrid = true, restorePlaylistId = addedPortalId)
             },
             onClearSearchForNavigation = { resetSearchQuerySilently() },
-            onLaunchPlayback = { streamUrl, headers, title, itemId, pos, fromFav, isVod, subtitleUrl ->
-                playStalkerStream(streamUrl, headers, title, itemId, pos, fromFav, isVod, subtitleUrl)
+            onLaunchPlayback = { streamUrl, headers, title, itemId, pos, fromFav, isVod, subtitleUrl, stalkerCtx ->
+                playStalkerStream(streamUrl, headers, title, itemId, pos, fromFav, isVod, subtitleUrl, stalkerCtx)
             }
         )
 
@@ -3709,7 +3709,8 @@ class MainActivity : FragmentActivity() {
         position: Int,
         fromFavorites: Boolean,
         isVod: Boolean,
-        subtitleUrl: String? = null
+        subtitleUrl: String? = null,
+        stalkerContext: com.example.data.stalker.StalkerPlaybackContext? = null
     ) {
         val intent = settingsManager.buildStreamIntent(
             streamUrl = streamUrl,
@@ -3717,7 +3718,8 @@ class MainActivity : FragmentActivity() {
             headers = headers,
             isVod = isVod,
             streamTitle = title,
-            subtitleUrl = subtitleUrl
+            subtitleUrl = subtitleUrl,
+            stalkerContextJson = stalkerContext?.toJsonString()
         )
         if (intent == null) {
             Log.w("ZenTV", "No player intent available for stream $title")

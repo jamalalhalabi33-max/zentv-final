@@ -62,10 +62,17 @@ import okhttp3.Dispatcher
 import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 @OptIn(UnstableApi::class)
 data class VodAudioTrack(
@@ -114,10 +121,17 @@ class ZeroStreamEngine(
     private val recoveryTier: Int = 0,
     val liveCueBuffer: LiveCueCaptureBuffer = LiveCueCaptureBuffer(),
     private val onEngineRecoveryNeeded: ((DecoderRecoveryRequest) -> Unit)? = null,
-    private val onVodFatalError: ((String) -> Unit)? = null
+    private val onVodFatalError: ((String) -> Unit)? = null,
+    private val portalHost: String? = null,
+    private val initialSessionCookies: Map<String, String> = emptyMap(),
+    private val onRefreshLiveSource: (suspend () -> Pair<Uri, Map<String, String>>?)? = null
 ) {
     private val tag = "ZeroStreamEngine"
     private val handler = Handler(Looper.getMainLooper())
+    private var engineScope: CoroutineScope? = null
+    private val asyncRefreshInFlight = AtomicBoolean(false)
+    @Volatile
+    private var engineReleased = false
 
     var player: ExoPlayer? = null
         private set
@@ -130,6 +144,8 @@ class ZeroStreamEngine(
 
     private lateinit var mediaSourceFactory: DefaultMediaSourceFactory
     private var hlsMediaSourceFactory: HlsMediaSource.Factory? = null
+    private var httpDataSourceFactory: OkHttpDataSource.Factory? = null
+    private var sessionCookieStore: HostScopedCookieJar? = null
     private var currentMediaItem: MediaItem? = null
     private var currentStreamUri: Uri? = null
 
@@ -163,29 +179,88 @@ class ZeroStreamEngine(
         }
     }
 
+    private class HostScopedCookieJar(
+        private val portalHostLower: String?
+    ) : CookieJar {
+        private val dynamicCookies = ConcurrentHashMap<String, List<Cookie>>()
+        private val seededPairs = ConcurrentHashMap<String, ConcurrentHashMap<String, String>>()
+
+        fun seedCookiesForHost(host: String?, headerCookie: String?, extraPairs: Map<String, String>) {
+            val h = host?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return
+            val map = seededPairs.getOrPut(h) { ConcurrentHashMap() }
+            if (!headerCookie.isNullOrBlank()) {
+                for (segment in headerCookie.split(';')) {
+                    val eq = segment.indexOf('=')
+                    if (eq > 0) {
+                        val k = segment.substring(0, eq).trim()
+                        val v = segment.substring(eq + 1).trim()
+                        if (k.isNotEmpty() && v.isNotEmpty()) map[k] = v
+                    }
+                }
+            }
+            for ((k, v) in extraPairs) {
+                if (k.isNotBlank() && v.isNotBlank()) map[k.trim()] = v.trim()
+            }
+        }
+
+        fun hasCookiesForHost(host: String): Boolean {
+            val h = host.lowercase()
+            return !dynamicCookies[h].isNullOrEmpty() || !seededPairs[h].isNullOrEmpty()
+        }
+
+        override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+            if (cookies.isNotEmpty()) {
+                dynamicCookies[url.host.lowercase()] = cookies
+            }
+        }
+
+        override fun loadForRequest(url: HttpUrl): List<Cookie> {
+            val h = url.host.lowercase()
+            val merged = LinkedHashMap<String, Cookie>()
+            seededPairs[h]?.forEach { (k, v) ->
+                runCatching {
+                    Cookie.Builder().name(k).value(v).domain(h).path("/").build()
+                }.getOrNull()?.let { merged[k] = it }
+            }
+            if (h == portalHostLower) {
+                com.example.data.stalker.StalkerPortalClient.getSessionCookiesForHost(h).forEach { (k, v) ->
+                    runCatching {
+                        Cookie.Builder().name(k).value(v).domain(h).path("/").build()
+                    }.getOrNull()?.let { merged[k] = it }
+                }
+            }
+            dynamicCookies[h]?.forEach { c ->
+                merged[c.name] = c
+            }
+            return if (merged.isEmpty()) emptyList() else merged.values.toList()
+        }
+    }
+
     fun initPlayer(): ExoPlayer {
+        engineReleased = false
+        if (onRefreshLiveSource != null && engineScope == null) {
+            engineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        }
         val cleanHeaders = sanitizeHeaders(extraHeaders)
         sanitizedHeaders = cleanHeaders
 
-        val sessionCookieJar = object : CookieJar {
-            private val cookieStore = ConcurrentHashMap<String, List<Cookie>>()
-            override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
-                if (cookies.isNotEmpty()) {
-                    cookieStore[url.host] = cookies
-                }
-            }
-            override fun loadForRequest(url: HttpUrl): List<Cookie> {
-                return cookieStore[url.host] ?: emptyList()
+        val normalizedPortalHost = portalHost?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        val cookieJar = HostScopedCookieJar(normalizedPortalHost).also { jar ->
+            val targetHost = normalizedPortalHost ?: currentStreamUri?.host?.lowercase()
+            val headerCookie = cleanHeaders["Cookie"] ?: cleanHeaders["cookie"]
+            if (!targetHost.isNullOrBlank() && (!headerCookie.isNullOrBlank() || initialSessionCookies.isNotEmpty())) {
+                jar.seedCookiesForHost(targetHost, headerCookie, initialSessionCookies)
             }
         }
+        sessionCookieStore = cookieJar
 
         val okHttp = if (isVodContent) {
             OkHttpClient.Builder()
                 .dns(FastDns)
-                .cookieJar(sessionCookieJar)
-                .connectTimeout(4000, TimeUnit.MILLISECONDS)
-                .readTimeout(12000, TimeUnit.MILLISECONDS)
-                .writeTimeout(4000, TimeUnit.MILLISECONDS)
+                .cookieJar(cookieJar)
+                .connectTimeout(6000, TimeUnit.MILLISECONDS)
+                .readTimeout(15000, TimeUnit.MILLISECONDS)
+                .writeTimeout(6000, TimeUnit.MILLISECONDS)
                 .connectionPool(ConnectionPool(8, 45, TimeUnit.SECONDS))
                 .retryOnConnectionFailure(true)
                 .followRedirects(true)
@@ -194,15 +269,31 @@ class ZeroStreamEngine(
                 .build()
         } else {
             liveSharedBaseClient.newBuilder()
-                .cookieJar(sessionCookieJar)
-                .connectTimeout(2500, TimeUnit.MILLISECONDS)
-                .readTimeout(4500, TimeUnit.MILLISECONDS)
-                .writeTimeout(2500, TimeUnit.MILLISECONDS)
+                .cookieJar(cookieJar)
+                .connectTimeout(8000, TimeUnit.MILLISECONDS)
+                .readTimeout(15000, TimeUnit.MILLISECONDS)
+                .writeTimeout(8000, TimeUnit.MILLISECONDS)
                 .addNetworkInterceptor { chain ->
-                    val req = chain.request()
-                    val host = req.url.host
-                    latestResolvedHost = host
-                    FastDns.prewarm(host)
+                    val orig = chain.request()
+                    val hostLower = orig.url.host.lowercase()
+                    latestResolvedHost = orig.url.host
+                    FastDns.prewarm(orig.url.host)
+
+                    val streamHostLower = currentStreamUri?.host?.lowercase()
+                    val isSameAsOrigin = (streamHostLower != null && hostLower == streamHostLower) ||
+                        (normalizedPortalHost != null && hostLower == normalizedPortalHost)
+                    val req = if (!isSameAsOrigin && !cookieJar.hasCookiesForHost(hostLower)) {
+                        // Strip portal-origin Cookie/Authorization/Referer after cross-host 302 CDN redirects
+                        val stripped = orig.newBuilder()
+                            .removeHeader("Authorization")
+                            .removeHeader("Referer")
+                        if (orig.header("Cookie") != null) {
+                            stripped.removeHeader("Cookie")
+                        }
+                        stripped.build()
+                    } else {
+                        orig
+                    }
                     chain.proceed(req)
                 }
                 .build()
@@ -213,14 +304,15 @@ class ZeroStreamEngine(
             ?: cleanHeaders["user-agent"]
             ?: "ZeroStream/2.2 (Linux; Android; ExoPlayer/1.5.1)"
 
-        val httpDataSourceFactory = OkHttpDataSource.Factory(okHttp)
+        val httpFactory = OkHttpDataSource.Factory(okHttp)
             .setUserAgent(userAgent)
 
         if (cleanHeaders.isNotEmpty()) {
-            httpDataSourceFactory.setDefaultRequestProperties(cleanHeaders)
+            httpFactory.setDefaultRequestProperties(cleanHeaders)
         }
+        httpDataSourceFactory = httpFactory
 
-        val baseUpstreamFactory: DataSource.Factory = DefaultDataSource.Factory(context, httpDataSourceFactory)
+        val baseUpstreamFactory: DataSource.Factory = DefaultDataSource.Factory(context, httpFactory)
         val upstreamDataSourceFactory: DataSource.Factory = if (isVodContent) {
             baseUpstreamFactory
         } else {
@@ -285,10 +377,10 @@ class ZeroStreamEngine(
             DefaultLoadControl.Builder()
                 .setAllocator(DefaultAllocator(true, 64 * 1024))
                 .setBufferDurationsMs(
-                    if (constrainedHeap) 5_000 else 8_000,
-                    if (constrainedHeap) 12_000 else 20_000,
-                    180,
-                    550
+                    if (constrainedHeap) 6_000 else 10_000,
+                    if (constrainedHeap) 15_000 else 25_000,
+                    250,
+                    1_000
                 )
                 .setTargetBufferBytes(if (constrainedHeap) 12 * 1024 * 1024 else 24 * 1024 * 1024)
                 .setPrioritizeTimeOverSizeThresholds(true)
@@ -460,7 +552,18 @@ class ZeroStreamEngine(
     fun buildMediaItem(uri: Uri): MediaItem {
         currentStreamUri = uri
         latestResolvedHost = uri.host
-        uri.host?.let { FastDns.prewarm(it) }
+        uri.host?.let { host ->
+            FastDns.prewarm(host)
+            val headerCookie = sanitizedHeaders["Cookie"] ?: sanitizedHeaders["cookie"]
+            val hostCookies = if (portalHost.isNullOrBlank() || portalHost.equals(host, ignoreCase = true)) {
+                initialSessionCookies
+            } else {
+                emptyMap()
+            }
+            if (!headerCookie.isNullOrBlank() || hostCookies.isNotEmpty()) {
+                sessionCookieStore?.seedCookiesForHost(host, headerCookie, hostCookies)
+            }
+        }
 
         val uriStr = uri.toString().lowercase(Locale.US)
         val builder = MediaItem.Builder().setUri(uri)
@@ -749,7 +852,7 @@ class ZeroStreamEngine(
                             Log.d(tag, "VOD reached natural end.")
                         } else if (settings.zeroRefreshEngine) {
                             consecutiveErrorCount = 0
-                            triggerZeroMsRefresh(forceImmediate = true)
+                            triggerZeroMsRefresh(forceImmediate = true, resolveFreshUrl = true)
                         }
                     }
                     Player.STATE_READY -> {
@@ -842,7 +945,7 @@ class ZeroStreamEngine(
                     val retryTask = Runnable {
                         pendingErrorRetryRunnable = null
                         if (player == exo) {
-                            triggerZeroMsRefresh(forceImmediate = true)
+                            triggerZeroMsRefresh(forceImmediate = true, resolveFreshUrl = true)
                         }
                     }
                     pendingErrorRetryRunnable = retryTask
@@ -950,7 +1053,7 @@ class ZeroStreamEngine(
         }
     }
 
-    fun triggerZeroMsRefresh(forceImmediate: Boolean = false) {
+    fun triggerZeroMsRefresh(forceImmediate: Boolean = false, resolveFreshUrl: Boolean = false) {
         val exo = player ?: return
         val item = currentMediaItem ?: return
 
@@ -964,6 +1067,45 @@ class ZeroStreamEngine(
             pendingErrorRetryRunnable = null
         }
 
+        val resolver = onRefreshLiveSource
+        val scope = engineScope
+        if (resolveFreshUrl && !isVodContent && resolver != null && scope != null &&
+            asyncRefreshInFlight.compareAndSet(false, true)
+        ) {
+            scope.launch {
+                val refreshed = try {
+                    resolver.invoke()
+                } catch (_: Throwable) {
+                    null
+                } finally {
+                    asyncRefreshInFlight.set(false)
+                }
+                withContext(Dispatchers.Main.immediate) {
+                    if (engineReleased || player !== exo) return@withContext
+                    val nextItem = if (refreshed != null) {
+                        val (freshUri, freshHeaders) = refreshed
+                        val clean = sanitizeHeaders(freshHeaders)
+                        if (clean.isNotEmpty()) {
+                            sanitizedHeaders = clean
+                            httpDataSourceFactory?.setDefaultRequestProperties(clean)
+                            val targetHost = portalHost?.trim()?.lowercase() ?: freshUri.host?.lowercase()
+                            val hdrCookie = clean["Cookie"] ?: clean["cookie"]
+                            sessionCookieStore?.seedCookiesForHost(
+                                targetHost,
+                                hdrCookie,
+                                com.example.data.stalker.StalkerPortalClient.getSessionCookiesForHost(targetHost)
+                            )
+                        }
+                        buildMediaItem(freshUri).also { currentMediaItem = it }
+                    } else {
+                        item
+                    }
+                    executeSeamlessRefresh(exo, nextItem)
+                }
+            }
+            return
+        }
+
         if (Looper.myLooper() == Looper.getMainLooper()) {
             executeSeamlessRefresh(exo, item)
         } else {
@@ -973,7 +1115,7 @@ class ZeroStreamEngine(
 
     private fun executeSeamlessRefresh(exo: ExoPlayer, item: MediaItem) {
         try {
-            if (player == null || player != exo) return
+            if (engineReleased || player == null || player != exo) return
             val now = SystemClock.elapsedRealtime()
             lastObservedPositionMs = -1L
             lastObservedBufferedMs = -1L
@@ -1054,6 +1196,10 @@ class ZeroStreamEngine(
     }
 
     fun release() {
+        engineReleased = true
+        asyncRefreshInFlight.set(false)
+        engineScope?.cancel()
+        engineScope = null
         silentAudioWatchdog?.stop()
         silentAudioWatchdog = null
         stopWatchdog()
@@ -1062,6 +1208,8 @@ class ZeroStreamEngine(
         runCatching { player?.release() }
         player = null
         hlsMediaSourceFactory = null
+        httpDataSourceFactory = null
+        sessionCookieStore = null
         currentMediaItem = null
     }
 
@@ -1177,11 +1325,11 @@ class ZeroStreamEngine(
 
     companion object {
         private const val MAX_RECOVERY_TIERS = 2
-        private const val WATCHDOG_INTERVAL_MS = 350L
-        private const val MIN_WATCHDOG_REFRESH_GAP_MS = 900L
-        private const val DEAD_BUFFERING_STALL_MS = 1_300L
-        private const val MAX_BUFFERING_STALL_MS = 2_600L
-        private const val READY_FREEZE_STALL_MS = 1_400L
+        private const val WATCHDOG_INTERVAL_MS = 500L
+        private const val MIN_WATCHDOG_REFRESH_GAP_MS = 2_500L
+        private const val DEAD_BUFFERING_STALL_MS = 6_000L
+        private const val MAX_BUFFERING_STALL_MS = 10_000L
+        private const val READY_FREEZE_STALL_MS = 5_000L
         private const val LIVE_TARGET_OFFSET_MS = 2_500L
         private const val LIVE_MIN_OFFSET_MS = 1_000L
         private const val LIVE_MAX_OFFSET_MS = 12_000L

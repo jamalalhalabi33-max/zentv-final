@@ -71,7 +71,8 @@ class StalkerController(
         pos: Int,
         fromFavorites: Boolean,
         isVod: Boolean,
-        subtitleUrl: String?
+        subtitleUrl: String?,
+        stalkerContext: com.example.data.stalker.StalkerPlaybackContext?
     ) -> Unit
 ) {
 
@@ -1243,7 +1244,22 @@ class StalkerController(
                 } else {
                     item.name
                 }
-                onLaunchPlayback(streamUrl, headers, displayTitle, item.id, position, fromFavorites, isVod, item.subtitleUrl)
+                val playbackCtx = com.example.data.stalker.StalkerPlaybackContext.from(
+                    portal = updatedPortal,
+                    item = item,
+                    watchdogTimeoutSec = StalkerPortalClient.getWatchdogTimeoutSec(updatedPortal.id)
+                )
+                onLaunchPlayback(
+                    streamUrl,
+                    headers,
+                    displayTitle,
+                    item.id,
+                    position,
+                    fromFavorites,
+                    isVod,
+                    item.subtitleUrl,
+                    playbackCtx
+                )
             } catch (e: Throwable) {
                 if (e is CancellationException) throw e
                 progressLoading.visibility = View.GONE

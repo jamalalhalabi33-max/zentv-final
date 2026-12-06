@@ -4567,4 +4567,253 @@ class ExampleRobolectricTest {
         assertEquals(R.id.btn_rename_cancel, btnSave.nextFocusLeftId)
         assertEquals(R.id.btn_rename_save, btnCancel.nextFocusRightId)
     }
+
+    @Test
+    fun `Stalker MAG424 Ministra handshake parses watchdog_timeout and sends playback lifecycle heartbeats`() {
+        val recordedRequests = mutableListOf<String>()
+        val recordedHeaders = mutableListOf<Map<String, String>>()
+        val server = java.net.ServerSocket(0)
+        val port = server.localPort
+        val serverThread = Thread {
+            try {
+                while (!server.isClosed) {
+                    val sock = server.accept()
+                    Thread {
+                        sock.use { s ->
+                            val reader = java.io.BufferedReader(java.io.InputStreamReader(s.getInputStream()))
+                            val reqLine = reader.readLine() ?: return@use
+                            val hdrs = mutableMapOf<String, String>()
+                            while (true) {
+                                val line = reader.readLine() ?: break
+                                if (line.isEmpty()) break
+                                val idx = line.indexOf(':')
+                                if (idx > 0) {
+                                    hdrs[line.substring(0, idx).trim()] = line.substring(idx + 1).trim()
+                                }
+                            }
+                            synchronized(recordedRequests) {
+                                recordedRequests.add(reqLine)
+                                recordedHeaders.add(hdrs)
+                            }
+                            val auth = hdrs["Authorization"].orEmpty()
+                            val json = when {
+                                reqLine.contains("action=handshake") ->
+                                    """{"js":{"token":"MAG424_TOK_1","random":"abc123"}}"""
+                                reqLine.contains("action=get_profile") ->
+                                    """{"js":{"id":"1","watchdog_timeout":24,"token":"MAG424_TOK_2"}}"""
+                                reqLine.contains("action=get_events") -> {
+                                    if (auth.contains("EXPIRED_TOK")) {
+                                        """{"js":[],"status":0,"text":"Authorization failed"}"""
+                                    } else {
+                                        """{"js":{"data":{"msgs":0,"additional_services_on":"1"},"watchdog_timeout":18}}"""
+                                    }
+                                }
+                                reqLine.contains("action=set_played") || reqLine.contains("action=log") ->
+                                    """{"js":true}"""
+                                else -> """{"js":{}}"""
+                            }
+                            val bytes = json.toByteArray(Charsets.UTF_8)
+                            val out = s.getOutputStream()
+                            val head = buildString {
+                                append("HTTP/1.1 200 OK\r\n")
+                                append("Content-Type: application/json\r\n")
+                                if (reqLine.contains("action=handshake")) {
+                                    append("Set-Cookie: PHPSESSID=mag424sess; path=/\r\n")
+                                }
+                                append("Content-Length: ${bytes.size}\r\n")
+                                append("Connection: close\r\n\r\n")
+                            }
+                            out.write(head.toByteArray(Charsets.US_ASCII))
+                            out.write(bytes)
+                            out.flush()
+                        }
+                    }.start()
+                }
+            } catch (_: Exception) {}
+        }
+        serverThread.isDaemon = true
+        serverThread.start()
+
+        try {
+            val client = com.example.data.stalker.StalkerPortalClient()
+            val portal = com.example.data.stalker.StalkerPortal(
+                id = "mag424_p1",
+                name = "Ministra MAG424",
+                portalUrl = "http://127.0.0.1:$port/c/",
+                endpointUrl = null,
+                macAddress = "00:1A:79:42:42:42",
+                serialNumber = "062014N022421",
+                deviceId = "EEA8B99A28545E6A21EEBFEDE500D6C1A971D155B0C677245AFEB845ADFE9BD0",
+                lastToken = null
+            )
+
+            val hs = client.connectAndHandshake(portal)
+            assertEquals("MAG424_TOK_2", hs.token)
+            assertEquals(24, com.example.data.stalker.StalkerPortalClient.getWatchdogTimeoutSec(portal.id))
+            val cookies = com.example.data.stalker.StalkerPortalClient.getSessionCookiesForHost("127.0.0.1")
+            assertEquals("mag424sess", cookies["PHPSESSID"])
+
+            val profileReq = recordedRequests.first { it.contains("action=get_profile") }
+            assertTrue("get_profile must send stb_type=MAG424", profileReq.contains("stb_type=MAG424"))
+            assertTrue("get_profile must send hw_version=1.7-BD-00", profileReq.contains("hw_version=1.7-BD-00"))
+            val profileHdr = recordedHeaders.first { it["X-User-Agent"]?.contains("MAG424") == true }
+            assertEquals("Model: MAG424; Link: WiFi", profileHdr["X-User-Agent"])
+
+            val livePortal = portal.copy(endpointUrl = hs.endpointUrl, lastToken = hs.token)
+            val channel = com.example.data.stalker.StalkerMediaItem(
+                id = "108",
+                portalId = livePortal.id,
+                mediaType = com.example.data.stalker.StalkerMediaType.ITV,
+                kind = com.example.data.stalker.StalkerItemKind.CHANNEL,
+                name = "Live Sports FHD",
+                cmd = "ffrt http://localhost/ch/108",
+                streamId = "108"
+            )
+            client.notifyPlaybackStarted(livePortal, channel, curPlayType = 1)
+            assertTrue(recordedRequests.any { it.contains("type=watchdog") && it.contains("action=get_events") && it.contains("init=1") && it.contains("cur_play_type=1") })
+            assertTrue(recordedRequests.any { it.contains("type=itv") && it.contains("action=set_played") && it.contains("itv_id=108") })
+            assertTrue(recordedRequests.any { it.contains("type=stb") && it.contains("action=log") && it.contains("real_action=play") })
+
+            // Expired token during long live playback automatically re-handshakes on watchdog ping
+            val stalePortal = livePortal.copy(lastToken = "EXPIRED_TOK")
+            val recoveredPortal = client.sendWatchdogHeartbeat(stalePortal, curPlayType = 1, init = 0)
+            assertEquals("MAG424_TOK_2", recoveredPortal.lastToken)
+            assertEquals(18, com.example.data.stalker.StalkerPortalClient.getWatchdogTimeoutSec(livePortal.id))
+
+            client.notifyPlaybackStopped(recoveredPortal)
+            assertTrue(recordedRequests.any { it.contains("type=watchdog") && it.contains("cur_play_type=0") })
+        } finally {
+            server.close()
+        }
+    }
+
+    @Test
+    fun `StalkerPlaybackContext round-trips via SettingsManager intent and ZeroStreamEngine keeps resilient timeouts plus cookie redirect isolation`() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val sm = com.example.data.settings.SettingsManager(context)
+        sm.setPreferredPlayer(sm.getInstalledVideoPlayers().first { it.isBuiltIn })
+
+        val portal = com.example.data.stalker.StalkerPortal(
+            id = "ctx_p1",
+            name = "Portal One",
+            portalUrl = "http://portal.example.org/c/",
+            endpointUrl = "http://portal.example.org/portal.php",
+            macAddress = "00:1A:79:AA:BB:CC",
+            serialNumber = "062014N022421",
+            deviceId = "DEV_424",
+            lastToken = "TOK_424"
+        )
+        val item = com.example.data.stalker.StalkerMediaItem(
+            id = "901",
+            portalId = portal.id,
+            mediaType = com.example.data.stalker.StalkerMediaType.ITV,
+            kind = com.example.data.stalker.StalkerItemKind.CHANNEL,
+            name = "News Live HD",
+            cmd = "ffrt http://localhost/ch/901",
+            streamId = "901"
+        )
+        val ctx = com.example.data.stalker.StalkerPlaybackContext.from(portal, item, watchdogTimeoutSec = 20)
+        val intent = sm.buildStreamIntent(
+            streamUrl = "http://portal.example.org/play/live.php?mac=00:1A:79:AA:BB:CC&stream=901&extension=ts&play_token=pt1",
+            headers = com.example.data.stalker.StalkerPortalClient.buildStreamPlaybackHeaders(portal, "http://portal.example.org/play/live.php"),
+            isVod = false,
+            streamTitle = item.name,
+            stalkerContextJson = ctx.toJsonString()
+        )
+        assertNotNull(intent)
+        val decoded = com.example.data.stalker.StalkerPlaybackContext.fromJsonString(
+            intent!!.getStringExtra(com.example.player.PlayerActivity.EXTRA_STALKER_CONTEXT)
+        )
+        assertNotNull(decoded)
+        assertEquals("ctx_p1", decoded!!.portalId)
+        assertEquals("00:1A:79:AA:BB:CC", decoded.macAddress)
+        assertEquals("901", decoded.streamId)
+        assertEquals(20, decoded.watchdogTimeoutSec)
+
+        // Verify ZeroStreamEngine live HTTP timeouts (tolerant of 5-12s live TS GOP pauses) + same-host CookieJar
+        val refreshServer = java.net.ServerSocket(0)
+        val rPort = refreshServer.localPort
+        val seenPaths = mutableListOf<String>()
+        val seenCookies = mutableListOf<String>()
+        val rThread = Thread {
+            try {
+                while (!refreshServer.isClosed) {
+                    val sock = refreshServer.accept()
+                    Thread {
+                        sock.use { s ->
+                            val reader = java.io.BufferedReader(java.io.InputStreamReader(s.getInputStream()))
+                            val reqLine = reader.readLine() ?: return@use
+                            var cookieVal = ""
+                            while (true) {
+                                val line = reader.readLine() ?: break
+                                if (line.isEmpty()) break
+                                if (line.startsWith("Cookie:", ignoreCase = true)) {
+                                    cookieVal = line.substringAfter(':').trim()
+                                }
+                            }
+                            synchronized(seenPaths) {
+                                seenPaths.add(reqLine)
+                                seenCookies.add(cookieVal)
+                            }
+                            val body = "#EXTM3U\n#EXT-X-VERSION:3\n".toByteArray(Charsets.UTF_8)
+                            val out = s.getOutputStream()
+                            val head = "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n"
+                            out.write(head.toByteArray(Charsets.US_ASCII))
+                            out.write(body)
+                            out.flush()
+                        }
+                    }.start()
+                }
+            } catch (_: Exception) {}
+        }
+        rThread.isDaemon = true
+        rThread.start()
+
+        try {
+            var refreshCalled = false
+            val engine = com.example.player.ZeroStreamEngine(
+                context = context,
+                settings = com.example.settings.SettingsManager(context).getSettings(),
+                extraHeaders = mapOf("Cookie" to "mac=00:1A:79:AA:BB:CC; stb_lang=en"),
+                isVodContent = false,
+                portalHost = "127.0.0.1",
+                initialSessionCookies = mapOf("PHPSESSID" to "sess_xyz"),
+                onRefreshLiveSource = {
+                    refreshCalled = true
+                    android.net.Uri.parse("http://127.0.0.1:$rPort/fresh_token.m3u8") to mapOf(
+                        "Cookie" to "mac=00:1A:79:AA:BB:CC; PHPSESSID=sess_xyz"
+                    )
+                }
+            )
+            engine.initPlayer()
+            val okClient = requireNotNull(engine.httpClient)
+            assertTrue("Live readTimeout should be >= 12s (was ${okClient.readTimeoutMillis})", okClient.readTimeoutMillis >= 12_000)
+            assertTrue("Live connectTimeout should be >= 6s (was ${okClient.connectTimeoutMillis})", okClient.connectTimeoutMillis >= 6_000)
+
+            // Same-host request through engine OkHttp carries both mac + seeded PHPSESSID session cookie
+            okClient.newCall(
+                okhttp3.Request.Builder().url("http://127.0.0.1:$rPort/initial.m3u8").get().build()
+            ).execute().close()
+            val firstCookie = seenCookies.firstOrNull().orEmpty()
+            assertTrue("Portal host request must include mac cookie", firstCookie.contains("mac=00:1A:79:AA:BB:CC"))
+            assertTrue("Portal host request must include PHPSESSID session cookie", firstCookie.contains("PHPSESSID=sess_xyz"))
+
+            // Triggering refresh with resolveFreshUrl invokes onRefreshLiveSource
+            val itemInitial = engine.buildMediaItem(android.net.Uri.parse("http://127.0.0.1:$rPort/initial.m3u8"))
+            engine.playStream(itemInitial)
+            engine.triggerZeroMsRefresh(forceImmediate = true, resolveFreshUrl = true)
+
+            val deadline = System.currentTimeMillis() + 3000L
+            while (!refreshCalled && System.currentTimeMillis() < deadline) {
+                org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                Thread.sleep(25)
+            }
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+            assertTrue("onRefreshLiveSource must be invoked when resolveFreshUrl=true", refreshCalled)
+            engine.release()
+        } finally {
+            refreshServer.close()
+        }
+    }
 }
+

@@ -37,16 +37,23 @@ import androidx.media3.ui.PlayerView
 import androidx.media3.ui.SubtitleView
 import com.example.R
 import com.example.ai.LiveCueCaptureBuffer
+import com.example.data.db.ZenDatabaseHelper
 import com.example.data.matches.MatchRepository
 import com.example.data.matches.MatchServer
 import com.example.data.settings.LiveFrameMotionMode
 import com.example.data.settings.SettingsManager as PlayerUiSettingsManager
+import com.example.data.stalker.StalkerPlaybackContext
+import com.example.data.stalker.StalkerPortalClient
 import com.example.settings.PlayerSettings
 import com.example.settings.SettingsManager
 import com.example.ui.util.MobileScreenHelper
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 @OptIn(UnstableApi::class)
@@ -100,6 +107,10 @@ class PlayerActivity : AppCompatActivity() {
     private var resolvedMatchServers: List<MatchServer> = emptyList()
     private var activeMatchServerIdx: Int = 0
     private var matchResolveJob: Job? = null
+    private var activeStalkerContext: StalkerPlaybackContext? = null
+    private var stalkerKeepAliveJob: Job? = null
+    private var stalkerStoppedNotified = false
+    private val stalkerPortalClient by lazy { StalkerPortalClient() }
     private val sharedLiveCueBuffer = LiveCueCaptureBuffer()
 
     private var isVodPlayback = false
@@ -195,11 +206,17 @@ class PlayerActivity : AppCompatActivity() {
     private fun startPlaybackFromIntent(targetIntent: Intent?) {
         matchResolveJob?.cancel()
         matchResolveJob = null
+        stalkerKeepAliveJob?.cancel()
+        stalkerKeepAliveJob = null
+        stalkerStoppedNotified = false
 
         isMatchPlayback = targetIntent?.getBooleanExtra(EXTRA_IS_MATCH, false) ?: false
         isVodPlayback = !isMatchPlayback && (targetIntent?.getBooleanExtra(EXTRA_IS_VOD, false) ?: false)
         activeTitle = targetIntent?.getStringExtra(EXTRA_TITLE)?.trim().orEmpty()
         activeExternalSubUrl = targetIntent?.getStringExtra(EXTRA_SUBTITLE_URL)?.trim()
+        activeStalkerContext = StalkerPlaybackContext.fromJsonString(
+            targetIntent?.getStringExtra(EXTRA_STALKER_CONTEXT)
+        )
 
         if (isMatchPlayback) {
             val watchUrl = targetIntent?.getStringExtra(EXTRA_MATCH_WATCH_URL)?.trim().orEmpty()
@@ -680,6 +697,13 @@ class PlayerActivity : AppCompatActivity() {
                 }
             }
 
+            val stalkerCtx = activeStalkerContext
+            val portalHost = stalkerCtx?.let { ctx ->
+                val origin = StalkerPortalClient.extractPortalOrigin(ctx.endpointUrl ?: ctx.portalUrl)
+                runCatching { Uri.parse(origin).host?.lowercase() }.getOrNull()
+            }
+            val initialCookies = StalkerPortalClient.getSessionCookiesForHost(portalHost)
+
             val engine = ZeroStreamEngine(
                 context = this,
                 settings = settings,
@@ -693,15 +717,48 @@ class PlayerActivity : AppCompatActivity() {
                     if (!isFinishing && !isDestroyed && recoveryTier < 2) {
                         Log.i(tag, "Live TV audio software fallback (${req.reason}) -> swAudio=${req.forceSoftwareAudio}, stereo=${req.forceStereoPcm}")
                         startLiveTvPlayback(
-                            streamUri = streamUri,
-                            headers = headers,
+                            streamUri = activeStreamUri ?: streamUri,
+                            headers = activeHeaders.ifEmpty { headers },
                             forceSoftwareAudio = req.forceSoftwareAudio,
                             forceStereoPcm = req.forceStereoPcm,
                             forceStandardSurface = forceStandardSurface,
                             recoveryTier = recoveryTier + 1
                         )
                     }
-                }
+                },
+                portalHost = portalHost,
+                initialSessionCookies = initialCookies,
+                onRefreshLiveSource = if (stalkerCtx != null) {
+                    {
+                        val currentCtx = activeStalkerContext ?: stalkerCtx
+                        withContext(Dispatchers.IO) {
+                            val db = ZenDatabaseHelper.getInstance(applicationContext)
+                            val latestPortal = db.getStalkerPortalById(currentCtx.portalId) ?: currentCtx.toPortal()
+                            val (updatedPortal, freshUrl) = stalkerPortalClient.resolvePlaybackUrl(
+                                latestPortal,
+                                currentCtx.toMediaItem()
+                            ) { hs ->
+                                db.updateStalkerPortalSession(latestPortal.id, hs.endpointUrl, hs.token)
+                            }
+                            if (!freshUrl.isNullOrBlank() && StalkerPortalClient.isValidPlayableUrl(freshUrl)) {
+                                val finalUrl = PlayerUiSettingsManager(applicationContext)
+                                    .applyLiveM3u8Preference(freshUrl, isVod = false)
+                                val freshHeaders = StalkerPortalClient.buildStreamPlaybackHeaders(updatedPortal, finalUrl)
+                                activeStalkerContext = currentCtx.copy(
+                                    endpointUrl = updatedPortal.endpointUrl,
+                                    lastToken = updatedPortal.lastToken,
+                                    watchdogTimeoutSec = StalkerPortalClient.getWatchdogTimeoutSec(updatedPortal.id)
+                                )
+                                val parsedUri = Uri.parse(finalUrl)
+                                activeStreamUri = parsedUri
+                                activeHeaders = freshHeaders
+                                parsedUri to freshHeaders
+                            } else {
+                                null
+                            }
+                        }
+                    }
+                } else null
             )
             streamEngine = engine
             val exoPlayer = engine.initPlayer()
@@ -805,10 +862,71 @@ class PlayerActivity : AppCompatActivity() {
 
             val mediaItem = engine.buildMediaItem(streamUri)
             engine.playStream(mediaItem)
+            startStalkerKeepAliveIfNeeded()
         } catch (t: Throwable) {
             Log.e(tag, "Live TV playback error caught safely: ${t.message}", t)
             showStandaloneDismissDialog(t.localizedMessage ?: getString(R.string.vod_error_playback))
         }
+    }
+
+    private fun startStalkerKeepAliveIfNeeded() {
+        val ctx = activeStalkerContext ?: return
+        if (isVodPlayback || isMatchPlayback) return
+        if (stalkerKeepAliveJob?.isActive == true) return
+        stalkerStoppedNotified = false
+
+        stalkerKeepAliveJob = lifecycleScope.launch(Dispatchers.IO) {
+            val db = ZenDatabaseHelper.getInstance(applicationContext)
+            var currentPortal = db.getStalkerPortalById(ctx.portalId) ?: ctx.toPortal()
+            currentPortal = stalkerPortalClient.notifyPlaybackStarted(
+                portal = currentPortal,
+                item = ctx.toMediaItem(),
+                curPlayType = 1
+            ) { hs ->
+                db.updateStalkerPortalSession(currentPortal.id, hs.endpointUrl, hs.token)
+            }
+            activeStalkerContext = ctx.copy(
+                endpointUrl = currentPortal.endpointUrl,
+                lastToken = currentPortal.lastToken,
+                watchdogTimeoutSec = StalkerPortalClient.getWatchdogTimeoutSec(currentPortal.id)
+            )
+
+            while (isActive) {
+                val wdSec = StalkerPortalClient.getWatchdogTimeoutSec(currentPortal.id)
+                    .takeIf { it > 0 } ?: ctx.watchdogTimeoutSec
+                val intervalMs = (wdSec * 2L / 3L).coerceIn(10L, 25L) * 1000L
+                delay(intervalMs)
+                if (!isActive) break
+                try {
+                    currentPortal = stalkerPortalClient.sendWatchdogHeartbeat(
+                        portal = currentPortal,
+                        curPlayType = 1,
+                        init = 0
+                    ) { hs ->
+                        db.updateStalkerPortalSession(currentPortal.id, hs.endpointUrl, hs.token)
+                    }
+                    activeStalkerContext = (activeStalkerContext ?: ctx).copy(
+                        endpointUrl = currentPortal.endpointUrl,
+                        lastToken = currentPortal.lastToken,
+                        watchdogTimeoutSec = StalkerPortalClient.getWatchdogTimeoutSec(currentPortal.id)
+                    )
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    Log.w(tag, "Stalker watchdog ping hiccup: ${t.message}")
+                }
+            }
+        }
+    }
+
+    private fun notifyStalkerStoppedAsync() {
+        val ctx = activeStalkerContext ?: return
+        if (isVodPlayback || isMatchPlayback || stalkerStoppedNotified) return
+        stalkerStoppedNotified = true
+        val portalSnapshot = ctx.toPortal()
+        Thread({
+            runCatching { stalkerPortalClient.notifyPlaybackStopped(portalSnapshot) }
+        }, "stalker-stop-notify").apply { isDaemon = true }.start()
     }
 
     private fun releaseActiveEngines(container: FrameLayout) {
@@ -1025,6 +1143,13 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        if (!isVodPlayback && !isMatchPlayback && streamEngine != null && activeStalkerContext != null) {
+            startStalkerKeepAliveIfNeeded()
+        }
+    }
+
     override fun onStop() {
         super.onStop()
         val inPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode
@@ -1035,6 +1160,8 @@ class PlayerActivity : AppCompatActivity() {
                     finish()
                 }
             } else {
+                stalkerKeepAliveJob?.cancel()
+                stalkerKeepAliveJob = null
                 vodEngine?.player?.pause()
                 streamEngine?.player?.pause()
             }
@@ -1051,6 +1178,9 @@ class PlayerActivity : AppCompatActivity() {
     private fun releaseAllPlayers() {
         matchResolveJob?.cancel()
         matchResolveJob = null
+        stalkerKeepAliveJob?.cancel()
+        stalkerKeepAliveJob = null
+        notifyStalkerStoppedAsync()
         runCatching { afrHelper?.restore() }
         runCatching { fallbackErrorDialog?.dismiss() }
         fallbackErrorDialog = null
@@ -1089,6 +1219,7 @@ class PlayerActivity : AppCompatActivity() {
         const val EXTRA_IS_VOD = "extra_is_vod"
         const val EXTRA_TITLE = "extra_title"
         const val EXTRA_SUBTITLE_URL = "extra_subtitle_url"
+        const val EXTRA_STALKER_CONTEXT = "extra_stalker_context"
         const val EXTRA_IS_MATCH = "extra_is_match"
         const val EXTRA_MATCH_WATCH_URL = "extra_match_watch_url"
         const val EXTRA_MATCH_EXTERNAL_ID = "extra_match_external_id"

@@ -244,7 +244,8 @@ class SettingsManager(private val context: Context) {
         headers: Map<String, String> = emptyMap(),
         isVod: Boolean = false,
         streamTitle: String? = null,
-        subtitleUrl: String? = null
+        subtitleUrl: String? = null,
+        stalkerContextJson: String? = null
     ): Intent? {
         val cleanUrl = streamUrl.replace("\r", "").replace("\n", "").trim().replace(" ", "%20")
         if (cleanUrl.isEmpty()) return null
@@ -278,6 +279,9 @@ class SettingsManager(private val context: Context) {
                 }
                 if (!subtitleUrl.isNullOrBlank()) {
                     putExtra(com.example.player.PlayerActivity.EXTRA_SUBTITLE_URL, subtitleUrl)
+                }
+                if (!stalkerContextJson.isNullOrBlank()) {
+                    putExtra(com.example.player.PlayerActivity.EXTRA_STALKER_CONTEXT, stalkerContextJson)
                 }
                 for ((key, value) in cleanHeaders) {
                     putExtra("header_$key", value)
