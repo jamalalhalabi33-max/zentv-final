@@ -9,17 +9,10 @@
     android:focusable="true"
     android:focusableInTouchMode="true"
     android:longClickable="true"
-    android:paddingStart="16dp"
+    android:paddingStart="18dp"
     android:paddingTop="14dp"
-    android:paddingEnd="14dp"
+    android:paddingEnd="18dp"
     android:paddingBottom="14dp">
-
-    <ImageView
-        android:id="@+id/iv_category_icon"
-        android:layout_width="24dp"
-        android:layout_height="24dp"
-        android:contentDescription="@null"
-        android:src="@drawable/ic_nav_playlists" />
 
     <TextView
         android:id="@+id/tv_category_name"
@@ -28,31 +21,12 @@
         android:ellipsize="end"
         android:fontFamily="@font/space_grotesk"
         android:gravity="center"
+        android:includeFontPadding="false"
         android:lineSpacingMultiplier="1.08"
         android:maxLines="2"
         android:textAlignment="center"
         android:textColor="@color/zen_text_primary"
-        android:textSize="16.5sp"
-        android:textStyle="bold" />
-
-    <ImageView
-        android:id="@+id/iv_category_fav_star"
-        android:layout_width="20dp"
-        android:layout_height="20dp"
-        android:contentDescription="Favorite Category"
-        android:src="@drawable/ic_star_filled" />
-
-    <TextView
-        android:id="@+id/tv_category_count"
-        android:layout_width="wrap_content"
-        android:layout_height="24dp"
-        android:background="@drawable/bg_badge"
-        android:fontFamily="@font/space_grotesk"
-        android:gravity="center"
-        android:paddingStart="10dp"
-        android:paddingEnd="10dp"
-        android:textColor="@color/zen_gold"
-        android:textSize="11sp"
+        android:textSize="19.5sp"
         android:textStyle="bold" />
 
 </com.example.ui.util.CenteredCategoryBarLayout>

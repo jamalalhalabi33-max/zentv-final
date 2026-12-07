@@ -2628,10 +2628,12 @@ class ExampleRobolectricTest {
         assertEquals("not-started must NEVER be parsed as LIVE", com.example.data.matches.MatchStatus.NOT_STARTED, timedMatch.status)
         val kickoff = timedMatch.startEpochMs
         assertTrue("data-start with +01:00 offset must parse cleanly", kickoff > 0L)
-        assertFalse("Before kickoff, not-started match must NOT show LIVE NOW", timedMatch.isLiveNow(kickoff - 60_000L))
+        assertTrue("Within 90s before kickoff, match must show LIVE NOW and be clickable", timedMatch.isLiveNow(kickoff - 60_000L))
+        assertFalse("More than 90s before kickoff, not-started match must NOT show LIVE NOW", timedMatch.isLiveNow(kickoff - 120_000L))
         assertTrue("Time inside [start, start+130m) must show LIVE NOW", timedMatch.isLiveNow(kickoff + 10 * 60_000L))
         assertEquals("LIVE NOW", timedMatch.getDisplayStatusText(nowMs = kickoff + 10 * 60_000L))
-        assertEquals(timedMatch.localTimeText, timedMatch.getDisplayStatusText(nowMs = kickoff - 60_000L))
+        assertEquals("LIVE NOW", timedMatch.getDisplayStatusText(nowMs = kickoff - 60_000L))
+        assertEquals(timedMatch.localTimeText, timedMatch.getDisplayStatusText(nowMs = kickoff - 120_000L))
 
         val finishedMatch = matches[2]
         assertEquals(com.example.data.matches.MatchStatus.FINISHED, finishedMatch.status)
@@ -2849,7 +2851,7 @@ class ExampleRobolectricTest {
         assertEquals(listOf("m_ui_live"), clickedIds)
 
         // 4. Refresh via submitMatches: upcoming match that crossed kickoff flips to live & clickable even with identical model fields
-        val kickoffSoonMatch = upcomingMatch.copy(startEpochMs = System.currentTimeMillis() + 90L)
+        val kickoffSoonMatch = upcomingMatch.copy(startEpochMs = System.currentTimeMillis() + 120_000L)
         var initialCommitted = false
         adapter.submitMatches(listOf(liveMatch, kickoffSoonMatch, endedMatch)) {
             initialCommitted = true
@@ -2870,7 +2872,8 @@ class ExampleRobolectricTest {
 
         Thread.sleep(120)
         var refreshCommitted = false
-        adapter.submitMatches(listOf(liveMatch, kickoffSoonMatch, endedMatch)) {
+        val liveSoonMatch = upcomingMatch.copy(startEpochMs = System.currentTimeMillis() - 1000L)
+        adapter.submitMatches(listOf(liveMatch, liveSoonMatch, endedMatch)) {
             refreshCommitted = true
         }
         waitTicks = 0
@@ -3962,39 +3965,9 @@ class ExampleRobolectricTest {
         activity.findViewById<android.view.View>(R.id.nav_tab_settings).performClick()
         assertEquals(android.view.View.GONE, topBar.visibility)
 
-        // Matches: bold Russo One Matches title aligned to match card margins + icon-only Refresh, zero progress bar
+        // Matches: topBar hidden (header and refresh button removed)
         activity.findViewById<android.view.View>(R.id.nav_tab_matches).performClick()
-        assertEquals(android.view.View.VISIBLE, topBar.visibility)
-        assertEquals(android.view.View.VISIBLE, titleGroup.visibility)
-        assertEquals(android.view.View.VISIBLE, titleView.visibility)
-        assertEquals("Matches", titleView.text.toString())
-        assertEquals(expectedRussoOne, titleView.typeface)
-        assertEquals(refreshBtn.layoutParams.height, titleView.layoutParams.height)
-        assertFalse(titleView.includeFontPadding)
-        assertEquals((4f * density).toInt(), topBar.paddingStart)
-        assertEquals((4f * density).toInt(), topBar.paddingEnd)
-        assertEquals(android.view.View.VISIBLE, refreshBtn.visibility)
-        assertEquals(android.view.View.GONE, progressLoading.visibility)
-        assertTrue("Matches title on mobile must be enlarged (>= 22sp)", titleView.textSize >= 22f * scaledDensity)
-
-        // Clicking Refresh rotates 360 cleanly with hardware layer optimization, zero loading bar, and spam guard
-        refreshBtn.performClick()
-        assertEquals(android.view.View.GONE, progressLoading.visibility)
-        val anim = activity.refreshSpinAnimator!!
-        assertTrue(anim.isRunning)
-        assertEquals(android.view.View.LAYER_TYPE_HARDWARE, refreshIcon.layerType)
-        anim.currentPlayTime = 200L
-        val midRotation = refreshIcon.rotation
-        assertTrue("Refresh icon should be spinning mid-animation ($midRotation)", midRotation > 0f && midRotation < 360f)
-        // Spam click mid-spin must reuse/ignore instead of creating a new animator or resetting rotation
-        refreshBtn.performClick()
-        assertSame(anim, activity.refreshSpinAnimator)
-        assertEquals("Spam click mid-spin must not glitch/reset current rotation", midRotation, refreshIcon.rotation, 0.01f)
-        // Finishing spin settles cleanly back at 0deg and resets layer type
-        anim.end()
-        assertEquals(0f, refreshIcon.rotation, 0.01f)
-        assertEquals(android.view.View.LAYER_TYPE_NONE, refreshIcon.layerType)
-        assertNull(activity.refreshSpinAnimator)
+        assertEquals(android.view.View.GONE, topBar.visibility)
     }
 
     @Test
@@ -4002,23 +3975,9 @@ class ExampleRobolectricTest {
     fun `television UI hides redundant tab names and aligns Russo One Matches header with card edges`() {
         val tvActivity = org.robolectric.Robolectric.buildActivity(MainActivity::class.java).setup().get()
         val topBar = tvActivity.findViewById<android.view.View>(R.id.content_top_bar)
-        val titleView = tvActivity.findViewById<android.widget.TextView>(R.id.tv_main_title)
-        val refreshBtn = tvActivity.findViewById<android.view.View>(R.id.btn_refresh_matches)
-        val progressLoading = tvActivity.findViewById<android.view.View>(R.id.progress_loading)
-        val density = tvActivity.resources.displayMetrics.density
-        val scaledDensity = tvActivity.resources.displayMetrics.scaledDensity
-        val expectedRussoOne = androidx.core.content.res.ResourcesCompat.getFont(tvActivity, R.font.russo_one)
-
         assertEquals(android.view.View.GONE, topBar.visibility)
         tvActivity.findViewById<android.view.View>(R.id.nav_tab_matches).performClick()
-        assertEquals(android.view.View.VISIBLE, topBar.visibility)
-        assertEquals("Matches", titleView.text.toString())
-        assertEquals(expectedRussoOne, titleView.typeface)
-        assertEquals(refreshBtn.layoutParams.height, titleView.layoutParams.height)
-        assertEquals((6f * density).toInt(), topBar.paddingStart)
-        assertEquals((6f * density).toInt(), topBar.paddingEnd)
-        assertEquals(android.view.View.GONE, progressLoading.visibility)
-        assertTrue("TV Matches title must be bold & large (>= 26sp)", titleView.textSize >= 26f * scaledDensity)
+        assertEquals(android.view.View.GONE, topBar.visibility)
     }
 
     @Test
@@ -4460,13 +4419,13 @@ class ExampleRobolectricTest {
         val m3uName = m3uView.findViewById<android.widget.TextView>(R.id.tv_category_name)
         assertEquals("Sports HD", m3uName.text.toString())
         assertTrue("Favorite category name must use enlarged readable text", m3uName.textSize >= 16f)
-        assertEquals(android.view.View.VISIBLE, m3uView.findViewById<android.view.View>(R.id.iv_category_fav_star).visibility)
-        assertEquals("LIVE TV", m3uView.findViewById<android.widget.TextView>(R.id.tv_category_count).text.toString())
+        assertNull(m3uView.findViewById<android.view.View?>(R.id.iv_category_fav_star))
+        assertNull(m3uView.findViewById<android.view.View?>(R.id.tv_category_count))
 
         val stkName = stkView.findViewById<android.widget.TextView>(R.id.tv_category_name)
         assertEquals("Action Cinema", stkName.text.toString())
-        assertEquals(android.view.View.VISIBLE, stkView.findViewById<android.view.View>(R.id.iv_category_fav_star).visibility)
-        assertEquals("MOVIES", stkView.findViewById<android.widget.TextView>(R.id.tv_category_count).text.toString())
+        assertNull(stkView.findViewById<android.view.View?>(R.id.iv_category_fav_star))
+        assertNull(stkView.findViewById<android.view.View?>(R.id.tv_category_count))
     }
 
     @Test
@@ -5534,7 +5493,7 @@ class ExampleRobolectricTest {
                 .inflate(R.layout.item_favorite_category_card, null) as com.example.ui.util.CenteredCategoryBarLayout
             row.layoutDirection = dir
             row.findViewById<android.widget.TextView>(R.id.tv_category_name).text = "Sports"
-            row.findViewById<android.widget.TextView>(R.id.tv_category_count).text = "LIVE TV"
+            row.findViewById<android.widget.TextView?>(R.id.tv_category_count)?.text = "LIVE TV"
             val wSpec = android.view.View.MeasureSpec.makeMeasureSpec(800, android.view.View.MeasureSpec.EXACTLY)
             val hSpec = android.view.View.MeasureSpec.makeMeasureSpec(0, android.view.View.MeasureSpec.UNSPECIFIED)
             row.measure(wSpec, hSpec)
@@ -5580,5 +5539,77 @@ class ExampleRobolectricTest {
         val creamTextInk = 0xFFF4F1EA.toInt()
         assertTrue(com.example.ui.FavoriteCategoryPalette.contrastRatio(goldIconInk, focusedFill) >= 6.0)
         assertTrue(com.example.ui.FavoriteCategoryPalette.contrastRatio(creamTextInk, focusedFill) >= 12.0)
+    }
+
+    @Test
+    fun `favorite category cards tint focus outline, matches tab hides header, and yallakora parses bein matches`() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+
+        // 1. All 17 presets have tinted focus outlines matching their chosen color
+        val presets = com.example.ui.FavoriteCategoryPalette.ALL_OPTIONS
+        assertEquals(17, presets.size)
+        val dustyRose = presets.first { it.key == "dusty_rose" }
+        assertEquals("dusty_rose", dustyRose.key)
+        // Focus border is vibrant pink
+        assertEquals(0xFFFF7597.toInt(), dustyRose.cardFocusBorderColor)
+        // Background card fill is dark so the bar shape remains constant and never collapses
+        assertEquals(0xFF20191B.toInt(), dustyRose.cardFillColor)
+
+        // 2. Favorite category card layout has no indicator/badge icons, leaving only centered category name
+        val card = android.view.LayoutInflater.from(context)
+            .inflate(R.layout.item_favorite_category_card, null)
+        assertNull("Favorite bar should not have icon view", card.findViewById<android.view.View?>(R.id.iv_category_icon))
+        assertNull("Favorite bar should not have star view", card.findViewById<android.view.View?>(R.id.iv_category_fav_star))
+        assertNull("Favorite bar should not have count badge", card.findViewById<android.view.View?>(R.id.tv_category_count))
+        val nameView = card.findViewById<android.widget.TextView>(R.id.tv_category_name)
+        assertNotNull(nameView)
+        assertEquals(19.5f, nameView.textSize / context.resources.displayMetrics.scaledDensity, 0.5f)
+
+        // 3. Early live window is 90 seconds (1.5 minutes)
+        assertEquals(90_000L, com.example.data.matches.SportMatch.EARLY_LIVE_WINDOW_MS)
+        val nowMs = 1_700_000_000_000L
+        val earlyMatch = com.example.data.matches.SportMatch(
+            id = "test_early",
+            externalMatchId = "bein_1",
+            homeName = "الهلال",
+            awayName = "العين",
+            homeLogo = "",
+            awayLogo = "",
+            rawTimeText = "20:00",
+            startEpochMs = nowMs + 60_000L, // 60s from now (within 90s window)
+            localTimeText = "20:00",
+            status = com.example.data.matches.MatchStatus.NOT_STARTED,
+            watchUrl = "bein://channel/1",
+            stopEpochMs = nowMs + 120_000L * 60L,
+            beinChannelNumber = 1,
+            channelLabel = "beIN SPORTS 1"
+        )
+        assertTrue("Match 60s before kickoff must be live and clickable", earlyMatch.isLiveNow(nowMs))
+
+        // 4. Yallakora HTML parser extracts beIN 1-9 matches with scores and CDN logos
+        val sampleYallakoraHtml = """
+            <div class="ul">
+                <div class="item liItem">
+                    <a href="/match/1">
+                        <div class="channel icon-channel">beIN SPORTS 1</div>
+                        <div class="matchStatus"><span>الشوط الثاني</span></div>
+                        <div class="teams teamA"><img src="https://cdn.example.com/hilal.png" /><p>الهلال</p></div>
+                        <div class="MResult"><span class="score">2</span><span class="time">20:15</span><span class="score">1</span></div>
+                        <div class="teams teamB"><img src="https://cdn.example.com/ain.png" /><p>العين</p></div>
+                    </a>
+                </div>
+            </div>
+        """.trimIndent()
+        val parsed = com.example.data.matches.BeinArabicEpgRepository.parseYallakoraHtml(sampleYallakoraHtml, nowMs)
+        assertEquals(1, parsed.size)
+        val m = parsed.first()
+        assertEquals(1, m.beinChannelNumber)
+        assertEquals("الهلال", m.homeName)
+        assertEquals("العين", m.awayName)
+        assertEquals("https://cdn.example.com/hilal.png", m.homeLogo)
+        assertEquals("https://cdn.example.com/ain.png", m.awayLogo)
+        assertEquals("2", m.homeScore)
+        assertEquals("1", m.awayScore)
+        assertEquals(com.example.data.matches.MatchStatus.LIVE, m.status)
     }
 }

@@ -674,7 +674,7 @@
                     android:clipToPadding="true"
                     android:descendantFocusability="afterDescendants"
                     android:overScrollMode="never"
-                    android:paddingTop="4dp"
+                    android:paddingTop="0dp"
                     android:paddingBottom="14dp"
                     android:visibility="gone" />
             </FrameLayout>

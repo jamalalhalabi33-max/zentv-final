@@ -201,12 +201,16 @@ class FavoritesAdapter(
     }
 
     inner class FavCategoryViewHolder(itemView: View) : RecyclerView.ViewHolder(itemView) {
-        private val ivIcon: ImageView = itemView.findViewById(R.id.iv_category_icon)
         private val tvName: TextView = itemView.findViewById(R.id.tv_category_name)
-        private val ivFavStar: ImageView = itemView.findViewById(R.id.iv_category_fav_star)
-        private val tvCount: TextView = itemView.findViewById(R.id.tv_category_count)
+        private val ivIcon: ImageView? = itemView.findViewById(R.id.iv_category_icon)
+        private val ivFavStar: ImageView? = itemView.findViewById(R.id.iv_category_fav_star)
+        private val tvCount: TextView? = itemView.findViewById(R.id.tv_category_count)
         private val defaultTitleColor = ContextCompat.getColor(itemView.context, R.color.zen_text_primary)
-        private val defaultGoldColor = ContextCompat.getColor(itemView.context, R.color.zen_gold)
+
+        private val cardPadStart = itemView.paddingStart
+        private val cardPadTop = itemView.paddingTop
+        private val cardPadEnd = itemView.paddingEnd
+        private val cardPadBottom = itemView.paddingBottom
 
         private var boundCategory: FavoriteCategory? = null
         private var boundStalkerFav: StalkerFavorite? = null
@@ -216,6 +220,10 @@ class FavoritesAdapter(
             FocusUtils.applyFocusHighlight(itemView, scale = 1.0f, elevationDp = 0f)
             FocusUtils.applyPressFeedback(itemView)
             itemView.isLongClickable = true
+
+            ivIcon?.visibility = View.GONE
+            ivFavStar?.visibility = View.GONE
+            tvCount?.visibility = View.GONE
 
             itemView.setOnClickListener {
                 val pos = bindingAdapterPosition
@@ -251,39 +259,27 @@ class FavoritesAdapter(
             }
         }
 
-        private fun applyPaletteAndIcons(
+        private fun applyPalette(
             colorKey: String?,
-            isAllChannels: Boolean,
-            iconRes: Int
+            isAllChannels: Boolean
         ) {
             val preset = FavoriteCategoryPalette.resolve(colorKey)
-            val sig = "${preset.key ?: "_def_"}:$isAllChannels:$iconRes"
+            val sig = "${preset.key ?: "_def_"}:$isAllChannels"
             if (lastVisualSignature == sig) return
             lastVisualSignature = sig
 
-            ivIcon.setImageResource(iconRes)
-            ivFavStar.visibility = View.VISIBLE
-
             if (!preset.isDefault) {
                 itemView.background = FavoriteCategoryPalette.createCardBackground(itemView.context, preset)
+                itemView.setPaddingRelative(cardPadStart, cardPadTop, cardPadEnd, cardPadBottom)
                 tvName.setTextColor(preset.titleTextColor)
-                ivIcon.setColorFilter(preset.iconTintColor, PorterDuff.Mode.SRC_IN)
-                ivFavStar.setColorFilter(preset.iconTintColor, PorterDuff.Mode.SRC_IN)
-                tvCount.background = FavoriteCategoryPalette.createBadgeBackground(itemView.context, preset)
-                tvCount.setTextColor(preset.badgeTextColor)
             } else {
-                ivIcon.clearColorFilter()
-                ivFavStar.clearColorFilter()
                 tvName.setTextColor(defaultTitleColor)
                 if (isAllChannels) {
                     itemView.setBackgroundResource(R.drawable.bg_card_category_all)
-                    tvCount.setBackgroundResource(R.drawable.bg_badge_gold)
-                    tvCount.setTextColor(0xFF121212.toInt())
                 } else {
                     itemView.setBackgroundResource(R.drawable.bg_card_channel_fav)
-                    tvCount.setBackgroundResource(R.drawable.bg_badge)
-                    tvCount.setTextColor(defaultGoldColor)
                 }
+                itemView.setPaddingRelative(cardPadStart, cardPadTop, cardPadEnd, cardPadBottom)
             }
         }
 
@@ -292,30 +288,14 @@ class FavoritesAdapter(
             val cat = item.category
             boundCategory = cat
             ArabicTypography.setText(tvName, item.displayTitle, bold = true)
-            if (tvCount.text != "LIVE TV") {
-                tvCount.text = "LIVE TV"
-            }
-            val iconRes = if (cat.isAllChannels) R.drawable.ic_star_filled else R.drawable.ic_nav_playlists
-            applyPaletteAndIcons(cat.colorKey, cat.isAllChannels, iconRes)
+            applyPalette(cat.colorKey, cat.isAllChannels)
         }
 
         fun bindStalker(fav: StalkerFavorite) {
             boundCategory = null
             boundStalkerFav = fav
             ArabicTypography.setText(tvName, fav.name, bold = true)
-            val badgeText = when (fav.itemKind) {
-                StalkerItemKind.FOLDER -> "FOLDER"
-                else -> fav.mediaType.label.uppercase()
-            }
-            if (tvCount.text != badgeText) {
-                tvCount.text = badgeText
-            }
-            val iconRes = when (fav.mediaType) {
-                StalkerMediaType.ITV -> R.drawable.ic_stalker_live
-                StalkerMediaType.VOD -> R.drawable.ic_stalker_movies
-                StalkerMediaType.SERIES -> R.drawable.ic_stalker_shows
-            }
-            applyPaletteAndIcons(fav.colorKey, isAllChannels = false, iconRes = iconRes)
+            applyPalette(fav.colorKey, isAllChannels = false)
         }
     }
 

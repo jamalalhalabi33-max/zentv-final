@@ -38,6 +38,15 @@ object BeinArabicEpgRepository {
         "https://raw.githubusercontent.com/epgshare01/share01/master/epg_ripper_BEIN1.xml.gz"
     )
 
+    const val YALLAKORA_URL = "https://www.yallakora.com/match-center"
+
+    @Volatile
+    private var cachedMatches: List<SportMatch> = emptyList()
+    @Volatile
+    private var cacheTimestampMs: Long = 0L
+
+    private val cairoTimeZone = TimeZone.getTimeZone("GMT+02:00")
+
     private val epgClient: OkHttpClient by lazy {
         MatchRepository.getHttpClient().newBuilder()
             .connectTimeout(10, TimeUnit.SECONDS)
@@ -110,36 +119,182 @@ object BeinArabicEpgRepository {
         nowMs: Long = System.currentTimeMillis()
     ): Result<List<SportMatch>> = withContext(Dispatchers.IO) {
         runCatching {
-            val (dayStartMs, dayEndMs) = computeLocalDayBounds(nowMs)
+            val cached = cachedMatches
+            if (cached.isNotEmpty() && (nowMs - cacheTimestampMs in 0L..45_000L)) {
+                return@runCatching cached
+            }
+
             var parsedMatches: List<SportMatch> = emptyList()
-            var lastError: Throwable? = null
 
-            for (url in PRIMARY_EPG_URLS) {
-                try {
-                    val fetched = fetchAndParseXmltvUrl(url, dayStartMs, dayEndMs, nowMs)
-                    if (fetched.isNotEmpty()) {
-                        parsedMatches = fetched
-                        break
-                    }
-                } catch (t: Throwable) {
-                    if (t is kotlinx.coroutines.CancellationException) throw t
-                    lastError = t
-                }
+            // 1. Primary: Fast real-time Arabic beIN SPORTS 1-9 fixtures from Yallakora
+            // (Loads in <1s, gives exact channels 1-9, live scores, real kickoff times, and official CDN logos)
+            try {
+                parsedMatches = fetchYallakoraMatches(nowMs)
+            } catch (t: Throwable) {
+                if (t is kotlinx.coroutines.CancellationException) throw t
             }
 
+            // 2. Secondary fallback: XMLTV permanent EPG feeds
             if (parsedMatches.isEmpty()) {
-                val fallback = runCatching {
-                    fetchBeinWebFallbackMatches(nowMs, dayStartMs, dayEndMs)
-                }.getOrDefault(emptyList())
-                if (fallback.isNotEmpty()) {
-                    parsedMatches = fallback
-                } else if (lastError != null) {
-                    throw lastError
+                val (dayStartMs, dayEndMs) = computeLocalDayBounds(nowMs)
+                var lastError: Throwable? = null
+                for (url in PRIMARY_EPG_URLS) {
+                    try {
+                        val fetched = fetchAndParseXmltvUrl(url, dayStartMs, dayEndMs, nowMs)
+                        if (fetched.isNotEmpty()) {
+                            parsedMatches = fetched
+                            break
+                        }
+                    } catch (t: Throwable) {
+                        if (t is kotlinx.coroutines.CancellationException) throw t
+                        lastError = t
+                    }
+                }
+
+                // 3. Web schedule fallback
+                if (parsedMatches.isEmpty()) {
+                    val fallback = runCatching {
+                        fetchBeinWebFallbackMatches(nowMs, dayStartMs, dayEndMs)
+                    }.getOrDefault(emptyList())
+                    if (fallback.isNotEmpty()) {
+                        parsedMatches = fallback
+                    } else if (lastError != null) {
+                        throw lastError
+                    }
                 }
             }
 
-            enrichWithLogosAndOrder(parsedMatches, nowMs)
+            val finalMatches = enrichWithLogosAndOrder(parsedMatches, nowMs)
+            if (finalMatches.isNotEmpty()) {
+                cachedMatches = finalMatches
+                cacheTimestampMs = nowMs
+            }
+            finalMatches
         }
+    }
+
+    private fun fetchYallakoraMatches(nowMs: Long): List<SportMatch> {
+        val req = Request.Builder()
+            .url(YALLAKORA_URL)
+            .cacheControl(CacheControl.FORCE_NETWORK)
+            .header("User-Agent", MatchRepository.DEFAULT_USER_AGENT)
+            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            .header("Accept-Language", "ar,en-US;q=0.8,en;q=0.6")
+            .build()
+
+        val html = epgClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return emptyList()
+            resp.body?.string().orEmpty()
+        }
+        if (html.isBlank()) return emptyList()
+        return parseYallakoraHtml(html, nowMs)
+    }
+
+    internal fun parseYallakoraHtml(html: String, nowMs: Long): List<SportMatch> {
+        val itemPattern = Regex("""<div[^>]*class="[^"]*liItem[^"]*".*?</a>\s*</div>""", RegexOption.DOT_MATCHES_ALL)
+        val matches = ArrayList<SportMatch>()
+        val seen = HashSet<String>()
+        val timeFormatter = localTimeFmt.get()
+
+        for (m in itemPattern.findAll(html)) {
+            val block = m.value
+            val chMatch = Regex("""class="channel[^"]*">([^<]+)</div>""").find(block) ?: continue
+            val chRaw = chMatch.groupValues[1].trim()
+            val chNum = extractBeinChannelNumber(chRaw) ?: continue
+
+            val teamAMatch = Regex("""class="teams\s+teamA"[^>]*>.*?<img[^>]*src="([^"]+)"[^>]*>.*?<p>([^<]+)</p>""", RegexOption.DOT_MATCHES_ALL).find(block)
+            val teamBMatch = Regex("""class="teams\s+teamB"[^>]*>.*?<img[^>]*src="([^"]+)"[^>]*>.*?<p>([^<]+)</p>""", RegexOption.DOT_MATCHES_ALL).find(block)
+            val homeName = teamAMatch?.groupValues?.get(2)?.trim().orEmpty()
+            val awayName = teamBMatch?.groupValues?.get(2)?.trim().orEmpty()
+            if (homeName.length < 2 || awayName.length < 2) continue
+
+            val homeLogo = teamAMatch?.groupValues?.get(1)?.trim().orEmpty().replace('\\', '/')
+            val awayLogo = teamBMatch?.groupValues?.get(1)?.trim().orEmpty().replace('\\', '/')
+
+            val statusMatch = Regex("""class="matchStatus"[^>]*>\s*<span>([^<]+)</span>""").find(block)
+            val statusRaw = statusMatch?.groupValues?.get(1)?.trim().orEmpty()
+
+            val timeMatch = Regex("""class="time">([^<]+)</span>""").find(block)
+            val hhmm = timeMatch?.groupValues?.get(1)?.trim().orEmpty()
+
+            val scores = Regex("""class="score">([^<]+)</span>""").findAll(block).map { it.groupValues[1].trim() }.toList()
+            val homeScore = scores.getOrNull(0)?.takeIf { it.all { c -> c.isDigit() } }
+            val awayScore = scores.getOrNull(1)?.takeIf { it.all { c -> c.isDigit() } }
+
+            val startMs = parseCairoTodayClockMs(hhmm, nowMs)
+            val stopMs = if (startMs > 0L) startMs + 115L * 60_000L else 0L
+
+            val isFinished = statusRaw.contains("انتهت") || statusRaw.contains("نهاية")
+            val isLiveByText = statusRaw.contains("مباشر") || statusRaw.contains("جاري") || statusRaw.contains("الشوط") || statusRaw.contains("'") || block.contains("class=\"item now liItem\"")
+            val isLiveByWindow = startMs > 0L && (nowMs >= startMs - SportMatch.EARLY_LIVE_WINDOW_MS && nowMs < stopMs)
+
+            val status = when {
+                isFinished -> MatchStatus.FINISHED
+                isLiveByText || (!isFinished && isLiveByWindow) -> MatchStatus.LIVE
+                startMs > 0L && (startMs - nowMs in 1L..20L * 60_000L) -> MatchStatus.COMING_SOON
+                else -> MatchStatus.NOT_STARTED
+            }
+
+            val localTime = if (startMs > 0L) {
+                runCatching { timeFormatter?.format(Date(startMs)).orEmpty() }.getOrDefault(hhmm)
+            } else {
+                hhmm.ifBlank { "TBD" }
+            }
+
+            val matchId = "bein_yk_${chNum}_${if (startMs > 0L) startMs else homeName.hashCode()}"
+            if (seen.add(matchId)) {
+                matches.add(
+                    SportMatch(
+                        id = matchId,
+                        externalMatchId = "bein_ch_$chNum",
+                        homeName = homeName,
+                        awayName = awayName,
+                        homeLogo = homeLogo,
+                        awayLogo = awayLogo,
+                        homeScore = homeScore,
+                        awayScore = awayScore,
+                        rawTimeText = localTime,
+                        startEpochMs = startMs,
+                        localTimeText = localTime,
+                        status = status,
+                        watchUrl = "bein://channel/$chNum",
+                        stopEpochMs = stopMs,
+                        beinChannelNumber = chNum,
+                        channelLabel = "beIN SPORTS $chNum"
+                    )
+                )
+            }
+        }
+        return matches
+    }
+
+    internal fun parseCairoTodayClockMs(hhmm: String, nowMs: Long): Long {
+        val parts = hhmm.split(':')
+        val h = parts.getOrNull(0)?.toIntOrNull() ?: return 0L
+        val m = parts.getOrNull(1)?.toIntOrNull() ?: return 0L
+        if (h !in 0..23 || m !in 0..59) return 0L
+        val cal = Calendar.getInstance(cairoTimeZone).apply {
+            timeInMillis = nowMs
+            set(Calendar.HOUR_OF_DAY, h)
+            set(Calendar.MINUTE, m)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        return cal.timeInMillis
+    }
+
+    internal fun extractBeinChannelNumber(raw: String): Int? {
+        if (raw.isBlank()) return null
+        val norm = normalizeArabicDigits(raw).lowercase(Locale.US)
+        if (!norm.contains("bein") && !norm.contains("بي ان") && !norm.contains("بي إن")) {
+            return null
+        }
+        val m = Regex("""(?:bein|بي\s*ان|بي\s*إن)[^\d]*([1-9])(?!\d)""").find(norm)
+        if (m != null) {
+            val num = m.groupValues[1].toIntOrNull()
+            if (num in 1..9) return num
+        }
+        return extractChannelNumber1To9(norm)
     }
 
     private fun fetchAndParseXmltvUrl(
@@ -505,9 +660,11 @@ object BeinArabicEpgRepository {
                         awayRaw = match.awayName,
                         scoreboard = scoreboard
                     )
-                    val homeLogo = fx?.homeLogo?.takeIf { it.isNotBlank() }
+                    val homeLogo = match.homeLogo.takeIf { it.startsWith("http") }
+                        ?: fx?.homeLogo?.takeIf { it.isNotBlank() }
                         ?: FootballTeamLogoResolver.resolveLogoUrl(epgClient, match.homeName, scoreboard)
-                    val awayLogo = fx?.awayLogo?.takeIf { it.isNotBlank() }
+                    val awayLogo = match.awayLogo.takeIf { it.startsWith("http") }
+                        ?: fx?.awayLogo?.takeIf { it.isNotBlank() }
                         ?: FootballTeamLogoResolver.resolveLogoUrl(epgClient, match.awayName, scoreboard)
 
                     val finalHomeScore = match.homeScore ?: fx?.homeScore

@@ -102,6 +102,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -211,6 +212,7 @@ class MainActivity : FragmentActivity() {
     private var pagingJob: Job? = null
     private var countJob: Job? = null
     private var matchesLoadJob: Job? = null
+    private var matchesTickerJob: Job? = null
     private val inFlightCategoryFavKeys = HashSet<String>()
     private val m3uCategoryCacheJobs = HashMap<String, Job>()
 
@@ -371,6 +373,9 @@ class MainActivity : FragmentActivity() {
             returnedFromPlayerElapsedMs = SystemClock.elapsedRealtime()
             navPrefs.edit().putBoolean(KEY_AWAITING_PLAYER_RETURN, false).apply()
             restoreLastPlayedFocus()
+        }
+        if (currentTab == TAB_MATCHES && (matchesTickerJob == null || matchesTickerJob?.isActive == false)) {
+            startMatchesAutoUpdateTicker()
         }
     }
 
@@ -2042,6 +2047,8 @@ class MainActivity : FragmentActivity() {
     private fun cancelMatchesWork() {
         matchesLoadJob?.cancel()
         matchesLoadJob = null
+        matchesTickerJob?.cancel()
+        matchesTickerJob = null
     }
 
     @androidx.annotation.VisibleForTesting
@@ -2754,17 +2761,10 @@ class MainActivity : FragmentActivity() {
             btnAddPlaylist.nextFocusUpId = R.id.btn_add_playlist
         }
 
-        val showRefreshMatchesTop = currentTab == TAB_MATCHES
-        val refreshTargetVis = if (showRefreshMatchesTop) View.VISIBLE else View.GONE
+        val showRefreshMatchesTop = false
+        val refreshTargetVis = View.GONE
         if (btnRefreshMatches.visibility != refreshTargetVis) {
             btnRefreshMatches.visibility = refreshTargetVis
-        }
-        if (showRefreshMatchesTop) {
-            val hasMatches = rvMatches.visibility == View.VISIBLE && matchesAdapter.itemCount > 0
-            btnRefreshMatches.nextFocusDownId = if (hasMatches) R.id.rv_matches else R.id.btn_refresh_matches
-            btnRefreshMatches.nextFocusLeftId = R.id.nav_tab_matches
-            btnRefreshMatches.nextFocusRightId = R.id.btn_refresh_matches
-            btnRefreshMatches.nextFocusUpId = R.id.btn_refresh_matches
         }
 
         when (currentTab) {
@@ -2870,26 +2870,9 @@ class MainActivity : FragmentActivity() {
                 if (tvBreadcrumbBadge.visibility != View.GONE) tvBreadcrumbBadge.visibility = View.GONE
             }
             TAB_MATCHES -> {
-                val isMobilePortrait = !isTv && MobileScreenHelper.isPortrait(this, cfg)
-                val matchCardMarginPx = dpToPx(if (isMobilePortrait) 4f else 6f)
-                val refreshSquarePx = dpToPx(if (isMobilePortrait && screenWidthDp < 480) 42f else 46f)
-                if (contentTopBar.visibility != View.VISIBLE) contentTopBar.visibility = View.VISIBLE
-                setPaddingIfChanged(contentTopBar, matchCardMarginPx, 0, matchCardMarginPx, dpToPx(6f))
-                if (llMainTitleGroup.visibility != View.VISIBLE) llMainTitleGroup.visibility = View.VISIBLE
-                if (tvMainTitle.visibility != View.VISIBLE) tvMainTitle.visibility = View.VISIBLE
-                setMainTitleHeight(refreshSquarePx)
-                tvMainTitle.gravity = Gravity.CENTER_VERTICAL
-                tvMainTitle.includeFontPadding = false
-                val matchesTitle = getString(R.string.nav_matches)
-                if (tvMainTitle.text?.toString() != matchesTitle) tvMainTitle.text = matchesTitle
-                if (tvMainTitle.typeface !== russoOne) tvMainTitle.typeface = russoOne
-                setMainTitleSizeSp(
-                    when {
-                        isTv -> 30f
-                        screenWidthDp < 480 -> 25f
-                        else -> 28f
-                    }
-                )
+                if (contentTopBar.visibility != View.GONE) contentTopBar.visibility = View.GONE
+                setMainTitleHeight(ViewGroup.LayoutParams.WRAP_CONTENT)
+                if (!tvMainTitle.text.isNullOrEmpty()) tvMainTitle.text = ""
                 if (btnPlaylistBack.visibility != View.GONE) btnPlaylistBack.visibility = View.GONE
                 if (tvBreadcrumbBadge.visibility != View.GONE) tvBreadcrumbBadge.visibility = View.GONE
             }
@@ -3934,9 +3917,7 @@ class MainActivity : FragmentActivity() {
         focusGrid: Boolean = true,
         restorePosition: Int = RecyclerView.NO_POSITION
     ) {
-        if (tvMainTitle.text != getString(R.string.nav_matches) || btnRefreshMatches.visibility != View.VISIBLE) {
-            updateContentTopBar()
-        }
+        updateContentTopBar()
         cancelMatchesWork()
         progressLoading.visibility = View.GONE
 
@@ -3965,6 +3946,41 @@ class MainActivity : FragmentActivity() {
             } finally {
                 if (currentTab == TAB_MATCHES) {
                     progressLoading.visibility = View.GONE
+                    startMatchesAutoUpdateTicker()
+                }
+            }
+        }
+    }
+
+    private fun startMatchesAutoUpdateTicker() {
+        matchesTickerJob?.cancel()
+        if (currentTab != TAB_MATCHES || isFinishing || isDestroyed) return
+        matchesTickerJob = lifecycleScope.launch {
+            while (isActive && currentTab == TAB_MATCHES) {
+                val nowMs = System.currentTimeMillis()
+                val delayMs = (60_000L - (nowMs % 60_000L)).coerceAtLeast(1_000L)
+                delay(delayMs)
+                if (!isActive || currentTab != TAB_MATCHES) break
+
+                // 1. Re-evaluate live states on exact minute boundary (red indicator, clickable 1.5 min early)
+                applyMatchesFilter(focusGrid = false)
+
+                // 2. Silently refresh match scores and schedule
+                try {
+                    val result = when (settingsManager.getMatchSourceMode()) {
+                        MatchSourceMode.BEIN_SPORTS_AR -> BeinArabicEpgRepository.fetchTodayBeinMatches()
+                        MatchSourceMode.DEFAULT -> MatchRepository.fetchTodayMatches()
+                    }
+                    if (isActive && currentTab == TAB_MATCHES) {
+                        result.onSuccess { list ->
+                            if (list.isNotEmpty()) {
+                                unfilteredMatches = list
+                                applyMatchesFilter(focusGrid = false)
+                            }
+                        }
+                    }
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
                 }
             }
         }
@@ -3999,10 +4015,6 @@ class MainActivity : FragmentActivity() {
             rvMatches.visibility = View.VISIBLE
             matchesAdapter.submitMatches(visible) {
                 if (currentTab == TAB_MATCHES && !isFinishing && !isDestroyed && rvMatches.isAttachedToWindow) {
-                    val firstBind = btnRefreshMatches.nextFocusDownId != R.id.rv_matches
-                    if (firstBind) {
-                        updateContentTopBar()
-                    }
                     val targetPos = if (query.isEmpty()) restorePosition else RecyclerView.NO_POSITION
                     if (targetPos in visible.indices) {
                         scrollToPositionAndFocus(rvMatches, targetPos)

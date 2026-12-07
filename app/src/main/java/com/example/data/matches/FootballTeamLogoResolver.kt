@@ -411,15 +411,30 @@ object FootballTeamLogoResolver {
         return if (normalized.endsWith(".svg", ignoreCase = true)) "" else normalized
     }
 
+    private val GENERIC_MATCH_TOKENS = setOf(
+        "city", "united", "real", "club", "fc", "cf", "sc", "al", "el", "sporting",
+        "de", "athletic", "town", "san", "saint", "ac", "as", "fk", "bk", "sk", "afc", "cd"
+    )
+
     private fun namesRoughlyMatch(queryNorm: String, candidateNorm: String): Boolean {
         if (queryNorm.isEmpty() || candidateNorm.isEmpty()) return false
         if (queryNorm == candidateNorm) return true
-        if (candidateNorm.contains(queryNorm) || queryNorm.contains(candidateNorm)) return true
+        if (candidateNorm.contains(queryNorm) || queryNorm.contains(candidateNorm)) {
+            val shorterLen = minOf(queryNorm.length, candidateNorm.length)
+            if (shorterLen >= 4) return true
+        }
         val qTokens = queryNorm.split(' ').filter { it.length >= 3 }.toSet()
         val cTokens = candidateNorm.split(' ').filter { it.length >= 3 }.toSet()
         if (qTokens.isEmpty() || cTokens.isEmpty()) return false
+
+        val qSpecific = qTokens - GENERIC_MATCH_TOKENS
+        val cSpecific = cTokens - GENERIC_MATCH_TOKENS
+        if (qSpecific.isNotEmpty() && cSpecific.isNotEmpty()) {
+            val specificOverlap = qSpecific.intersect(cSpecific).size
+            return specificOverlap >= 1 && (specificOverlap.toFloat() / minOf(qSpecific.size, cSpecific.size)) >= 0.5f
+        }
         val overlap = qTokens.intersect(cTokens).size
-        return overlap >= 1 && (overlap.toFloat() / minOf(qTokens.size, cTokens.size)) >= 0.5f
+        return overlap >= 2 && (overlap.toFloat() / minOf(qTokens.size, cTokens.size)) >= 0.6f
     }
 
     /**
@@ -560,9 +575,53 @@ object FootballTeamLogoResolver {
         addTeam("4390", "النجم الساحلي", "etoile du sahel")
         addTeam("6263", "صن داونز", "ماميلودي صن داونز", "mamelodi sundowns")
         addTeam("8390", "العين", "العين الإماراتي", "al ain")
+        addTeam("934", "الوصل", "al wasl")
+        addTeam("924", "القوة الجوية", "al quwa al jawiya", "air force")
         addTeam("8391", "السد", "السد القطري", "al sadd")
         addTeam("10339", "الدحيل", "al duhail")
         addTeam("8394", "الريان", "al rayyan")
+        addTeam("931", "القادسية", "al qadsiah", "al qadisiya")
+        addTeam("8393", "الشمال", "al shamal")
+        addTeam("11100", "باختاكور", "pakhtakor")
+        addTeam("11101", "تراكتور", "تراكتور سازي", "tractor")
+        addTeam("925", "الاستقلال", "الإستقلال", "esteghlal")
+        addTeam("11102", "نيفتشي", "نيفتشي فرجانة", "neftchi")
+        addTeam("87", "مالاجا", "مالقا", "malaga")
+        addTeam("18267", "إنتر ميامي", "انتر ميامي", "inter miami")
+        addTeam("935", "ضمك", "damac")
+        addTeam("938", "الخلود", "al kholood")
+        addTeam("937", "الأخدود", "الاخدود", "al okhdood")
+        addTeam("939", "العروبة", "al orobah")
+        addTeam("940", "الفتح", "al fateh")
+        addTeam("941", "الوحدة", "al wehda")
+        addTeam("942", "الرائد", "al raed")
+        addTeam("943", "التعاون", "al taawoun")
+        addTeam("944", "الفيحاء", "al fayha")
+        addTeam("8392", "الشارقة", "sharjah")
+        addTeam("8395", "شباب الأهلي", "shabab al ahli")
+        addTeam("945", "أبها", "abha")
+        addTeam("5673", "الجيش الملكي", "as far")
+        addTeam("5674", "نهضة بركان", "rs berkane")
+        addTeam("4391", "الصفاقسي", "cs sfaxien")
+        addTeam("4392", "النادي الإفريقي", "النادي الافريقي", "club africain")
+        addTeam("6126", "مولودية الجزائر", "mc alger")
+        addTeam("6127", "شباب بلوزداد", "cr belouizdad")
+        addTeam("6128", "شبيبة القبائل", "js kabylie")
+        addTeam("6129", "وفاق سطيف", "es setif")
+        addTeam("838", "الإسماعيلي", "الاسماعيلي", "ismaily")
+        addTeam("839", "المصري", "al masry")
+        addTeam("840", "إنبي", "انبي", "enppi")
+        addTeam("841", "سموحة", "smouha")
+        addTeam("6130", "سيراميكا كليوباترا", "سيراميكا", "ceramica cleopatra")
+        addTeam("6131", "زد", "zed fc")
+        addTeam("6132", "مودرن سبورت", "مودرن فيوتشر", "modern sport")
+        addTeam("842", "طلائع الجيش", "talaea el gaish")
+        addTeam("91", "ليفانتي", "levante")
+        addTeam("2587", "قادش", "cadiz")
+        addTeam("3747", "غرناطة", "granada")
+        addTeam("90", "ألميريا", "almeria")
+        addTeam("3751", "إلتشي", "التيش", "elche")
+        addTeam("99", "سرقسطة", "zaragoza")
         addTeam("9239", "النجم الأحمر", "النجم الاحمر", "crvena zvezda", "red star belgrade")
 
         // National Teams
@@ -624,7 +683,41 @@ object FootballTeamLogoResolver {
         normalizeTeamName("إنتر ميلان") to "Inter Milan",
         normalizeTeamName("ميلان") to "AC Milan",
         normalizeTeamName("نابولي") to "Napoli",
-        normalizeTeamName("روما") to "AS Roma"
+        normalizeTeamName("روما") to "AS Roma",
+        normalizeTeamName("إشبيلية") to "Sevilla",
+        normalizeTeamName("اشبيلية") to "Sevilla",
+        normalizeTeamName("الوصل") to "Al Wasl",
+        normalizeTeamName("العين") to "Al Ain",
+        normalizeTeamName("القوة الجوية") to "Al Quwa Al Jawiya",
+        normalizeTeamName("السد") to "Al Sadd",
+        normalizeTeamName("الدحيل") to "Al Duhail",
+        normalizeTeamName("الريان") to "Al Rayyan",
+        normalizeTeamName("القادسية") to "Al Qadsiah",
+        normalizeTeamName("الشمال") to "Al Shamal",
+        normalizeTeamName("باختاكور") to "Pakhtakor",
+        normalizeTeamName("تراكتور") to "Tractor",
+        normalizeTeamName("الاستقلال") to "Esteghlal",
+        normalizeTeamName("الإستقلال") to "Esteghlal",
+        normalizeTeamName("نيفتشي") to "Neftchi",
+        normalizeTeamName("مالاجا") to "Malaga",
+        normalizeTeamName("مالقا") to "Malaga",
+        normalizeTeamName("إنتر ميامي") to "Inter Miami",
+        normalizeTeamName("ضمك") to "Damac",
+        normalizeTeamName("الخلود") to "Al Kholood",
+        normalizeTeamName("الأخدود") to "Al Okhdood",
+        normalizeTeamName("العروبة") to "Al Orobah",
+        normalizeTeamName("الفتح") to "Al Fateh",
+        normalizeTeamName("الوحدة") to "Al Wehda",
+        normalizeTeamName("الرائد") to "Al Raed",
+        normalizeTeamName("التعاون") to "Al Taawoun",
+        normalizeTeamName("الفيحاء") to "Al Fayha",
+        normalizeTeamName("الشارقة") to "Sharjah",
+        normalizeTeamName("شباب الأهلي") to "Shabab Al Ahli",
+        normalizeTeamName("قاسم باشا") to "Kasimpasa",
+        normalizeTeamName("فينيزيا") to "Venezia",
+        normalizeTeamName("ساسولو") to "Sassuolo",
+        normalizeTeamName("فيورنتينا") to "Fiorentina",
+        normalizeTeamName("كالياري") to "Cagliari"
     )
 
     private val ARABIC_WORD_HINTS: List<Pair<String, String>> = listOf(

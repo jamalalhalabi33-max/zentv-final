@@ -35,14 +35,16 @@ data class SportMatch(
     /**
      * Lightweight O(1) check against wall-clock time:
      * returns true when explicitly marked live by source OR when current time is within
-     * [startEpochMs, stopEpochMs] (or LIVE_WINDOW_MS fallback) and match isn't finished.
+     * [startEpochMs - 90_000L, stopEpochMs] (or LIVE_WINDOW_MS fallback) and match isn't finished.
+     * The match turns live, red, and clickable 1.5 minutes (90s) before official kickoff.
      */
     fun isLiveNow(nowMs: Long = System.currentTimeMillis()): Boolean {
         if (stopEpochMs > startEpochMs && nowMs >= stopEpochMs) return false
         if (status == MatchStatus.LIVE) return true
         if (status == MatchStatus.FINISHED) return false
+        val liveStartThresholdMs = if (startEpochMs > 0L) startEpochMs - EARLY_LIVE_WINDOW_MS else 0L
         val endMs = if (stopEpochMs > startEpochMs) stopEpochMs else startEpochMs + LIVE_WINDOW_MS
-        return startEpochMs > 0L && nowMs >= startEpochMs && nowMs < endMs
+        return liveStartThresholdMs > 0L && nowMs >= liveStartThresholdMs && nowMs < endMs
     }
 
     fun getDisplayStatusText(
@@ -61,6 +63,8 @@ data class SportMatch(
     }
 
     companion object {
+        // 1.5 minutes (90 seconds) early window before kickoff
+        const val EARLY_LIVE_WINDOW_MS = 90_000L
         // 130 minutes covers 90m regulation + 15m halftime + ~25m stoppage/penalties
         const val LIVE_WINDOW_MS = 130L * 60_000L
     }
