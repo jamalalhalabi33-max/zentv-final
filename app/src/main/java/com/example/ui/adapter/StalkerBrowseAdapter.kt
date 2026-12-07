@@ -66,6 +66,8 @@ class StalkerBrowseAdapter(
 
     private val categoryFavoriteOverrides = HashMap<String, Boolean>()
     private val mediaFavoriteOverrides = HashMap<String, Boolean>()
+    private val stableIdMap = HashMap<String, Long>(256)
+    private var nextStableLongId = 1L
     private var attachedRv: RecyclerView? = null
     private var imageHeaders: Map<String, String> = emptyMap()
 
@@ -74,6 +76,10 @@ class StalkerBrowseAdapter(
 
     @Volatile
     var showCachedChannelLogos: Boolean = false
+
+    init {
+        setHasStableIds(true)
+    }
 
     companion object {
         const val VIEW_TYPE_PORTAL = 0
@@ -93,6 +99,12 @@ class StalkerBrowseAdapter(
     fun getItem(position: Int): StalkerListItem = items[position]
 
     override fun getItemCount(): Int = items.size
+
+    override fun getItemId(position: Int): Long {
+        if (position !in items.indices) return RecyclerView.NO_ID
+        val key = items[position].stableId
+        return stableIdMap.getOrPut(key) { nextStableLongId++ }
+    }
 
     override fun onAttachedToRecyclerView(recyclerView: RecyclerView) {
         super.onAttachedToRecyclerView(recyclerView)
@@ -115,6 +127,9 @@ class StalkerBrowseAdapter(
     fun submitList(newList: List<StalkerListItem>, commitCallback: (() -> Unit)? = null) {
         categoryFavoriteOverrides.clear()
         mediaFavoriteOverrides.clear()
+        if (stableIdMap.size > 4096) {
+            stableIdMap.clear()
+        }
         items.clear()
         items.addAll(newList)
         notifyDataSetChanged()
@@ -283,27 +298,7 @@ class StalkerBrowseAdapter(
                 when (holder) {
                     is FavLogoChannelViewHolder -> holder.bind(eff)
                     is LiveChannelViewHolder -> holder.bind(eff)
-                    is MediaPosterViewHolder -> {
-                        holder.bind(eff)
-                        if (!isFastScrolling) {
-                            val maxLookahead = minOf(items.size - 1, position + 6)
-                            if (position + 1 <= maxLookahead) {
-                                val loader = TvImageLoader.get(holder.itemView.context)
-                                for (idx in (position + 1)..maxLookahead) {
-                                    val nextRow = items[idx]
-                                    if (nextRow is StalkerListItem.MediaRow &&
-                                        nextRow.item.kind != StalkerItemKind.CHANNEL
-                                    ) {
-                                        loader.preloadPoster(
-                                            holder.itemView.context,
-                                            nextRow.item.logoUrl,
-                                            imageHeaders
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    is MediaPosterViewHolder -> holder.bind(eff)
                 }
             }
         }
@@ -413,6 +408,9 @@ class StalkerBrowseAdapter(
         private val ivFavStar: ImageView = itemView.findViewById(R.id.iv_category_fav_star)
         private val tvCount: TextView = itemView.findViewById(R.id.tv_category_count)
         private var boundCategory: StalkerCategory? = null
+        private var lastBoundFav: Boolean? = null
+        private var lastBoundAll: Boolean? = null
+        private var lastBoundMediaType: StalkerMediaType? = null
 
         init {
             FocusUtils.applyFocusHighlight(itemView, scale = 1.0f, elevationDp = 0f)
@@ -447,42 +445,53 @@ class StalkerBrowseAdapter(
 
         fun bind(cat: StalkerCategory) {
             boundCategory = cat
-            tvName.text = cat.title
-            tvSubtitle.visibility = View.GONE
-            if (cat.isAllCategory) {
-                ivIcon.setImageResource(R.drawable.ic_star_filled)
-                tvCount.text = "ALL"
-                tvCount.setBackgroundResource(R.drawable.bg_badge_gold)
-                tvCount.setTextColor(0xFF121212.toInt())
-            } else {
-                ivIcon.setImageResource(
-                    when (cat.mediaType) {
-                        StalkerMediaType.ITV -> R.drawable.ic_stalker_live
-                        StalkerMediaType.VOD -> R.drawable.ic_stalker_movies
-                        StalkerMediaType.SERIES -> R.drawable.ic_stalker_shows
-                    }
-                )
-                tvCount.text = cat.mediaType.label.uppercase()
-                tvCount.setBackgroundResource(R.drawable.bg_badge)
-                tvCount.setTextColor(ContextCompat.getColor(itemView.context, R.color.zen_gold))
+            if (tvName.text.toString() != cat.title) {
+                tvName.text = cat.title
+            }
+            if (tvSubtitle.visibility != View.GONE) {
+                tvSubtitle.visibility = View.GONE
+            }
+            if (lastBoundAll != cat.isAllCategory || lastBoundMediaType != cat.mediaType) {
+                lastBoundMediaType = cat.mediaType
+                if (cat.isAllCategory) {
+                    ivIcon.setImageResource(R.drawable.ic_star_filled)
+                    tvCount.text = "ALL"
+                    tvCount.setBackgroundResource(R.drawable.bg_badge_gold)
+                    tvCount.setTextColor(0xFF121212.toInt())
+                } else {
+                    ivIcon.setImageResource(
+                        when (cat.mediaType) {
+                            StalkerMediaType.ITV -> R.drawable.ic_stalker_live
+                            StalkerMediaType.VOD -> R.drawable.ic_stalker_movies
+                            StalkerMediaType.SERIES -> R.drawable.ic_stalker_shows
+                        }
+                    )
+                    tvCount.text = cat.mediaType.label.uppercase()
+                    tvCount.setBackgroundResource(R.drawable.bg_badge)
+                    tvCount.setTextColor(ContextCompat.getColor(itemView.context, R.color.zen_gold))
+                }
             }
             bindFavorite(cat, animate = false)
         }
 
         fun bindFavorite(cat: StalkerCategory, animate: Boolean) {
             boundCategory = cat
-            itemView.setBackgroundResource(
-                when {
-                    cat.isAllCategory -> R.drawable.bg_card_category_all
-                    cat.isFavorite -> R.drawable.bg_card_channel_fav
-                    else -> R.drawable.bg_card_channel
+            if (animate || lastBoundFav != cat.isFavorite || lastBoundAll != cat.isAllCategory) {
+                lastBoundFav = cat.isFavorite
+                lastBoundAll = cat.isAllCategory
+                itemView.setBackgroundResource(
+                    when {
+                        cat.isAllCategory -> R.drawable.bg_card_category_all
+                        cat.isFavorite -> R.drawable.bg_card_channel_fav
+                        else -> R.drawable.bg_card_channel
+                    }
+                )
+                if (cat.isFavorite) {
+                    ivFavStar.visibility = View.VISIBLE
+                    if (animate) FocusUtils.animateFavoriteStar(ivFavStar)
+                } else {
+                    ivFavStar.visibility = View.GONE
                 }
-            )
-            if (cat.isFavorite) {
-                ivFavStar.visibility = View.VISIBLE
-                if (animate) FocusUtils.animateFavoriteStar(ivFavStar)
-            } else {
-                ivFavStar.visibility = View.GONE
             }
         }
     }
@@ -492,6 +501,7 @@ class StalkerBrowseAdapter(
         private val tvName: TextView = itemView.findViewById(R.id.tv_channel_name)
         private val ivFavStar: ImageView = itemView.findViewById(R.id.iv_fav_star)
         private var boundItem: StalkerMediaItem? = null
+        private var lastBoundFav: Boolean? = null
 
         init {
             FocusUtils.applyFocusHighlight(cardRoot, scale = 1.0f, elevationDp = 0f)
@@ -533,12 +543,16 @@ class StalkerBrowseAdapter(
 
         fun bind(item: StalkerMediaItem) {
             boundItem = item
-            tvName.text = item.name
+            if (tvName.text.toString() != item.name) {
+                tvName.text = item.name
+            }
             bindFavorite(item, animate = false)
         }
 
         fun bindFavorite(item: StalkerMediaItem, animate: Boolean) {
             boundItem = item
+            if (!animate && lastBoundFav == item.isFavorite) return
+            lastBoundFav = item.isFavorite
             if (item.isFavorite) {
                 cardRoot.setBackgroundResource(R.drawable.bg_card_channel_fav)
                 ivFavStar.visibility = View.VISIBLE
@@ -556,6 +570,7 @@ class StalkerBrowseAdapter(
         private val tvName: TextView = itemView.findViewById(R.id.tv_channel_name)
         private val ivFavStar: ImageView = itemView.findViewById(R.id.iv_fav_star)
         private var boundItem: StalkerMediaItem? = null
+        private var lastBoundFav: Boolean? = null
 
         init {
             FocusUtils.applyFocusHighlight(cardRoot, scale = 1.0f, elevationDp = 0f)
@@ -597,13 +612,22 @@ class StalkerBrowseAdapter(
 
         fun bind(item: StalkerMediaItem) {
             boundItem = item
-            tvName.text = item.name
-            TvImageLoader.get(itemView.context).loadPoster(ivLogo, item.logoUrl, imageHeaders)
+            if (tvName.text.toString() != item.name) {
+                tvName.text = item.name
+            }
+            TvImageLoader.get(itemView.context).loadPoster(
+                ivLogo,
+                item.logoUrl,
+                imageHeaders,
+                persistInStorage = true
+            )
             bindFavorite(item, animate = false)
         }
 
         fun bindFavorite(item: StalkerMediaItem, animate: Boolean) {
             boundItem = item
+            if (!animate && lastBoundFav == item.isFavorite) return
+            lastBoundFav = item.isFavorite
             if (item.isFavorite) {
                 cardRoot.setBackgroundResource(R.drawable.bg_card_channel_fav)
                 ivFavStar.setImageResource(R.drawable.ic_star_filled)
@@ -629,6 +653,8 @@ class StalkerBrowseAdapter(
         private val tvTitle: TextView = itemView.findViewById(R.id.tv_media_title)
         private val ivFavStar: ImageView = itemView.findViewById(R.id.iv_media_fav_star)
         private var boundItem: StalkerMediaItem? = null
+        private var lastBoundFav: Boolean? = null
+        private var lastBadgeText: String? = null
 
         init {
             FocusUtils.applyFocusHighlight(cardRoot, scale = 1.0f, elevationDp = 0f)
@@ -670,35 +696,47 @@ class StalkerBrowseAdapter(
 
         fun bind(item: StalkerMediaItem) {
             boundItem = item
-            tvTitle.text = item.name
+            if (tvTitle.text.toString() != item.name) {
+                tvTitle.text = item.name
+            }
 
-            val badgeText = buildString {
-                when (item.kind) {
-                    StalkerItemKind.FOLDER -> append("FOLDER")
-                    StalkerItemKind.SHOW -> append("SHOW")
-                    StalkerItemKind.EPISODE -> append("EP ${item.seriesNumber.coerceAtLeast(1)}")
-                    else -> {
-                        if (item.year.isNotBlank()) append(item.year)
-                        if (item.rating.isNotBlank()) {
-                            if (isNotEmpty()) append(" • ")
-                            append(item.rating)
-                        }
+            val badgeText = when (item.kind) {
+                StalkerItemKind.FOLDER -> "FOLDER"
+                StalkerItemKind.SHOW -> "SHOW"
+                StalkerItemKind.EPISODE -> "EP ${item.seriesNumber.coerceAtLeast(1)}"
+                else -> {
+                    if (item.year.isNotBlank() && item.rating.isNotBlank()) {
+                        "${item.year} • ${item.rating}"
+                    } else if (item.year.isNotBlank()) {
+                        item.year
+                    } else {
+                        item.rating
                     }
                 }
             }
-            if (badgeText.isNotBlank()) {
-                tvBadge.text = badgeText
-                tvBadge.visibility = View.VISIBLE
-            } else {
-                tvBadge.visibility = View.GONE
+            if (lastBadgeText != badgeText) {
+                lastBadgeText = badgeText
+                if (badgeText.isNotBlank()) {
+                    tvBadge.text = badgeText
+                    tvBadge.visibility = View.VISIBLE
+                } else {
+                    tvBadge.visibility = View.GONE
+                }
             }
 
-            TvImageLoader.get(itemView.context).loadPoster(ivPoster, item.logoUrl, imageHeaders)
+            TvImageLoader.get(itemView.context).loadPoster(
+                ivPoster,
+                item.logoUrl,
+                imageHeaders,
+                persistInStorage = item.isFavorite
+            )
             bindFavorite(item, animate = false)
         }
 
         fun bindFavorite(item: StalkerMediaItem, animate: Boolean) {
             boundItem = item
+            if (!animate && lastBoundFav == item.isFavorite) return
+            lastBoundFav = item.isFavorite
             if (item.isFavorite) {
                 cardRoot.setBackgroundResource(R.drawable.bg_card_channel_fav)
                 ivFavStar.setImageResource(R.drawable.ic_star_filled)

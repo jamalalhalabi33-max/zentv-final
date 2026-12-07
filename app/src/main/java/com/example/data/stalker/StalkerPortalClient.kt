@@ -11,6 +11,7 @@ import java.net.URLEncoder
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 class StalkerPortalClient(
     private val httpClient: OkHttpClient = defaultClient()
@@ -18,27 +19,64 @@ class StalkerPortalClient(
 
     data class HandshakeResult(
         val endpointUrl: String,
-        val token: String
+        val token: String,
+        val stbModel: String = StbDeviceProfile.DEFAULT_MODEL
     )
 
     companion object {
-        private const val MAG_USER_AGENT =
-            "Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG200 stbapp ver: 2 rev: 250 Safari/533.3"
-        private const val MAG_X_USER_AGENT = "Model: MAG424; Link: WiFi"
         const val DEFAULT_WATCHDOG_TIMEOUT_SEC = 25
+        private const val VERIFIED_SESSION_TTL_MS = 15 * 60 * 1000L
 
         private val STREAM_SCHEMES = listOf("http://", "https://", "rtsp://", "rtmp://", "rtmps://", "udp://", "rtp://", "mms://", "mmsh://")
         private val LOOPBACK_HOSTS = setOf("localhost", "127.0.0.1", "0.0.0.0", "::1", "[::1]")
         private val ERROR_LINK_TOKENS = setOf("false", "null", "undefined", "0", "nothing to play", "limit", "error", "access denied", "not found")
+        private val IPV4_REGEX = Regex("""^\d{1,3}(\.\d{1,3}){3}$""")
 
         // Per-host session cookies (e.g. PHPSESSID, portal cookies) shared between API & stream playback
         private val hostSessionCookies = ConcurrentHashMap<String, ConcurrentHashMap<String, String>>()
         // Per-portal watchdog interval (seconds) returned by get_profile / watchdog_timeout
         private val portalWatchdogTimeouts = ConcurrentHashMap<String, Int>()
+        // Per-portal timezone returned by get_profile
+        private val portalTimezones = ConcurrentHashMap<String, String>()
+        // Verified active handshake + get_profile session timestamps per portal/model/mac in current process
+        private val verifiedSessionTimestamps = ConcurrentHashMap<String, Long>()
+        // Monotonic playback session sequence per portal to prevent delayed onDestroy stop pings killing a new channel
+        private val activePlaybackSeqByPortal = ConcurrentHashMap<String, AtomicLong>()
+
+        fun markPlaybackSessionActive(portalId: String?): Long {
+            if (portalId.isNullOrBlank()) return 0L
+            return activePlaybackSeqByPortal.getOrPut(portalId) { AtomicLong(0L) }.incrementAndGet()
+        }
+
+        fun isPlaybackSessionCurrent(portalId: String?, sessionSeq: Long): Boolean {
+            if (portalId.isNullOrBlank() || sessionSeq <= 0L) return true
+            return activePlaybackSeqByPortal[portalId]?.get() == sessionSeq
+        }
 
         fun getWatchdogTimeoutSec(portalId: String?): Int {
             if (portalId.isNullOrBlank()) return DEFAULT_WATCHDOG_TIMEOUT_SEC
-            return (portalWatchdogTimeouts[portalId] ?: DEFAULT_WATCHDOG_TIMEOUT_SEC).coerceIn(10, 60)
+            return (portalWatchdogTimeouts[portalId] ?: DEFAULT_WATCHDOG_TIMEOUT_SEC).coerceIn(10, 120)
+        }
+
+        fun normalizeWatchdogTimeoutSec(rawValue: Int): Int {
+            if (rawValue <= 0) return 0
+            val sec = if (rawValue > 300) (rawValue + 500) / 1000 else rawValue
+            return sec.coerceIn(10, 120)
+        }
+
+        fun sameRootDomain(hostA: String, hostB: String): Boolean {
+            val a = hostA.trim().lowercase().trimEnd('.')
+            val b = hostB.trim().lowercase().trimEnd('.')
+            if (a.isEmpty() || b.isEmpty()) return false
+            if (a == b) return true
+            if (IPV4_REGEX.matches(a) || IPV4_REGEX.matches(b) || a.contains(':') || b.contains(':')) {
+                return false
+            }
+            val partsA = a.split('.').filter { it.isNotEmpty() }
+            val partsB = b.split('.').filter { it.isNotEmpty() }
+            if (partsA.size < 2 || partsB.size < 2) return false
+            return partsA[partsA.lastIndex] == partsB[partsB.lastIndex] &&
+                partsA[partsA.lastIndex - 1] == partsB[partsB.lastIndex - 1]
         }
 
         fun getSessionCookiesForHost(host: String?): Map<String, String> {
@@ -84,6 +122,32 @@ class StalkerPortalClient(
                 sb.append(hex)
             }
             return sb.toString()
+        }
+
+        private fun sha1Hex(input: String): String {
+            val bytes = MessageDigest.getInstance("SHA-1").digest(input.toByteArray(Charsets.UTF_8))
+            val sb = StringBuilder(bytes.size * 2)
+            for (b in bytes) {
+                val hex = (b.toInt() and 0xFF).toString(16)
+                if (hex.length == 1) sb.append('0')
+                sb.append(hex)
+            }
+            return sb.toString()
+        }
+
+        private fun sessionCacheKey(portal: StalkerPortal): String {
+            val profile = StbDeviceProfile.resolve(portal.stbModel)
+            return "${portal.id}|${profile.model}|${portal.macAddress}"
+        }
+
+        private fun markSessionVerified(portal: StalkerPortal, model: String) {
+            verifiedSessionTimestamps["${portal.id}|$model|${portal.macAddress}"] = System.currentTimeMillis()
+        }
+
+        private fun hasFreshVerifiedSession(portal: StalkerPortal): Boolean {
+            if (portal.endpointUrl.isNullOrBlank() || portal.lastToken.isNullOrBlank()) return false
+            val ts = verifiedSessionTimestamps[sessionCacheKey(portal)] ?: return false
+            return (System.currentTimeMillis() - ts) in 0L..VERIFIED_SESSION_TTL_MS
         }
 
         fun normalizePortalInput(rawUrl: String): String {
@@ -212,7 +276,8 @@ class StalkerPortalClient(
             includeSessionCookies: Boolean = true
         ): String {
             val cleanMac = sanitizeHeaderValue(portal.macAddress)
-            val sb = StringBuilder("mac=$cleanMac; stb_lang=en; timezone=UTC")
+            val tz = sanitizeHeaderValue(portalTimezones[portal.id]?.takeIf { it.isNotBlank() } ?: "UTC")
+            val sb = StringBuilder("mac=$cleanMac; stb_lang=en; timezone=$tz")
             if (includeSessionCookies) {
                 val host = extractHostKey(portal.endpointUrl ?: portal.portalUrl)
                 val cookies = if (host.isNotEmpty()) hostSessionCookies[host] else null
@@ -228,10 +293,11 @@ class StalkerPortalClient(
         }
 
         fun buildHeadersForPortal(portal: StalkerPortal, tokenOverride: String? = null): Map<String, String> {
+            val profile = StbDeviceProfile.resolve(portal.stbModel)
             val token = (tokenOverride ?: portal.lastToken)?.trim()
             val map = LinkedHashMap<String, String>()
-            map["User-Agent"] = MAG_USER_AGENT
-            map["X-User-Agent"] = MAG_X_USER_AGENT
+            map["User-Agent"] = profile.userAgent
+            map["X-User-Agent"] = profile.xUserAgent
             map["Cookie"] = buildCookieHeader(portal, includeSessionCookies = true)
             val ep = portal.endpointUrl ?: portal.portalUrl
             val ref = buildRefererUrl(portal.portalUrl, ep)
@@ -246,14 +312,17 @@ class StalkerPortalClient(
         fun buildImageHeaders(portal: StalkerPortal): Map<String, String> = buildHeadersForPortal(portal)
 
         fun buildStreamPlaybackHeaders(portal: StalkerPortal, streamUrl: String? = null): Map<String, String> {
+            val profile = StbDeviceProfile.resolve(portal.stbModel)
             val headers = LinkedHashMap<String, String>()
-            headers["User-Agent"] = MAG_USER_AGENT
-            headers["X-User-Agent"] = MAG_X_USER_AGENT
+            headers["User-Agent"] = profile.userAgent
+            headers["X-User-Agent"] = profile.xUserAgent
+            headers["Accept"] = "*/*"
+            headers["Connection"] = "keep-alive"
             val portalHost = extractHostKey(portal.endpointUrl ?: portal.portalUrl)
             val streamHost = if (!streamUrl.isNullOrBlank()) extractHostKey(streamUrl) else ""
-            // Only attach MAG Cookie on portal-hosted streams; omit Authorization/Referer/PHPSESSID
-            // so load balancers, /play/*.php endpoints, and 302 CDN redirects do not return 401/403.
-            if (streamHost.isEmpty() || portalHost.isEmpty() || streamHost == portalHost) {
+            val isPlayProxy = !streamUrl.isNullOrBlank() && isPlayPhpEndpoint(streamUrl)
+            val isPortalHost = streamHost.isEmpty() || portalHost.isEmpty() || streamHost == portalHost
+            if (isPortalHost || isPlayProxy) {
                 headers["Cookie"] = buildCookieHeader(portal, includeSessionCookies = false)
             }
             return headers
@@ -990,15 +1059,27 @@ class StalkerPortalClient(
             return v == 1 || v == true || v?.toString() == "1" || v?.toString()?.equals("true", ignoreCase = true) == true
         }
 
-        private fun isAuthErrorResponse(body: String): Boolean {
+        internal fun isAuthErrorResponse(body: String): Boolean {
             val trimmed = body.trim()
             if (trimmed.isEmpty() || !trimmed.startsWith("{")) return true
-            return trimmed.contains("Authorization failed", ignoreCase = true) ||
+            if (trimmed.contains("Authorization failed", ignoreCase = true) ||
                 trimmed.contains("token expired", ignoreCase = true) ||
                 trimmed.contains("invalid token", ignoreCase = true) ||
                 trimmed.contains("access denied", ignoreCase = true) ||
                 trimmed.contains("\"status\":0", ignoreCase = true) ||
                 trimmed.contains("\"status\":\"0\"", ignoreCase = true)
+            ) {
+                return true
+            }
+            return try {
+                val root = JSONObject(trimmed)
+                val js = root.opt("js")
+                js == false ||
+                    (js is String && js.equals("false", ignoreCase = true)) ||
+                    (root.optString("error").isNotBlank() && js == null)
+            } catch (_: Exception) {
+                false
+            }
         }
 
         private fun extractSubtitleUrlFromJson(obj: JSONObject?, portalOrigin: String): String? {
@@ -1060,84 +1141,127 @@ class StalkerPortalClient(
                 true
             }
         }
+        private fun isDeviceProfileRejected(body: String): Boolean {
+            val lower = body.trim().lowercase()
+            if (lower.isEmpty()) return false
+            return lower.contains("stb_type") ||
+                lower.contains("wrong device") ||
+                lower.contains("unsupported stb") ||
+                lower.contains("unsupported device") ||
+                lower.contains("stb not supported") ||
+                lower.contains("device not supported") ||
+                lower.contains("incorrect stb")
+        }
     }
 
     fun connectAndHandshake(portal: StalkerPortal): HandshakeResult {
         val candidates = buildEndpointCandidates(portal.portalUrl, portal.endpointUrl)
+        val profileCandidates = StbDeviceProfile.fallbackOrder(portal.stbModel)
         var lastError: Exception? = null
 
         for (endpoint in candidates) {
-            try {
-                val hsParams = linkedMapOf(
-                    "type" to "stb",
-                    "action" to "handshake",
-                    "token" to "",
-                    "prehash" to "0",
-                    "JsHttpRequest" to "1-xml"
-                )
-                val hsBody = executeGet(endpoint, hsParams, buildHeadersForPortal(portal, null))
-                if (!hsBody.trimStart().startsWith("{")) continue
-
-                val root = JSONObject(hsBody)
-                val jsObj = root.optJSONObject("js")
-                var token = optClean(jsObj, "token").ifBlank { optClean(root, "token") }
-
-                val headersWithToken = buildHeadersForPortal(
-                    portal.copy(endpointUrl = endpoint),
-                    token.ifBlank { portal.lastToken }
-                )
-
-                // Authenticate STB profile (critical for Ministra / strict Stalker servers; MAG424 Generic profile)
-                val metricsJson = JSONObject().apply {
-                    put("mac", portal.macAddress)
-                    put("sn", portal.serialNumber)
-                    put("model", "MAG424")
-                    put("type", "STB")
-                    put("uid", portal.deviceId)
-                    put("random", optClean(jsObj, "random"))
-                }.toString()
-
-                val profileParams = linkedMapOf(
-                    "type" to "stb",
-                    "action" to "get_profile",
-                    "hd" to "1",
-                    "ver" to "ImageDescription: 0.2.18-r23-pub-424; ImageDate: Tue Oct 16 14:30:22 EEST 2018; PORTAL version: 5.5.0; API Version: JS API version: 343; STB API version: 146; Player Engine version: 0x566",
-                    "num_banks" to "2",
-                    "sn" to portal.serialNumber,
-                    "stb_type" to "MAG424",
-                    "image_version" to "218",
-                    "video_out" to "hdmi",
-                    "device_id" to portal.deviceId,
-                    "device_id2" to deriveDeviceId(portal.macAddress, "DEV2"),
-                    "signature" to deriveDeviceId(portal.macAddress, "SIG"),
-                    "auth_second_step" to "1",
-                    "hw_version" to "1.7-BD-00",
-                    "not_valid_token" to "0",
-                    "client_type" to "STB",
-                    "hw_version_2" to deriveDeviceId(portal.macAddress, "HW2").take(32),
-                    "api_signature" to "263",
-                    "metrics" to metricsJson,
-                    "JsHttpRequest" to "1-xml"
-                )
+            for ((profileIdx, profile) in profileCandidates.withIndex()) {
                 try {
-                    val profileBody = executeGet(endpoint, profileParams, headersWithToken)
-                    if (profileBody.trimStart().startsWith("{")) {
-                        val pRoot = JSONObject(profileBody)
-                        val pJs = pRoot.optJSONObject("js")
-                        val refreshed = optClean(pJs, "token").ifBlank { optClean(pRoot, "token") }
-                        if (refreshed.isNotBlank()) token = refreshed
-                        val wdTimeout = optIntSafe(pJs, "watchdog_timeout")
-                        if (wdTimeout > 0) {
-                            portalWatchdogTimeouts[portal.id] = wdTimeout.coerceIn(10, 120)
+                    val scopedPortal = portal.copy(endpointUrl = endpoint, stbModel = profile.model)
+                    val prehashZeroParams = linkedMapOf(
+                        "type" to "stb",
+                        "action" to "handshake",
+                        "token" to "",
+                        "prehash" to "0",
+                        "JsHttpRequest" to "1-xml"
+                    )
+                    var hsBody = executeGet(endpoint, prehashZeroParams, buildHeadersForPortal(scopedPortal, null))
+                    if (!hsBody.trimStart().startsWith("{") || isAuthErrorResponse(hsBody)) {
+                        val computedPrehash = sha1Hex("${portal.macAddress}:${portal.serialNumber}").uppercase()
+                        val prehashParams = linkedMapOf(
+                            "type" to "stb",
+                            "action" to "handshake",
+                            "token" to "",
+                            "prehash" to computedPrehash,
+                            "JsHttpRequest" to "1-xml"
+                        )
+                        val altBody = runCatching {
+                            executeGet(endpoint, prehashParams, buildHeadersForPortal(scopedPortal, null))
+                        }.getOrNull()
+                        if (!altBody.isNullOrBlank() && altBody.trimStart().startsWith("{")) {
+                            hsBody = altBody
                         }
                     }
-                } catch (_: Exception) {
-                    // Some lightweight Stalker clones skip get_profile after handshake
-                }
+                    if (!hsBody.trimStart().startsWith("{")) break
+                    if (isDeviceProfileRejected(hsBody) && profileIdx < profileCandidates.lastIndex) {
+                        continue
+                    }
 
-                return HandshakeResult(endpointUrl = endpoint, token = token)
-            } catch (e: Exception) {
-                lastError = e
+                    val root = JSONObject(hsBody)
+                    val jsObj = root.optJSONObject("js")
+                    var token = optClean(jsObj, "token").ifBlank { optClean(root, "token") }
+
+                    val headersWithToken = buildHeadersForPortal(
+                        scopedPortal,
+                        token.ifBlank { portal.lastToken }
+                    )
+
+                    // Authenticate STB profile with matching model, User-Agent, firmware & hardware versions
+                    val metricsJson = JSONObject().apply {
+                        put("mac", portal.macAddress)
+                        put("sn", portal.serialNumber)
+                        put("model", profile.model)
+                        put("type", "STB")
+                        put("uid", portal.deviceId)
+                        put("random", optClean(jsObj, "random"))
+                    }.toString()
+
+                    val profileParams = linkedMapOf(
+                        "type" to "stb",
+                        "action" to "get_profile",
+                        "hd" to "1",
+                        "ver" to profile.imageDescription,
+                        "num_banks" to "2",
+                        "sn" to portal.serialNumber,
+                        "stb_type" to profile.model,
+                        "image_version" to profile.imageVersion,
+                        "video_out" to "hdmi",
+                        "device_id" to portal.deviceId,
+                        "device_id2" to deriveDeviceId(portal.macAddress, "DEV2"),
+                        "signature" to deriveDeviceId(portal.macAddress, "SIG"),
+                        "auth_second_step" to "1",
+                        "hw_version" to profile.hwVersion,
+                        "not_valid_token" to "0",
+                        "client_type" to "STB",
+                        "hw_version_2" to deriveDeviceId(portal.macAddress, "HW2").take(32),
+                        "api_signature" to profile.apiSignature,
+                        "metrics" to metricsJson,
+                        "JsHttpRequest" to "1-xml"
+                    )
+                    try {
+                        val profileBody = executeGet(endpoint, profileParams, headersWithToken)
+                        if (isDeviceProfileRejected(profileBody) && profileIdx < profileCandidates.lastIndex) {
+                            continue
+                        }
+                        if (profileBody.trimStart().startsWith("{")) {
+                            val pRoot = JSONObject(profileBody)
+                            val pJs = pRoot.optJSONObject("js")
+                            val refreshed = optClean(pJs, "token").ifBlank { optClean(pRoot, "token") }
+                            if (refreshed.isNotBlank()) token = refreshed
+                            val wdTimeout = normalizeWatchdogTimeoutSec(optIntSafe(pJs, "watchdog_timeout"))
+                            if (wdTimeout > 0) {
+                                portalWatchdogTimeouts[portal.id] = wdTimeout
+                            }
+                            val tz = optClean(pJs, "default_timezone").ifBlank { optClean(pJs, "timezone") }
+                            if (tz.isNotBlank()) {
+                                portalTimezones[portal.id] = tz
+                            }
+                        }
+                    } catch (_: Exception) {
+                        // Some lightweight Stalker clones skip get_profile after handshake
+                    }
+
+                    markSessionVerified(scopedPortal, profile.model)
+                    return HandshakeResult(endpointUrl = endpoint, token = token, stbModel = profile.model)
+                } catch (e: Exception) {
+                    lastError = e
+                    break
+                }
             }
         }
         throw IllegalStateException("Could not connect to Stalker portal: ${lastError?.message ?: "No matching endpoint"}")
@@ -1148,9 +1272,24 @@ class StalkerPortalClient(
         onSessionUpdated: ((HandshakeResult) -> Unit)?
     ): StalkerPortal {
         val hs = connectAndHandshake(portal.copy(lastToken = null))
-        val updated = portal.copy(endpointUrl = hs.endpointUrl, lastToken = hs.token)
+        val updated = portal.copy(
+            endpointUrl = hs.endpointUrl,
+            lastToken = hs.token,
+            stbModel = hs.stbModel
+        )
         onSessionUpdated?.invoke(hs)
         return updated
+    }
+
+    private fun ensureActiveSessionForPlayback(
+        portal: StalkerPortal,
+        forceRefresh: Boolean,
+        onSessionUpdated: ((HandshakeResult) -> Unit)?
+    ): StalkerPortal {
+        if (!forceRefresh && hasFreshVerifiedSession(portal)) {
+            return portal
+        }
+        return runCatching { refreshSession(portal, onSessionUpdated) }.getOrDefault(portal)
     }
 
     private fun executeAuthenticated(
@@ -1435,10 +1574,11 @@ class StalkerPortalClient(
     fun resolvePlaybackUrl(
         portal: StalkerPortal,
         item: StalkerMediaItem,
+        forceSessionRefresh: Boolean = false,
+        avoidStaleUrl: String? = null,
         onSessionUpdated: ((HandshakeResult) -> Unit)? = null
     ): Pair<StalkerPortal, String?> {
         var current = portal
-        val origin = extractPortalOrigin(current.endpointUrl ?: current.portalUrl)
         val rawCmd = item.cmd.takeUnless { it.equals("null", ignoreCase = true) }?.trim().orEmpty()
         val rawParentCmd = item.parentCmd.takeUnless { it.equals("null", ignoreCase = true) }?.trim().orEmpty()
         val effectiveCmd = rawCmd.ifBlank { rawParentCmd }
@@ -1452,6 +1592,8 @@ class StalkerPortalClient(
         var fallbackCandidateUrl: String? = null
 
         if (item.mediaType == StalkerMediaType.ITV) {
+            current = ensureActiveSessionForPlayback(current, forceSessionRefresh, onSessionUpdated)
+            val origin = extractPortalOrigin(current.endpointUrl ?: current.portalUrl)
             val chExtra = if (resolvedStreamId.isNotBlank()) {
                 mapOf("ch_id" to resolvedStreamId)
             } else if (item.id.isNotBlank() && !item.id.startsWith("row_")) {
@@ -1488,15 +1630,16 @@ class StalkerPortalClient(
                 itvCandidates.add("/ch/${item.id}")
             }
 
-            var refreshedOnce = false
+            // Original Stalker/Ministra JS player uses forced_storage="undefined" on create_link first
+            var refreshedOnce = forceSessionRefresh
             for (cand in itvCandidates) {
-                val (u, resolved) = tryCreateLink(
+                var (u, resolved) = tryCreateLink(
                     portal = current,
                     origin = origin,
                     apiType = "itv",
                     cmd = cand,
                     seriesNumber = 0,
-                    forcedStorage = "0",
+                    forcedStorage = "undefined",
                     allowSessionRefresh = !refreshedOnce,
                     mediaType = StalkerMediaType.ITV,
                     fallbackStreamId = resolvedStreamId,
@@ -1506,6 +1649,25 @@ class StalkerPortalClient(
                 )
                 current = u
                 refreshedOnce = true
+                if (resolved != null && avoidStaleUrl != null && resolved == avoidStaleUrl) {
+                    val refreshedPortal = runCatching { refreshSession(current, onSessionUpdated) }.getOrDefault(current)
+                    val (u2, freshResolved) = tryCreateLink(
+                        portal = refreshedPortal,
+                        origin = extractPortalOrigin(refreshedPortal.endpointUrl ?: refreshedPortal.portalUrl),
+                        apiType = "itv",
+                        cmd = cand,
+                        seriesNumber = 0,
+                        forcedStorage = "undefined",
+                        allowSessionRefresh = false,
+                        mediaType = StalkerMediaType.ITV,
+                        fallbackStreamId = resolvedStreamId,
+                        fallbackExtension = resolvedExt,
+                        extraParams = chExtra,
+                        onSessionUpdated = onSessionUpdated
+                    )
+                    current = u2
+                    if (freshResolved != null) resolved = freshResolved
+                }
                 if (resolved != null) {
                     if (!needsPlayToken(resolved)) {
                         return current to resolved
@@ -1515,7 +1677,7 @@ class StalkerPortalClient(
                 }
             }
 
-            // Secondary attempt with forced_storage=undefined & no ch_id (some strict portals reject ch_id)
+            // Secondary attempt with forced_storage=0 & no ch_id (some strict portals reject ch_id or expect forced_storage=0)
             val primaryItvCand = itvCandidates.firstOrNull()
             if (primaryItvCand != null) {
                 val (u, resolved) = tryCreateLink(
@@ -1524,7 +1686,7 @@ class StalkerPortalClient(
                     apiType = "itv",
                     cmd = primaryItvCand,
                     seriesNumber = 0,
-                    forcedStorage = "undefined",
+                    forcedStorage = "0",
                     allowSessionRefresh = !refreshedOnce,
                     mediaType = StalkerMediaType.ITV,
                     fallbackStreamId = resolvedStreamId,
@@ -1562,6 +1724,7 @@ class StalkerPortalClient(
         }
 
         // Movies (VOD) & Shows (SERIES / EPISODE)
+        val origin = extractPortalOrigin(current.endpointUrl ?: current.portalUrl)
         val primaryType = if (item.mediaType == StalkerMediaType.SERIES && item.seriesNumber <= 0) "series" else "vod"
         val secondaryType = if (primaryType == "vod") "series" else "vod"
         val forcedStorage = "undefined"
@@ -1774,15 +1937,31 @@ class StalkerPortalClient(
             "JsHttpRequest" to "1-xml"
         )
         val (updated, body) = executeAuthenticated(portal, params, onSessionUpdated)
+        var needsReAuth = false
         if (body.trimStart().startsWith("{")) {
             try {
                 val root = JSONObject(body)
-                val js = root.optJSONObject("js")
-                val wdTimeout = optIntSafe(js, "watchdog_timeout")
-                if (wdTimeout > 0) {
-                    portalWatchdogTimeouts[updated.id] = wdTimeout.coerceIn(10, 120)
+                val rawJs = root.opt("js")
+                if (rawJs == false || (rawJs is String && rawJs.equals("false", ignoreCase = true))) {
+                    needsReAuth = true
+                } else {
+                    val js = root.optJSONObject("js")
+                    val wdTimeout = normalizeWatchdogTimeoutSec(optIntSafe(js, "watchdog_timeout"))
+                    if (wdTimeout > 0) {
+                        portalWatchdogTimeouts[updated.id] = wdTimeout
+                    }
+                    val dataObj = js?.optJSONObject("data")
+                    val event = optClean(js, "event")
+                        .ifBlank { optClean(dataObj, "event") }
+                        .lowercase()
+                    if (event == "reload_portal" || event == "cut_off" || event == "update_channels") {
+                        needsReAuth = true
+                    }
                 }
             } catch (_: Exception) {}
+        }
+        if (needsReAuth) {
+            return runCatching { refreshSession(updated, onSessionUpdated) }.getOrDefault(updated)
         }
         return updated
     }
@@ -1852,8 +2031,12 @@ class StalkerPortalClient(
     /**
      * Notifies the Stalker/Ministra portal that Live TV playback stopped (`cur_play_type=0`),
      * releasing single-connection active stream slots cleanly on channel change or exit.
+     * Skips cleanly if a newer channel playback session has already started on the same portal.
      */
-    fun notifyPlaybackStopped(portal: StalkerPortal) {
+    fun notifyPlaybackStopped(portal: StalkerPortal, sessionSeq: Long? = null) {
+        if (sessionSeq != null && !isPlaybackSessionCurrent(portal.id, sessionSeq)) {
+            return
+        }
         val endpoint = portal.endpointUrl?.takeIf { it.isNotBlank() } ?: return
         val params = linkedMapOf(
             "type" to "watchdog",

@@ -30,6 +30,8 @@ internal object FavoriteMenuDialogs {
         isCategory: Boolean,
         onChangeImage: (() -> Unit)? = null,
         onRename: () -> Unit,
+        onMove: (() -> Unit)? = null,
+        removeLabelRes: Int? = null,
         onRemove: () -> Unit
     ) {
         val view = activity.layoutInflater.inflate(R.layout.dialog_favorite_options, null)
@@ -38,6 +40,7 @@ internal object FavoriteMenuDialogs {
         val btnImage = view.findViewById<View>(R.id.btn_fav_opt_image)
         val btnRename = view.findViewById<View>(R.id.btn_fav_opt_rename)
         val tvRenameLabel = view.findViewById<TextView>(R.id.tv_fav_opt_rename_label)
+        val btnMove = view.findViewById<View>(R.id.btn_fav_opt_move)
         val btnRemove = view.findViewById<View>(R.id.btn_fav_opt_remove)
         val tvRemoveLabel = view.findViewById<TextView>(R.id.tv_fav_opt_remove_label)
         val btnCancel = view.findViewById<Button>(R.id.btn_fav_opt_cancel)
@@ -49,12 +52,14 @@ internal object FavoriteMenuDialogs {
         if (isCategory || onChangeImage == null) {
             btnImage.visibility = View.GONE
             tvRenameLabel.setText(R.string.fav_opt_rename_category)
-            tvRemoveLabel.setText(R.string.fav_opt_remove_category)
+            tvRemoveLabel.setText(removeLabelRes ?: R.string.fav_opt_remove_category)
         } else {
             btnImage.visibility = View.VISIBLE
             tvRenameLabel.setText(R.string.fav_opt_rename_channel)
-            tvRemoveLabel.setText(R.string.fav_opt_remove_channel)
+            tvRemoveLabel.setText(removeLabelRes ?: R.string.fav_opt_remove_channel)
         }
+
+        btnMove.visibility = if (!isCategory && onMove != null) View.VISIBLE else View.GONE
 
         val dialog = AlertDialog.Builder(activity, R.style.Theme_ZenTV_Dialog)
             .setView(view)
@@ -67,6 +72,10 @@ internal object FavoriteMenuDialogs {
         btnRename.setOnClickListener {
             dialog.dismiss()
             onRename()
+        }
+        btnMove.setOnClickListener {
+            dialog.dismiss()
+            onMove?.invoke()
         }
         btnRemove.setOnClickListener {
             dialog.dismiss()
@@ -81,6 +90,127 @@ internal object FavoriteMenuDialogs {
         } else {
             btnRename.requestFocus()
         }
+    }
+
+    fun showMoveToCategoryDialog(
+        activity: Activity,
+        channelName: String,
+        destinations: List<com.example.data.db.FavoriteCategoryDestination>,
+        onSelect: (com.example.data.db.FavoriteCategoryDestination) -> Unit
+    ) {
+        if (destinations.isEmpty()) {
+            Toast.makeText(activity, R.string.fav_move_no_other_categories, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val density = activity.resources.displayMetrics.density
+        val dp = { v: Int -> (v * density).toInt() }
+
+        val root = android.widget.LinearLayout(activity).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            setBackgroundResource(R.drawable.bg_dialog)
+            setPadding(dp(20), dp(18), dp(20), dp(16))
+        }
+
+        val tvTitle = TextView(activity).apply {
+            text = activity.getString(R.string.fav_move_dialog_title)
+            setTextColor(androidx.core.content.ContextCompat.getColor(activity, R.color.zen_gold))
+            textSize = 16f
+            setTypeface(androidx.core.content.res.ResourcesCompat.getFont(activity, R.font.unbounded), android.graphics.Typeface.BOLD)
+        }
+        val tvSub = TextView(activity).apply {
+            text = channelName
+            setTextColor(androidx.core.content.ContextCompat.getColor(activity, R.color.zen_text_secondary))
+            textSize = 12f
+            setPadding(0, dp(3), 0, dp(12))
+            setTypeface(androidx.core.content.res.ResourcesCompat.getFont(activity, R.font.space_grotesk))
+        }
+        root.addView(tvTitle)
+        root.addView(tvSub)
+
+        val scroll = android.widget.ScrollView(activity).apply {
+            layoutParams = android.widget.LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                val maxH = (activity.resources.displayMetrics.heightPixels * 0.55f).toInt().coerceAtLeast(dp(180))
+                if (destinations.size > 5) height = maxH
+            }
+        }
+        val listContainer = android.widget.LinearLayout(activity).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+        }
+        scroll.addView(listContainer)
+        root.addView(scroll)
+
+        val dialog = AlertDialog.Builder(activity, R.style.Theme_ZenTV_Dialog)
+            .setView(root)
+            .create()
+
+        var firstRow: View? = null
+        val grotesk = androidx.core.content.res.ResourcesCompat.getFont(activity, R.font.space_grotesk)
+        val primaryColor = androidx.core.content.ContextCompat.getColor(activity, R.color.zen_text_primary)
+        val secondaryColor = androidx.core.content.ContextCompat.getColor(activity, R.color.zen_text_secondary)
+
+        for ((idx, dest) in destinations.withIndex()) {
+            val row = android.widget.LinearLayout(activity).apply {
+                orientation = android.widget.LinearLayout.VERTICAL
+                setBackgroundResource(R.drawable.bg_settings_row)
+                isFocusable = true
+                isClickable = true
+                setPadding(dp(14), dp(10), dp(14), dp(10))
+                layoutParams = android.widget.LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    if (idx > 0) topMargin = dp(8)
+                }
+            }
+            val rowTitle = TextView(activity).apply {
+                text = dest.title
+                setTextColor(primaryColor)
+                textSize = 14.5f
+                setTypeface(grotesk, android.graphics.Typeface.BOLD)
+            }
+            row.addView(rowTitle)
+            if (dest.subtitle.isNotBlank()) {
+                val rowSub = TextView(activity).apply {
+                    text = "${dest.sourceType} • ${dest.subtitle}"
+                    setTextColor(secondaryColor)
+                    textSize = 11.5f
+                    setTypeface(grotesk)
+                }
+                row.addView(rowSub)
+            }
+            row.setOnClickListener {
+                dialog.dismiss()
+                onSelect(dest)
+            }
+            if (firstRow == null) firstRow = row
+            listContainer.addView(row)
+        }
+
+        val btnRow = android.widget.LinearLayout(activity).apply {
+            gravity = android.view.Gravity.END
+            setPadding(0, dp(14), 0, 0)
+        }
+        val btnCancel = Button(activity).apply {
+            text = activity.getString(R.string.gemini_btn_cancel)
+            setBackgroundResource(R.drawable.bg_button_secondary)
+            setTextColor(secondaryColor)
+            textSize = 12.5f
+            isAllCaps = false
+            setTypeface(grotesk, android.graphics.Typeface.BOLD)
+            isFocusable = true
+            setPadding(dp(16), 0, dp(16), 0)
+            minHeight = dp(44)
+            setOnClickListener { dialog.dismiss() }
+        }
+        btnRow.addView(btnCancel)
+        root.addView(btnRow)
+
+        dialog.show()
+        styleDialogWindow(activity, dialog, maxWidthDp = 460)
+        firstRow?.requestFocus()
     }
 
     fun showRenameDialog(

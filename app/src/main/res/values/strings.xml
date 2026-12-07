@@ -81,9 +81,13 @@
     <string name="error_file_read">Read failed</string>
     <string name="fav_opt_change_image">Change channel image</string>
     <string name="fav_opt_rename_channel">Rename channel</string>
+    <string name="fav_opt_move_category">Move to another favorites category</string>
     <string name="fav_opt_remove_channel">Remove channel from favorites</string>
+    <string name="fav_opt_remove_from_category">Remove from this category</string>
     <string name="fav_opt_rename_category">Rename category</string>
     <string name="fav_opt_remove_category">Remove from favorites</string>
+    <string name="fav_move_dialog_title">Move to Favorites Category</string>
+    <string name="fav_move_no_other_categories">No other favorite categories available</string>
     <string name="fav_image_dialog_title">Change Channel Image</string>
     <string name="fav_image_dialog_label">Image URL</string>
     <string name="fav_image_dialog_hint">Paste CDN image link (PNG, SVG, WebP, JPG) or code…</string>

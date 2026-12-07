@@ -15,6 +15,67 @@ enum class StalkerItemKind {
     CATEGORY
 }
 
+enum class StbDeviceProfile(
+    val model: String,
+    val userAgent: String,
+    val xUserAgent: String,
+    val hwVersion: String,
+    val imageVersion: String,
+    val apiSignature: String,
+    val imageDescription: String
+) {
+    MAG424(
+        model = "MAG424",
+        userAgent = "Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG424 stbapp ver: 7 rev: 572 Safari/533.3",
+        xUserAgent = "Model: MAG424; Link: WiFi",
+        hwVersion = "1.7-BD-00",
+        imageVersion = "220",
+        apiSignature = "263",
+        imageDescription = "ImageDescription: 2.20.05-424; ImageDate: Thu Nov 19 15:24:10 EET 2020; PORTAL version: 5.5.0; API Version: JS API version: 343; STB API version: 146; Player Engine version: 0x58c"
+    ),
+    MAG322(
+        model = "MAG322",
+        userAgent = "Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG322 stbapp ver: 4 rev: 2721 Safari/533.3",
+        xUserAgent = "Model: MAG322; Link: WiFi",
+        hwVersion = "1.16-BD-00",
+        imageVersion = "218",
+        apiSignature = "263",
+        imageDescription = "ImageDescription: 0.2.18-r23-pub-322; ImageDate: Tue Oct 16 14:30:22 EEST 2018; PORTAL version: 5.5.0; API Version: JS API version: 343; STB API version: 146; Player Engine version: 0x566"
+    ),
+    MAG254(
+        model = "MAG254",
+        userAgent = "Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG200 stbapp ver: 4 rev: 2721 Mobile Safari/533.3",
+        xUserAgent = "Model: MAG254; Link: WiFi",
+        hwVersion = "1.11-BD-00",
+        imageVersion = "218",
+        apiSignature = "262",
+        imageDescription = "ImageDescription: 0.2.18-r23-pub-254; ImageDate: Tue Oct 16 14:30:22 EEST 2018; PORTAL version: 5.5.0; API Version: JS API version: 328; STB API version: 134; Player Engine version: 0x566"
+    ),
+    MAG250(
+        model = "MAG250",
+        userAgent = "Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG200 stbapp ver: 2 rev: 250 Safari/533.3",
+        xUserAgent = "Model: MAG250; Link: WiFi",
+        hwVersion = "1.7-BD-00",
+        imageVersion = "216",
+        apiSignature = "262",
+        imageDescription = "ImageDescription: 0.2.18-r14-pub-250; ImageDate: Fri May 20 16:40:28 EEST 2016; PORTAL version: 5.1.0; API Version: JS API version: 328; STB API version: 134; Player Engine version: 0x506"
+    );
+
+    companion object {
+        const val DEFAULT_MODEL = "MAG424"
+
+        fun resolve(rawModel: String?): StbDeviceProfile {
+            val clean = rawModel?.trim()?.uppercase().orEmpty()
+            return values().firstOrNull { it.model.equals(clean, ignoreCase = true) } ?: MAG424
+        }
+
+        fun fallbackOrder(preferredModel: String?): List<StbDeviceProfile> {
+            val primary = resolve(preferredModel)
+            return listOf(primary) + values().filter { it != primary }
+        }
+    }
+}
+
 data class StalkerPortal(
     val id: String,
     val name: String,
@@ -24,7 +85,8 @@ data class StalkerPortal(
     val serialNumber: String,
     val deviceId: String,
     val lastToken: String?,
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    val stbModel: String = StbDeviceProfile.DEFAULT_MODEL
 )
 
 data class StalkerCategory(
@@ -104,7 +166,8 @@ data class StalkerPlaybackContext(
     val streamId: String = "",
     val containerExtension: String = "",
     val mediaType: StalkerMediaType = StalkerMediaType.ITV,
-    val watchdogTimeoutSec: Int = 25
+    val watchdogTimeoutSec: Int = 25,
+    val stbModel: String = StbDeviceProfile.DEFAULT_MODEL
 ) {
     fun toPortal(): StalkerPortal = StalkerPortal(
         id = portalId,
@@ -114,7 +177,8 @@ data class StalkerPlaybackContext(
         macAddress = macAddress,
         serialNumber = serialNumber,
         deviceId = deviceId,
-        lastToken = lastToken
+        lastToken = lastToken,
+        stbModel = StbDeviceProfile.resolve(stbModel).model
     )
 
     fun toMediaItem(): StalkerMediaItem = StalkerMediaItem(
@@ -147,6 +211,7 @@ data class StalkerPlaybackContext(
             put("containerExtension", containerExtension)
             put("mediaType", mediaType.apiType)
             put("watchdogTimeoutSec", watchdogTimeoutSec)
+            put("stbModel", StbDeviceProfile.resolve(stbModel).model)
         }.toString()
     }
 
@@ -172,7 +237,8 @@ data class StalkerPlaybackContext(
                 streamId = item.streamId,
                 containerExtension = item.containerExtension,
                 mediaType = item.mediaType,
-                watchdogTimeoutSec = watchdogTimeoutSec
+                watchdogTimeoutSec = watchdogTimeoutSec,
+                stbModel = StbDeviceProfile.resolve(portal.stbModel).model
             )
         }
 
@@ -202,7 +268,8 @@ data class StalkerPlaybackContext(
                     streamId = obj.optString("streamId", ""),
                     containerExtension = obj.optString("containerExtension", ""),
                     mediaType = type,
-                    watchdogTimeoutSec = obj.optInt("watchdogTimeoutSec", 25).coerceIn(10, 120)
+                    watchdogTimeoutSec = obj.optInt("watchdogTimeoutSec", 25).coerceIn(10, 120),
+                    stbModel = StbDeviceProfile.resolve(obj.optString("stbModel")).model
                 )
             } catch (_: Exception) {
                 null

@@ -366,7 +366,7 @@ class FavoritesAdapter(
                 }
             }
 
-            TvImageLoader.get(itemView.context).load(ivLogo, channel.logoUrl)
+            TvImageLoader.get(itemView.context).load(ivLogo, channel.logoUrl, persistInStorage = true)
         }
 
         fun bindStalker(item: FavoriteListItem.StalkerChannelItem) {
@@ -377,7 +377,7 @@ class FavoritesAdapter(
             cardRoot.setBackgroundResource(R.drawable.bg_card_channel_fav)
             ivFavStar.setImageResource(R.drawable.ic_star_filled)
             ivFavStar.visibility = View.VISIBLE
-            TvImageLoader.get(itemView.context).loadPoster(ivLogo, item.favorite.logoUrl, item.headers)
+            TvImageLoader.get(itemView.context).loadPoster(ivLogo, item.favorite.logoUrl, item.headers, persistInStorage = true)
         }
 
         fun recycle() {
@@ -448,7 +448,7 @@ class FavoritesAdapter(
             cardRoot.setBackgroundResource(R.drawable.bg_card_channel_fav)
             ivFavStar.setImageResource(R.drawable.ic_star_filled)
             ivFavStar.visibility = View.VISIBLE
-            TvImageLoader.get(itemView.context).loadPoster(ivPoster, fav.logoUrl, item.headers)
+            TvImageLoader.get(itemView.context).loadPoster(ivPoster, fav.logoUrl, item.headers, persistInStorage = true)
         }
 
         fun recycle() {

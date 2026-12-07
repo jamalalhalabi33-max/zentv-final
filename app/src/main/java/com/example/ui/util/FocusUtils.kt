@@ -48,11 +48,22 @@ object FocusUtils {
         }
     }
 
+    @Volatile
+    private var cachedTouchSlop: Float = -1f
+
+    private fun getTouchSlop(view: View): Float {
+        val existing = cachedTouchSlop
+        if (existing >= 0f) return existing
+        val resolved = ViewConfiguration.get(view.context.applicationContext).scaledTouchSlop.toFloat()
+        cachedTouchSlop = resolved
+        return resolved
+    }
+
     /**
      * Tactile touch/click squish effect that cancels cleanly during fast touch scrolling/flings.
      */
     fun applyPressFeedback(view: View) {
-        val touchSlop = ViewConfiguration.get(view.context).scaledTouchSlop.toFloat()
+        val touchSlop = getTouchSlop(view)
         var downX = 0f
         var downY = 0f
         var pressedScaled = false

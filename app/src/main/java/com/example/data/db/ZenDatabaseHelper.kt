@@ -36,6 +36,13 @@ data class CachedAiLogoEntry(
     val updatedAt: Long
 )
 
+data class FavoriteCategoryDestination(
+    val favCategoryId: String,
+    val title: String,
+    val subtitle: String,
+    val sourceType: String
+)
+
 /**
  * Persistent app registry & Favorites store (`zentv.db`) paired with App-Cache playlist storage
  * ([PlaylistCacheHelper] in `cacheDir/zentv_playlist_cache.db`).
@@ -59,7 +66,7 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
 
     companion object {
         private const val DATABASE_NAME = "zentv.db"
-        private const val DATABASE_VERSION = 10
+        private const val DATABASE_VERSION = 11
 
         const val TABLE_PLAYLISTS = "playlists"
         const val TABLE_FAVORITE_CHANNELS = "favorite_channels"
@@ -73,6 +80,11 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
         const val LOGO_STATUS_UNCHECKED = 0
         const val LOGO_STATUS_RESOLVED = 1
         const val LOGO_STATUS_NOT_FOUND = 2
+
+        const val ENC_STK_ROW_PREFIX = "__STK_ROW__:"
+        const val ENC_M3U_PORTAL_PREFIX = "__M3U_SRC__:"
+
+        private const val PREF_FAV_CAT_META = "zentv_fav_cat_meta"
 
         private const val COL_P_ID = "id"
         private const val COL_P_NAME = "name"
@@ -252,6 +264,9 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
         if (oldVersion < 10) {
             ensureColumnExists(db, TABLE_FAVORITE_CATEGORIES, COL_FC_DISPLAY_NAME, "TEXT")
         }
+        if (oldVersion < 11) {
+            ensureColumnExists(db, TABLE_STALKER_PORTALS, "stb_model", "TEXT NOT NULL DEFAULT 'MAG424'")
+        }
     }
 
     private fun ensureColumnExists(db: SQLiteDatabase, table: String, column: String, definition: String) {
@@ -283,7 +298,8 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
                 serial_number TEXT NOT NULL,
                 device_id TEXT NOT NULL,
                 last_token TEXT,
-                created_at INTEGER NOT NULL
+                created_at INTEGER NOT NULL,
+                stb_model TEXT NOT NULL DEFAULT 'MAG424'
             )
             """.trimIndent()
         )
@@ -837,6 +853,7 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
             if (exists) {
                 db.delete(TABLE_FAVORITE_CATEGORIES, "$COL_FC_ID = ?", arrayOf(id))
                 db.delete(TABLE_CACHED_FAV_CAT_ITEMS, "fav_category_id = ?", arrayOf(id))
+                clearCategoryMaterializedFlag(id)
                 isNowFavorite = false
             } else {
                 val cv = ContentValues().apply {
@@ -849,6 +866,7 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
                     put(COL_FC_CREATED_AT, System.currentTimeMillis())
                 }
                 db.insertWithOnConflict(TABLE_FAVORITE_CATEGORIES, null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+                clearCategoryMaterializedFlag(id)
                 isNowFavorite = true
             }
             db.setTransactionSuccessful()
@@ -889,6 +907,7 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
         } finally {
             db.endTransaction()
         }
+        clearCategoryMaterializedFlag(favoriteCategoryId)
         return removedLogos
     }
 
@@ -1053,15 +1072,24 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
             put("device_id", portal.deviceId)
             if (portal.lastToken != null) put("last_token", portal.lastToken) else putNull("last_token")
             put("created_at", portal.createdAt)
+            put("stb_model", com.example.data.stalker.StbDeviceProfile.resolve(portal.stbModel).model)
         }
         db.insertWithOnConflict(TABLE_STALKER_PORTALS, null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     }
 
-    fun updateStalkerPortalSession(portalId: String, endpointUrl: String?, token: String?) {
+    fun updateStalkerPortalSession(
+        portalId: String,
+        endpointUrl: String?,
+        token: String?,
+        stbModel: String? = null
+    ) {
         val db = writableDatabase
         val cv = ContentValues().apply {
             if (!endpointUrl.isNullOrBlank()) put("endpoint_url", endpointUrl)
             if (token != null) put("last_token", token)
+            if (!stbModel.isNullOrBlank()) {
+                put("stb_model", com.example.data.stalker.StbDeviceProfile.resolve(stbModel).model)
+            }
         }
         if (cv.size() > 0) {
             db.update(TABLE_STALKER_PORTALS, cv, "id = ?", arrayOf(portalId))
@@ -1166,6 +1194,8 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
     }
 
     private fun readStalkerPortal(c: Cursor): StalkerPortal {
+        val stbIdx = c.getColumnIndex("stb_model")
+        val rawModel = if (stbIdx >= 0 && !c.isNull(stbIdx)) c.getString(stbIdx) else null
         return StalkerPortal(
             id = c.getString(c.getColumnIndexOrThrow("id")),
             name = c.getString(c.getColumnIndexOrThrow("name")),
@@ -1175,7 +1205,8 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
             serialNumber = c.getString(c.getColumnIndexOrThrow("serial_number")),
             deviceId = c.getString(c.getColumnIndexOrThrow("device_id")),
             lastToken = c.getString(c.getColumnIndexOrThrow("last_token")),
-            createdAt = c.getLong(c.getColumnIndexOrThrow("created_at"))
+            createdAt = c.getLong(c.getColumnIndexOrThrow("created_at")),
+            stbModel = com.example.data.stalker.StbDeviceProfile.resolve(rawModel).model
         )
     }
 
@@ -1258,6 +1289,7 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
         } else {
             db.delete(TABLE_STALKER_FAVORITES, "id = ?", arrayOf(favId))
             db.delete(TABLE_CACHED_FAV_CAT_ITEMS, "fav_category_id = ?", arrayOf(favId))
+            clearCategoryMaterializedFlag(favId)
         }
         return FavoriteToggleResult(nowFav, existingLogo)
     }
@@ -1282,6 +1314,7 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
         }
         db.delete(TABLE_STALKER_FAVORITES, "id = ?", arrayOf(favoriteId))
         db.delete(TABLE_CACHED_FAV_CAT_ITEMS, "fav_category_id = ?", arrayOf(favoriteId))
+        clearCategoryMaterializedFlag(favoriteId)
         return logo
     }
 
@@ -1371,10 +1404,34 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
     // CACHED FAVORITE CATEGORY ITEMS & AI LOGO CACHE
     // ==========================================
 
+    private fun markCategoryMaterialized(favCategoryId: String) {
+        appContext.getSharedPreferences(PREF_FAV_CAT_META, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean("mat_$favCategoryId", true)
+            .apply()
+    }
+
+    private fun clearCategoryMaterializedFlag(favCategoryId: String) {
+        appContext.getSharedPreferences(PREF_FAV_CAT_META, Context.MODE_PRIVATE)
+            .edit()
+            .remove("mat_$favCategoryId")
+            .apply()
+    }
+
+    fun isFavoriteCategoryMaterialized(favCategoryId: String): Boolean {
+        if (hasCachedFavoriteCategoryItems(favCategoryId)) return true
+        return appContext.getSharedPreferences(PREF_FAV_CAT_META, Context.MODE_PRIVATE)
+            .getBoolean("mat_$favCategoryId", false)
+    }
+
     fun saveCachedFavoriteCategoryM3uItems(
         favCategoryId: String,
-        channels: List<Channel>
+        channels: List<Channel>,
+        overwriteExisting: Boolean = false
     ) {
+        if (!overwriteExisting && isFavoriteCategoryMaterialized(favCategoryId)) {
+            return
+        }
         val db = writableDatabase
         val now = System.currentTimeMillis()
         db.beginTransactionNonExclusive()
@@ -1426,6 +1483,7 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
         } finally {
             db.endTransaction()
         }
+        markCategoryMaterialized(favCategoryId)
     }
 
     fun getCachedFavoriteCategoryM3uChannels(
@@ -1433,12 +1491,14 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
         searchQuery: String? = null
     ): List<Channel> {
         val db = readableDatabase
-        val favIds = getFavoriteChannelIdsLocked(db)
         val list = ArrayList<Channel>()
         val cursor = db.query(
             TABLE_CACHED_FAV_CAT_ITEMS,
-            arrayOf("item_id", "portal_or_playlist_id", "portal_or_playlist_name", "sort_order", "name", "logo_url", "group_title", "stream_url"),
-            "fav_category_id = ? AND source_type = 'M3U'",
+            arrayOf(
+                "id", "source_type", "item_id", "portal_or_playlist_id", "portal_or_playlist_name",
+                "sort_order", "name", "logo_url", "group_title", "stream_url", "cmd"
+            ),
+            "fav_category_id = ?",
             arrayOf(favCategoryId),
             null,
             null,
@@ -1446,23 +1506,81 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
         )
         cursor.use { c ->
             while (c.moveToNext()) {
-                val id = c.getString(0)
+                val rowId = c.getString(0)
+                val sourceType = c.getString(1)
+                val itemId = c.getString(2)
+                val channelId = if (sourceType == "STALKER") "$ENC_STK_ROW_PREFIX$rowId" else itemId
+                val streamUrl = if (sourceType == "STALKER") c.getString(10).ifBlank { c.getString(9) } else c.getString(9)
                 list.add(
                     Channel(
-                        id = id,
-                        playlistId = c.getString(1),
-                        playlistName = c.getString(2),
-                        name = c.getString(4),
-                        logoUrl = c.getString(5),
-                        groupTitle = c.getString(6),
-                        streamUrl = c.getString(7),
-                        isFavorite = favIds.contains(id),
-                        sortOrder = c.getLong(3)
+                        id = channelId,
+                        playlistId = c.getString(3),
+                        playlistName = c.getString(4),
+                        name = c.getString(6),
+                        logoUrl = c.getString(7),
+                        groupTitle = c.getString(8),
+                        streamUrl = streamUrl,
+                        isFavorite = true,
+                        sortOrder = c.getLong(5)
                     )
                 )
             }
         }
         return SearchMatcher.filterAndRank(list, searchQuery) { it.name }
+    }
+
+    fun getCachedFavoriteCategoryStalkerItemByRowId(rowId: String): Pair<String, com.example.data.stalker.StalkerMediaItem>? {
+        val cleanRowId = rowId.removePrefix(ENC_STK_ROW_PREFIX)
+        val db = readableDatabase
+        val cursor = db.query(
+            TABLE_CACHED_FAV_CAT_ITEMS,
+            arrayOf(
+                "portal_or_playlist_id", "media_type", "item_kind", "item_id", "category_id",
+                "name", "logo_url", "cmd", "parent_cmd", "year", "rating", "description",
+                "movie_id", "season_id", "series_number", "has_files", "stream_id",
+                "container_extension", "subtitle_url", "series_numbers_json"
+            ),
+            "id = ? AND source_type = 'STALKER'",
+            arrayOf(cleanRowId),
+            null,
+            null,
+            null,
+            "1"
+        )
+        return cursor.use { c ->
+            if (!c.moveToFirst()) return@use null
+            val portalId = c.getString(0)
+            val mt = runCatching { StalkerMediaType.valueOf(c.getString(1)) }.getOrDefault(StalkerMediaType.ITV)
+            val kind = runCatching { StalkerItemKind.valueOf(c.getString(2)) }.getOrDefault(StalkerItemKind.CHANNEL)
+            val seriesNums = ArrayList<Int>()
+            runCatching {
+                val arr = org.json.JSONArray(c.getString(19) ?: "[]")
+                for (i in 0 until arr.length()) seriesNums.add(arr.optInt(i))
+            }
+            portalId to com.example.data.stalker.StalkerMediaItem(
+                id = c.getString(3),
+                portalId = portalId,
+                mediaType = mt,
+                kind = kind,
+                name = c.getString(5),
+                cmd = c.getString(7),
+                parentCmd = c.getString(8),
+                logoUrl = c.getString(6),
+                categoryId = c.getString(4),
+                year = c.getString(9),
+                rating = c.getString(10),
+                description = c.getString(11),
+                movieId = c.getString(12),
+                seasonId = c.getString(13),
+                seriesNumbers = seriesNums,
+                seriesNumber = c.getInt(14),
+                hasFiles = c.getInt(15) == 1,
+                streamId = c.getString(16),
+                containerExtension = c.getString(17),
+                subtitleUrl = c.getString(18),
+                isFavorite = true
+            )
+        }
     }
 
     fun hasCachedFavoriteCategoryItems(favCategoryId: String): Boolean {
@@ -1477,8 +1595,12 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
     fun saveCachedFavoriteCategoryStalkerItems(
         favCategoryId: String,
         portal: StalkerPortal,
-        items: List<com.example.data.stalker.StalkerMediaItem>
+        items: List<com.example.data.stalker.StalkerMediaItem>,
+        overwriteExisting: Boolean = false
     ) {
+        if (!overwriteExisting && isFavoriteCategoryMaterialized(favCategoryId)) {
+            return
+        }
         val db = writableDatabase
         val now = System.currentTimeMillis()
         db.beginTransactionNonExclusive()
@@ -1549,6 +1671,7 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
         } finally {
             db.endTransaction()
         }
+        markCategoryMaterialized(favCategoryId)
     }
 
     fun getCachedFavoriteCategoryStalkerItems(
@@ -1556,68 +1679,354 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
         searchQuery: String? = null
     ): List<com.example.data.stalker.StalkerMediaItem> {
         val db = readableDatabase
-        val portalFavIds = HashSet<String>()
         val list = ArrayList<com.example.data.stalker.StalkerMediaItem>()
         val cursor = db.query(
             TABLE_CACHED_FAV_CAT_ITEMS,
             arrayOf(
-                "portal_or_playlist_id", "media_type", "item_kind", "item_id", "category_id",
+                "source_type", "portal_or_playlist_id", "media_type", "item_kind", "item_id", "category_id",
                 "name", "logo_url", "cmd", "parent_cmd", "year", "rating", "description",
                 "movie_id", "season_id", "series_number", "has_files", "stream_id",
-                "container_extension", "subtitle_url", "series_numbers_json"
+                "container_extension", "subtitle_url", "series_numbers_json", "stream_url"
             ),
-            "fav_category_id = ? AND source_type = 'STALKER'",
+            "fav_category_id = ?",
             arrayOf(favCategoryId),
             null,
             null,
             "sort_order ASC"
         )
-        var portalFavsLoaded = false
         cursor.use { c ->
             while (c.moveToNext()) {
-                val portalId = c.getString(0)
-                if (!portalFavsLoaded) {
-                    portalFavIds.addAll(getStalkerFavoriteIds(portalId))
-                    portalFavsLoaded = true
+                val sourceType = c.getString(0)
+                val rawSourceId = c.getString(1)
+                if (sourceType == "M3U") {
+                    list.add(
+                        com.example.data.stalker.StalkerMediaItem(
+                            id = c.getString(4),
+                            portalId = "$ENC_M3U_PORTAL_PREFIX$rawSourceId",
+                            mediaType = StalkerMediaType.ITV,
+                            kind = StalkerItemKind.CHANNEL,
+                            name = c.getString(6),
+                            cmd = c.getString(21),
+                            parentCmd = rawSourceId,
+                            logoUrl = c.getString(7),
+                            categoryId = c.getString(5),
+                            isFavorite = true
+                        )
+                    )
+                } else {
+                    val mt = runCatching { StalkerMediaType.valueOf(c.getString(2)) }.getOrDefault(StalkerMediaType.ITV)
+                    val kind = runCatching { StalkerItemKind.valueOf(c.getString(3)) }.getOrDefault(StalkerItemKind.CHANNEL)
+                    val itemId = c.getString(4)
+                    val seriesNums = ArrayList<Int>()
+                    val numsJson = c.getString(20) ?: "[]"
+                    runCatching {
+                        val arr = org.json.JSONArray(numsJson)
+                        for (i in 0 until arr.length()) seriesNums.add(arr.optInt(i))
+                    }
+                    list.add(
+                        com.example.data.stalker.StalkerMediaItem(
+                            id = itemId,
+                            portalId = rawSourceId,
+                            mediaType = mt,
+                            kind = kind,
+                            name = c.getString(6),
+                            cmd = c.getString(8),
+                            parentCmd = c.getString(9),
+                            logoUrl = c.getString(7),
+                            categoryId = c.getString(5),
+                            year = c.getString(10),
+                            rating = c.getString(11),
+                            description = c.getString(12),
+                            movieId = c.getString(13),
+                            seasonId = c.getString(14),
+                            seriesNumbers = seriesNums,
+                            seriesNumber = c.getInt(15),
+                            hasFiles = c.getInt(16) == 1,
+                            streamId = c.getString(17),
+                            containerExtension = c.getString(18),
+                            subtitleUrl = c.getString(19),
+                            isFavorite = true
+                        )
+                    )
                 }
-                val mt = runCatching { StalkerMediaType.valueOf(c.getString(1)) }.getOrDefault(StalkerMediaType.ITV)
-                val kind = runCatching { StalkerItemKind.valueOf(c.getString(2)) }.getOrDefault(StalkerItemKind.CHANNEL)
-                val itemId = c.getString(3)
-                val seriesNums = ArrayList<Int>()
-                val numsJson = c.getString(19) ?: "[]"
-                runCatching {
-                    val arr = org.json.JSONArray(numsJson)
-                    for (i in 0 until arr.length()) seriesNums.add(arr.optInt(i))
-                }
-                val favId = buildStalkerFavoriteId(portalId, mt, kind, itemId)
-                list.add(
-                    com.example.data.stalker.StalkerMediaItem(
-                        id = itemId,
-                        portalId = portalId,
-                        mediaType = mt,
-                        kind = kind,
-                        name = c.getString(5),
-                        cmd = c.getString(7),
-                        parentCmd = c.getString(8),
-                        logoUrl = c.getString(6),
-                        categoryId = c.getString(4),
-                        year = c.getString(9),
-                        rating = c.getString(10),
-                        description = c.getString(11),
-                        movieId = c.getString(12),
-                        seasonId = c.getString(13),
-                        seriesNumbers = seriesNums,
-                        seriesNumber = c.getInt(14),
-                        hasFiles = c.getInt(15) == 1,
-                        streamId = c.getString(16),
-                        containerExtension = c.getString(17),
-                        subtitleUrl = c.getString(18),
-                        isFavorite = portalFavIds.contains(favId)
+            }
+        }
+        return SearchMatcher.filterAndRank(list, searchQuery) { it.name }
+    }
+
+    fun getFavoriteCategoryDestinations(
+        excludeFavCategoryId: String,
+        allLabel: String = "All Channels"
+    ): List<FavoriteCategoryDestination> {
+        val out = ArrayList<FavoriteCategoryDestination>()
+        for (cat in getFavoriteCategories()) {
+            if (cat.id != excludeFavCategoryId) {
+                out.add(
+                    FavoriteCategoryDestination(
+                        favCategoryId = cat.id,
+                        title = cat.effectiveName(allLabel),
+                        subtitle = cat.playlistName,
+                        sourceType = "M3U"
                     )
                 )
             }
         }
-        return SearchMatcher.filterAndRank(list, searchQuery) { it.name }
+        for (fav in getStalkerFavorites()) {
+            if (fav.id != excludeFavCategoryId &&
+                fav.itemKind == StalkerItemKind.CATEGORY &&
+                fav.mediaType == StalkerMediaType.ITV
+            ) {
+                out.add(
+                    FavoriteCategoryDestination(
+                        favCategoryId = fav.id,
+                        title = fav.name,
+                        subtitle = fav.portalName,
+                        sourceType = "STALKER"
+                    )
+                )
+            }
+        }
+        return out
+    }
+
+    private fun resolveCachedItemWhereClause(itemKey: String): Pair<String, Array<String>> {
+        val cleanKey = itemKey.removePrefix(ENC_STK_ROW_PREFIX)
+        return "fav_category_id = ? AND (id = ? OR item_id = ?)" to arrayOf(cleanKey, cleanKey)
+    }
+
+    fun renameCachedFavoriteCategoryItem(
+        favCategoryId: String,
+        itemKey: String,
+        newName: String
+    ): Boolean {
+        val trimmed = newName.trim()
+        if (trimmed.isEmpty()) return false
+        val db = writableDatabase
+        val (whereTail, tailArgs) = resolveCachedItemWhereClause(itemKey)
+        val cv = ContentValues().apply { put("name", trimmed) }
+        val updated = db.update(TABLE_CACHED_FAV_CAT_ITEMS, cv, whereTail, arrayOf(favCategoryId, *tailArgs))
+        val cleanId = itemKey.removePrefix(ENC_STK_ROW_PREFIX)
+        db.update(TABLE_FAVORITE_CHANNELS, ContentValues().apply { put(COL_C_NAME, trimmed) }, "$COL_C_ID = ?", arrayOf(cleanId))
+        return updated > 0
+    }
+
+    fun updateCachedFavoriteCategoryItemLogo(
+        favCategoryId: String,
+        itemKey: String,
+        newLogoUrl: String?
+    ): Boolean {
+        val clean = newLogoUrl?.trim()?.takeIf { it.isNotEmpty() }
+        val db = writableDatabase
+        val (whereTail, tailArgs) = resolveCachedItemWhereClause(itemKey)
+        val cv = ContentValues().apply {
+            if (clean != null) {
+                put("logo_url", clean)
+                put("has_provider_logo", 1)
+                put("ai_logo_status", LOGO_STATUS_RESOLVED)
+            } else {
+                putNull("logo_url")
+                put("has_provider_logo", 0)
+                put("ai_logo_status", LOGO_STATUS_UNCHECKED)
+            }
+        }
+        val updated = db.update(TABLE_CACHED_FAV_CAT_ITEMS, cv, whereTail, arrayOf(favCategoryId, *tailArgs))
+        val cleanId = itemKey.removePrefix(ENC_STK_ROW_PREFIX)
+        updateFavoriteChannelLogo(cleanId, clean)
+        return updated > 0
+    }
+
+    fun removeCachedFavoriteCategoryItem(
+        favCategoryId: String,
+        itemKey: String
+    ): String? {
+        val db = writableDatabase
+        val (whereTail, tailArgs) = resolveCachedItemWhereClause(itemKey)
+        var oldLogo: String? = null
+        db.beginTransactionNonExclusive()
+        try {
+            db.query(
+                TABLE_CACHED_FAV_CAT_ITEMS,
+                arrayOf("id", "logo_url"),
+                whereTail,
+                arrayOf(favCategoryId, *tailArgs),
+                null,
+                null,
+                null,
+                "1"
+            ).use { c ->
+                if (c.moveToFirst()) {
+                    val exactId = c.getString(0)
+                    oldLogo = c.getString(1)
+                    db.delete(TABLE_CACHED_FAV_CAT_ITEMS, "id = ?", arrayOf(exactId))
+                }
+            }
+            updateM3uFavCategoryCountLocked(db, favCategoryId)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return oldLogo
+    }
+
+    private fun updateM3uFavCategoryCountLocked(db: SQLiteDatabase, favCategoryId: String) {
+        db.rawQuery(
+            "SELECT COUNT(*) FROM $TABLE_CACHED_FAV_CAT_ITEMS WHERE fav_category_id = ?",
+            arrayOf(favCategoryId)
+        ).use { c ->
+            if (c.moveToFirst()) {
+                val count = c.getInt(0)
+                db.update(
+                    TABLE_FAVORITE_CATEGORIES,
+                    ContentValues().apply { put(COL_FC_CHANNEL_COUNT, count) },
+                    "$COL_FC_ID = ?",
+                    arrayOf(favCategoryId)
+                )
+            }
+        }
+    }
+
+    private fun materializeDestinationCategoryIfNeeded(targetFavCategoryId: String) {
+        if (isFavoriteCategoryMaterialized(targetFavCategoryId)) return
+        val m3uCat = getFavoriteCategories().firstOrNull { it.id == targetFavCategoryId }
+        if (m3uCat != null) {
+            val channels = playlistCache.getChannelsWithLogos(
+                playlistId = m3uCat.playlistId,
+                category = if (m3uCat.isAllChannels) null else m3uCat.categoryName,
+                limit = 2000
+            )
+            saveCachedFavoriteCategoryM3uItems(targetFavCategoryId, channels, overwriteExisting = false)
+            return
+        }
+        val stkCat = getStalkerFavorites().firstOrNull { it.id == targetFavCategoryId }
+        if (stkCat != null) {
+            val portal = getStalkerPortalById(stkCat.portalId) ?: return
+            val origin = com.example.data.stalker.StalkerPortalClient.extractPortalOrigin(
+                portal.endpointUrl ?: portal.portalUrl
+            )
+            val cacheKey = "list_v2:${portal.id}:${stkCat.mediaType.apiType}:${stkCat.categoryId}:::p1"
+            val rawJson = playlistCache.getStalkerCache(cacheKey)
+            if (rawJson != null) {
+                val parsed = com.example.data.stalker.StalkerPortalClient.parseOrderedListJson(
+                    jsonText = rawJson,
+                    portalId = portal.id,
+                    portalOrigin = origin,
+                    mediaType = stkCat.mediaType,
+                    categoryId = stkCat.categoryId
+                )
+                saveCachedFavoriteCategoryStalkerItems(targetFavCategoryId, portal, parsed.items, overwriteExisting = false)
+            }
+        }
+    }
+
+    fun moveCachedFavoriteCategoryItem(
+        sourceFavCategoryId: String,
+        targetFavCategoryId: String,
+        itemKey: String
+    ): Boolean {
+        if (sourceFavCategoryId == targetFavCategoryId || sourceFavCategoryId.isBlank() || targetFavCategoryId.isBlank()) {
+            return false
+        }
+        materializeDestinationCategoryIfNeeded(targetFavCategoryId)
+        val db = writableDatabase
+        val (whereTail, tailArgs) = resolveCachedItemWhereClause(itemKey)
+        var movedOrDeduplicated = false
+
+        db.beginTransactionNonExclusive()
+        try {
+            var sourceRowId = ""
+            var sourceType = ""
+            var sourceOriginId = ""
+            var sourceItemId = ""
+            var sourceKind = ""
+            var sourceSeriesNum = 0
+            var sourceStreamUrl = ""
+            var sourceCmd = ""
+
+            db.query(
+                TABLE_CACHED_FAV_CAT_ITEMS,
+                arrayOf(
+                    "id", "source_type", "portal_or_playlist_id", "item_id",
+                    "item_kind", "series_number", "stream_url", "cmd"
+                ),
+                whereTail,
+                arrayOf(sourceFavCategoryId, *tailArgs),
+                null,
+                null,
+                null,
+                "1"
+            ).use { c ->
+                if (c.moveToFirst()) {
+                    sourceRowId = c.getString(0)
+                    sourceType = c.getString(1)
+                    sourceOriginId = c.getString(2)
+                    sourceItemId = c.getString(3)
+                    sourceKind = c.getString(4)
+                    sourceSeriesNum = c.getInt(5)
+                    sourceStreamUrl = c.getString(6)
+                    sourceCmd = c.getString(7)
+                }
+            }
+
+            if (sourceRowId.isEmpty()) {
+                return false
+            }
+
+            // Duplicate prevention in destination category
+            val dupCheckClauses = ArrayList<String>(3)
+            val dupArgs = ArrayList<String>(8)
+            dupArgs.add(targetFavCategoryId)
+            dupCheckClauses.add("(source_type = ? AND portal_or_playlist_id = ? AND item_id = ? AND item_kind = ? AND series_number = ?)")
+            dupArgs.add(sourceType)
+            dupArgs.add(sourceOriginId)
+            dupArgs.add(sourceItemId)
+            dupArgs.add(sourceKind)
+            dupArgs.add(sourceSeriesNum.toString())
+            if (sourceStreamUrl.isNotBlank()) {
+                dupCheckClauses.add("(stream_url != '' AND stream_url = ?)")
+                dupArgs.add(sourceStreamUrl)
+            }
+            if (sourceCmd.isNotBlank()) {
+                dupCheckClauses.add("(cmd != '' AND cmd = ?)")
+                dupArgs.add(sourceCmd)
+            }
+            val alreadyExistsInTarget = db.rawQuery(
+                "SELECT 1 FROM $TABLE_CACHED_FAV_CAT_ITEMS WHERE fav_category_id = ? AND (${dupCheckClauses.joinToString(" OR ")}) LIMIT 1",
+                dupArgs.toTypedArray()
+            ).use { it.moveToFirst() }
+
+            if (alreadyExistsInTarget) {
+                db.delete(TABLE_CACHED_FAV_CAT_ITEMS, "id = ?", arrayOf(sourceRowId))
+            } else {
+                var nextOrder = 1L
+                db.rawQuery(
+                    "SELECT COALESCE(MAX(sort_order), 0) FROM $TABLE_CACHED_FAV_CAT_ITEMS WHERE fav_category_id = ?",
+                    arrayOf(targetFavCategoryId)
+                ).use { c ->
+                    if (c.moveToFirst()) nextOrder = c.getLong(0) + 1L
+                }
+                val newRowId = if (sourceType == "M3U") {
+                    "${targetFavCategoryId}::m3u::$sourceItemId"
+                } else {
+                    "${targetFavCategoryId}::stk::${sourceKind}::${sourceItemId}::$sourceSeriesNum"
+                }
+                val cv = ContentValues().apply {
+                    put("id", newRowId)
+                    put("fav_category_id", targetFavCategoryId)
+                    put("sort_order", nextOrder)
+                }
+                db.update(TABLE_CACHED_FAV_CAT_ITEMS, cv, "id = ?", arrayOf(sourceRowId))
+            }
+            updateM3uFavCategoryCountLocked(db, sourceFavCategoryId)
+            updateM3uFavCategoryCountLocked(db, targetFavCategoryId)
+            db.setTransactionSuccessful()
+            movedOrDeduplicated = true
+        } finally {
+            db.endTransaction()
+        }
+        if (movedOrDeduplicated) {
+            markCategoryMaterialized(targetFavCategoryId)
+        }
+        return movedOrDeduplicated
     }
 
     /**

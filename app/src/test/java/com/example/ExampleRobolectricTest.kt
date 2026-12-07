@@ -389,7 +389,8 @@ class ExampleRobolectricTest {
         assertNotNull(playIntent)
         assertNull(playIntent!!.getStringExtra("header_Cookie"))
         assertNull(playIntent.getStringExtra("header_Authorization"))
-        assertTrue(playIntent.getStringExtra("header_User-Agent")?.contains("MAG200") == true)
+        val uaHeader = playIntent.getStringExtra("header_User-Agent")
+        assertTrue(uaHeader?.contains("MAG424") == true && uaHeader.contains("stbapp"))
 
         val sameHostIntent = sm.buildStreamIntent(
             streamUrl = "http://my.portal.tv:8080/play/live.php?mac=00:1A:79:AB:CD:EF&stream=42&extension=ts&play_token=abc",
@@ -771,7 +772,8 @@ class ExampleRobolectricTest {
             val streamHeaders = com.example.data.stalker.StalkerPortalClient.buildStreamPlaybackHeaders(updatedPortal, itvUrl)
             assertNull(streamHeaders["Authorization"])
             assertNull(streamHeaders["Cookie"])
-            assertTrue(streamHeaders["User-Agent"]?.contains("MAG200") == true)
+            val streamUa = streamHeaders["User-Agent"]
+            assertTrue(streamUa?.contains("MAG424") == true && streamUa.contains("stbapp"))
 
             // 2. VOD movie without direct cmd resolves via 2-step get_ordered_list(movie_id) -> file_77 -> encoded URL
             val vodItem = com.example.data.stalker.StalkerMediaItem(
@@ -5197,6 +5199,286 @@ class ExampleRobolectricTest {
         val missingEight = com.example.data.matches.BeinChannelResolver.pickChannelForNumber(shiftedList, 8) { it }
         assertNull("Out-of-bounds missing channel must return null rather than wrong channel", missingEight)
     }
+
+    @Test
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    fun `ContinuousLiveDataSource reconnects seamlessly on early EOF with TS sync and StalkerClient guards session seq`() {
+        // 1. TS packet 0x47 alignment helper finds synced 188-byte cadence after garbage prefix
+        val tsPayload = ByteArray(188 * 2 + 12)
+        tsPayload[0] = 0x11
+        tsPayload[12] = 0x47
+        tsPayload[12 + 188] = 0x47
+        assertEquals(12, com.example.player.ContinuousLiveDataSource.findTsPacketSyncOffset(tsPayload, tsPayload.size))
+
+        // 2. Fake upstream DataSource that yields EOF once after a 188-byte TS packet, then serves refreshed stream
+        val tsPacket1 = ByteArray(188).apply { this[0] = 0x47; this[1] = 0x01 }
+        val tsPacket2 = ByteArray(188).apply { this[0] = 0x47; this[1] = 0x02 }
+        var openCount = 0
+        var resolverCalled = 0
+        var lastOpenedUri: android.net.Uri? = null
+
+        val fakeUpstream = object : androidx.media3.datasource.BaseDataSource(/* isNetwork = */ true) {
+            private var served = false
+            override fun open(dataSpec: androidx.media3.datasource.DataSpec): Long {
+                openCount++
+                lastOpenedUri = dataSpec.uri
+                served = false
+                return androidx.media3.common.C.LENGTH_UNSET.toLong()
+            }
+            override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                if (served) return androidx.media3.common.C.RESULT_END_OF_INPUT
+                served = true
+                val src = if (openCount == 1) tsPacket1 else tsPacket2
+                val count = minOf(length, src.size)
+                System.arraycopy(src, 0, buffer, offset, count)
+                return count
+            }
+            override fun getUri(): android.net.Uri? = lastOpenedUri
+            override fun close() {}
+        }
+
+        val ds = com.example.player.ContinuousLiveDataSource(
+            upstream = fakeUpstream,
+            liveSourceResolver = {
+                resolverCalled++
+                android.net.Uri.parse("http://live.example.com/play/live.php?stream=101&extension=ts&play_token=fresh") to emptyMap()
+            }
+        )
+        ds.open(androidx.media3.datasource.DataSpec(android.net.Uri.parse("http://live.example.com/play/live.php?stream=101&extension=ts&play_token=initial")))
+        val readBuf = ByteArray(512)
+        val first = ds.read(readBuf, 0, readBuf.size)
+        assertEquals(188, first)
+        assertEquals(0x01.toByte(), readBuf[1])
+
+        // Second read hits EOF on upstream -> triggers seamless reconnect + resolver without throwing!
+        val second = ds.read(readBuf, 0, readBuf.size)
+        assertEquals(188, second)
+        assertEquals(0x02.toByte(), readBuf[1])
+        assertEquals(1, resolverCalled)
+        assertEquals(2, openCount)
+        ds.close()
+
+        // 3. StalkerPortalClient session sequence guard & auth failure response recognition
+        val seq1 = com.example.data.stalker.StalkerPortalClient.markPlaybackSessionActive("p_guard")
+        val seq2 = com.example.data.stalker.StalkerPortalClient.markPlaybackSessionActive("p_guard")
+        assertFalse(com.example.data.stalker.StalkerPortalClient.isPlaybackSessionCurrent("p_guard", seq1))
+        assertTrue(com.example.data.stalker.StalkerPortalClient.isPlaybackSessionCurrent("p_guard", seq2))
+
+        assertTrue(com.example.data.stalker.StalkerPortalClient.isAuthErrorResponse("""{"js":false,"text":"Authorization failed"}"""))
+        assertTrue(com.example.data.stalker.StalkerPortalClient.isAuthErrorResponse("""{"error":"Authorization failed"}"""))
+        assertFalse(com.example.data.stalker.StalkerPortalClient.isAuthErrorResponse("""{"js":{"id":1,"cmd":"ffmpeg http://a"}}"""))
+    }
+
+    @Test
+    fun `channels inside favorite categories report isFavorite true and support rename logo edit remove and duplicate-free move`() {
+        val db = ZenDatabaseHelper.getInstance(ApplicationProvider.getApplicationContext())
+        val m3uId = "pl_fav_cat_ops"
+        val ch1 = Channel("ch_ops_1", m3uId, "SportPack", "Channel One", "http://img.example.com/1.png", "Sports", "http://stream/1.ts", sortOrder = 1L)
+        val ch2 = Channel("ch_ops_2", m3uId, "SportPack", "Channel Two", null, "Sports", "http://stream/2.ts", sortOrder = 2L)
+        db.insertPlaylist(Playlist(m3uId, "SportPack", "URL", "http://x.m3u", 2), listOf(ch1, ch2))
+
+        db.toggleFavoriteCategory(m3uId, "SportPack", "Sports", isAllChannels = false, channelCount = 2)
+        val m3uFavId = db.buildFavoriteCategoryId(m3uId, "Sports", false)
+        db.saveCachedFavoriteCategoryM3uItems(m3uFavId, listOf(ch1, ch2), overwriteExisting = false)
+
+        val loadedM3u = db.getCachedFavoriteCategoryM3uChannels(m3uFavId)
+        assertEquals(2, loadedM3u.size)
+        assertTrue("Channels inside cached M3U fav category must report isFavorite=true", loadedM3u.all { it.isFavorite })
+
+        val portal = com.example.data.stalker.StalkerPortal("stk_ops_p", "MagOps", "http://mag.example.com/c/", null, "00:1A:79:11:22:33", "S", "D", null)
+        db.insertStalkerPortal(portal)
+        db.toggleStalkerFavorite(portal, com.example.data.stalker.StalkerMediaType.ITV, com.example.data.stalker.StalkerItemKind.CATEGORY, "10", "10", "", "Movies Cat", "", "", 0, null)
+        val stkFavId = db.buildStalkerFavoriteId(portal.id, com.example.data.stalker.StalkerMediaType.ITV, com.example.data.stalker.StalkerItemKind.CATEGORY, "10")
+        val stkItem = com.example.data.stalker.StalkerMediaItem("stk_1", portal.id, com.example.data.stalker.StalkerMediaType.ITV, com.example.data.stalker.StalkerItemKind.CHANNEL, "Cine Live", "ffmpeg http://mag/1.ts", categoryId = "10")
+        db.saveCachedFavoriteCategoryStalkerItems(stkFavId, portal, listOf(stkItem), overwriteExisting = false)
+
+        // Rename & change image on item inside cached favorite category
+        assertTrue(db.renameCachedFavoriteCategoryItem(m3uFavId, ch1.id, "Channel One HD"))
+        assertTrue(db.updateCachedFavoriteCategoryItemLogo(m3uFavId, ch1.id, "https://cdn.example.com/new.png"))
+        val updated = db.getCachedFavoriteCategoryM3uChannels(m3uFavId).first { it.id == ch1.id }
+        assertEquals("Channel One HD", updated.name)
+        assertEquals("https://cdn.example.com/new.png", updated.logoUrl)
+
+        // Move ch1 from M3U fav category to Stalker fav category -> appears once in Stalker category & gone from M3U
+        assertTrue(db.moveCachedFavoriteCategoryItem(m3uFavId, stkFavId, ch1.id))
+        assertEquals(1, db.getCachedFavoriteCategoryM3uChannels(m3uFavId).size)
+        val stkListAfterMove = db.getCachedFavoriteCategoryStalkerItems(stkFavId)
+        assertEquals(2, stkListAfterMove.size)
+        assertTrue(stkListAfterMove.any { it.name == "Channel One HD" && it.isFavorite })
+
+        // Remove ch2 and verify overwriteExisting=false does not resurrect emptied category
+        db.removeCachedFavoriteCategoryItem(m3uFavId, ch2.id)
+        assertTrue(db.isFavoriteCategoryMaterialized(m3uFavId))
+        db.saveCachedFavoriteCategoryM3uItems(m3uFavId, listOf(ch2), overwriteExisting = false)
+        assertEquals(0, db.getCachedFavoriteCategoryM3uChannels(m3uFavId).size)
+    }
+
+    @Test
+    fun `TvImageLoader disables storage cache for non-favorites and StalkerController paces artwork by 7 initial rows plus 1 per scroll row`() {
+        assertEquals(coil.request.CachePolicy.DISABLED, com.example.data.image.TvImageLoader.buildDiskCachePolicy(persistInStorage = false))
+        assertEquals(coil.request.CachePolicy.ENABLED, com.example.data.image.TvImageLoader.buildDiskCachePolicy(persistInStorage = true))
+
+        // Initial load always targets 7 rows (indices 0..6) regardless of 4-col TV or 2-col Mobile
+        val initialFrontierRow = com.example.ui.stalker.StalkerController.computeTargetFrontierRow(
+            lastVisiblePos = 0,
+            columns = 4,
+            isInitial = true
+        )
+        assertEquals(6, initialFrontierRow)
+
+        // On TV (4 cols, 3 rows visible -> lastVisibleRow = 2), scrolling down 1 row advances target by 1 row (6 -> 7 -> 8)
+        val atStartRow2 = com.example.ui.stalker.StalkerController.computeTargetFrontierRow(
+            lastVisiblePos = 11, // row 2 (items 8..11)
+            columns = 4,
+            isInitial = false
+        )
+        assertEquals(6, atStartRow2)
+
+        val afterScroll1Row = com.example.ui.stalker.StalkerController.computeTargetFrontierRow(
+            lastVisiblePos = 15, // row 3 (items 12..15)
+            columns = 4,
+            isInitial = false
+        )
+        assertEquals(7, afterScroll1Row)
+
+        val afterScroll2Rows = com.example.ui.stalker.StalkerController.computeTargetFrontierRow(
+            lastVisiblePos = 19, // row 4 (items 16..19)
+            columns = 4,
+            isInitial = false
+        )
+        assertEquals(8, afterScroll2Rows)
+    }
+
+    @Test
+    fun `stalker authentic STB versions fallback and avoidStaleUrl fresh token session work end to end`() {
+        val requests = java.util.Collections.synchronizedList(mutableListOf<Pair<String, Map<String, String>>>())
+        var handshakeCalls = 0
+        var createLinkCalls = 0
+        val lock = Any()
+
+        val server = java.net.ServerSocket(0)
+        val port = server.localPort
+        val serverThread = Thread {
+            try {
+                while (!server.isClosed) {
+                    val socket = server.accept()
+                    Thread {
+                        socket.use { s ->
+                            val reader = s.getInputStream().bufferedReader()
+                            val requestLine = reader.readLine() ?: return@use
+                            val headers = HashMap<String, String>()
+                            while (true) {
+                                val line = reader.readLine() ?: break
+                                if (line.isEmpty()) break
+                                val colon = line.indexOf(':')
+                                if (colon > 0) {
+                                    headers[line.substring(0, colon).trim().lowercase()] =
+                                        line.substring(colon + 1).trim()
+                                }
+                            }
+                            requests += requestLine to headers
+
+                            var cookieHeader = ""
+                            val ua = headers["user-agent"].orEmpty()
+                            val body = when {
+                                requestLine.contains("action=handshake") -> {
+                                    val callNo = synchronized(lock) { ++handshakeCalls }
+                                    if (ua.contains("MAG424")) {
+                                        """{"js":{"error":"Device not supported"}}"""
+                                    } else {
+                                        cookieHeader = "Set-Cookie: PHPSESSID=sess_mag322; Path=/\r\n"
+                                        """{"js":{"token":"TOK_$callNo"}}"""
+                                    }
+                                }
+                                requestLine.contains("action=get_profile") -> {
+                                    """{"js":{"id":"99","mac":"00:1A:79:11:22:33"}}"""
+                                }
+                                requestLine.contains("action=create_link") -> {
+                                    val linkNo = synchronized(lock) { ++createLinkCalls }
+                                    val tok = if (linkNo <= 2) "stale_tok" else "fresh_tok_2"
+                                    """{"js":{"cmd":"ffrt http://stream.example.tv/live/10.ts?play_token=$tok"}}"""
+                                }
+                                else -> """{"js":false}"""
+                            }
+
+                            val respBytes = body.toByteArray(Charsets.UTF_8)
+                            val out = s.getOutputStream()
+                            val headerText = "HTTP/1.1 200 OK\r\n" +
+                                "Content-Type: application/json\r\n" +
+                                cookieHeader +
+                                "Content-Length: ${respBytes.size}\r\n" +
+                                "Connection: close\r\n\r\n"
+                            out.write(headerText.toByteArray(Charsets.US_ASCII))
+                            out.write(respBytes)
+                            out.flush()
+                        }
+                    }.start()
+                }
+            } catch (_: Exception) {}
+        }
+        serverThread.isDaemon = true
+        serverThread.start()
+
+        try {
+            val portal = com.example.data.stalker.StalkerPortal(
+                id = "stk_stb_ver",
+                name = "MagAuth",
+                portalUrl = "http://127.0.0.1:$port/c/",
+                endpointUrl = "http://127.0.0.1:$port/stalker_portal/server/load.php",
+                macAddress = "00:1A:79:11:22:33",
+                serialNumber = "062014N022421",
+                deviceId = "EEA8B99A28545E6A21EEBFEDE500D6C1A971D155B0C677245AFEB845ADFE9BD0",
+                lastToken = null
+            )
+
+            // 1. Default MAG424 headers match authentic MAG424 stbapp v7 build
+            val defaultHeaders = com.example.data.stalker.StalkerPortalClient.buildStreamPlaybackHeaders(
+                portal,
+                "http://cdn.other.tv/live/1.ts"
+            )
+            assertTrue(defaultHeaders["User-Agent"]?.contains("MAG424 stbapp ver: 7 rev: 572") == true)
+            assertEquals("Model: MAG424; Link: WiFi", defaultHeaders["X-User-Agent"])
+
+            val client = com.example.data.stalker.StalkerPortalClient()
+            val hs = client.connectAndHandshake(portal)
+            assertEquals("MAG322", hs.stbModel)
+            assertEquals("TOK_2", hs.token)
+
+            val (profileLine, profileHeaders) = requests.first { it.first.contains("action=get_profile") }
+            assertTrue(profileLine.contains("stb_type=MAG322"))
+            assertTrue(profileLine.contains("image_version=218"))
+            assertTrue(profileLine.contains("hw_version=1.16-BD-00"))
+            assertEquals("Model: MAG322; Link: WiFi", profileHeaders["x-user-agent"])
+
+            // 2. First create_link uses forced_storage=undefined and returns stale URL
+            val updatedPortal = portal.copy(lastToken = hs.token, stbModel = hs.stbModel)
+            val ch = com.example.data.stalker.StalkerMediaItem(
+                id = "10",
+                portalId = portal.id,
+                mediaType = com.example.data.stalker.StalkerMediaType.ITV,
+                kind = com.example.data.stalker.StalkerItemKind.CHANNEL,
+                name = "Test Channel",
+                cmd = "ffrt http://localhost/ch/10"
+            )
+            val (p1, firstUrl) = client.resolvePlaybackUrl(updatedPortal, ch)
+            assertEquals("http://stream.example.tv/live/10.ts?play_token=stale_tok", firstUrl)
+            val firstCreateLine = requests.first { it.first.contains("action=create_link") }.first
+            assertTrue(firstCreateLine.contains("forced_storage=undefined"))
+
+            // 3. Re-resolving with avoidStaleUrl=firstUrl re-handshakes and returns fresh token URL
+            val (p2, refreshedUrl) = client.resolvePlaybackUrl(
+                portal = p1,
+                item = ch,
+                avoidStaleUrl = firstUrl
+            )
+            assertEquals("http://stream.example.tv/live/10.ts?play_token=fresh_tok_2", refreshedUrl)
+            assertEquals("TOK_3", p2.lastToken)
+            assertEquals(3, handshakeCalls)
+        } finally {
+            server.close()
+        }
+    }
 }
+
 
 

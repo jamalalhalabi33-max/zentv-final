@@ -15,7 +15,8 @@ import com.example.ui.util.FocusUtils
 
 class ChannelAdapter(
     private val onChannelClick: (Channel) -> Unit,
-    private val onChannelToggleFavorite: (Channel, Int) -> Unit
+    private val onChannelToggleFavorite: (Channel, Int) -> Unit,
+    private val persistLogosInStorage: Boolean = false
 ) : ListAdapter<Channel, ChannelAdapter.ChannelViewHolder>(PagedChannelAdapter.CHANNEL_DIFF) {
 
     fun updateFavorite(position: Int, isFav: Boolean) {
@@ -60,6 +61,7 @@ class ChannelAdapter(
         private val ivFavStar: ImageView = itemView.findViewById(R.id.iv_fav_star)
 
         private var boundChannel: Channel? = null
+        private var lastBoundFavorite: Boolean? = null
 
         init {
             FocusUtils.applyFocusHighlight(cardRoot, scale = 1.0f, elevationDp = 0f)
@@ -116,10 +118,12 @@ class ChannelAdapter(
             tvName.text = channel.name
 
             bindFavoriteState(channel.isFavorite)
-            TvImageLoader.get(itemView.context).load(ivLogo, channel.logoUrl)
+            TvImageLoader.get(itemView.context).load(ivLogo, channel.logoUrl, persistInStorage = persistLogosInStorage)
         }
 
         fun bindFavoriteState(isFavorite: Boolean) {
+            if (lastBoundFavorite == isFavorite) return
+            lastBoundFavorite = isFavorite
             if (isFavorite) {
                 cardRoot.setBackgroundResource(R.drawable.bg_card_channel_fav)
                 ivFavStar.setImageResource(R.drawable.ic_star_filled)

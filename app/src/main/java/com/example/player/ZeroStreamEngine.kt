@@ -217,17 +217,28 @@ class ZeroStreamEngine(
         override fun loadForRequest(url: HttpUrl): List<Cookie> {
             val h = url.host.lowercase()
             val merged = LinkedHashMap<String, Cookie>()
+            if (h == portalHostLower ||
+                (portalHostLower != null && com.example.data.stalker.StalkerPortalClient.sameRootDomain(h, portalHostLower))
+            ) {
+                portalHostLower?.let { pHost ->
+                    com.example.data.stalker.StalkerPortalClient.getSessionCookiesForHost(pHost).forEach { (k, v) ->
+                        runCatching {
+                            Cookie.Builder().name(k).value(v).domain(h).path("/").build()
+                        }.getOrNull()?.let { merged[k] = it }
+                    }
+                }
+                if (h != portalHostLower) {
+                    com.example.data.stalker.StalkerPortalClient.getSessionCookiesForHost(h).forEach { (k, v) ->
+                        runCatching {
+                            Cookie.Builder().name(k).value(v).domain(h).path("/").build()
+                        }.getOrNull()?.let { merged[k] = it }
+                    }
+                }
+            }
             seededPairs[h]?.forEach { (k, v) ->
                 runCatching {
                     Cookie.Builder().name(k).value(v).domain(h).path("/").build()
                 }.getOrNull()?.let { merged[k] = it }
-            }
-            if (h == portalHostLower) {
-                com.example.data.stalker.StalkerPortalClient.getSessionCookiesForHost(h).forEach { (k, v) ->
-                    runCatching {
-                        Cookie.Builder().name(k).value(v).domain(h).path("/").build()
-                    }.getOrNull()?.let { merged[k] = it }
-                }
             }
             dynamicCookies[h]?.forEach { c ->
                 merged[c.name] = c
@@ -271,7 +282,7 @@ class ZeroStreamEngine(
             liveSharedBaseClient.newBuilder()
                 .cookieJar(cookieJar)
                 .connectTimeout(8000, TimeUnit.MILLISECONDS)
-                .readTimeout(15000, TimeUnit.MILLISECONDS)
+                .readTimeout(12000, TimeUnit.MILLISECONDS)
                 .writeTimeout(8000, TimeUnit.MILLISECONDS)
                 .addNetworkInterceptor { chain ->
                     val orig = chain.request()
@@ -280,9 +291,11 @@ class ZeroStreamEngine(
                     FastDns.prewarm(orig.url.host)
 
                     val streamHostLower = currentStreamUri?.host?.lowercase()
-                    val isSameAsOrigin = (streamHostLower != null && hostLower == streamHostLower) ||
-                        (normalizedPortalHost != null && hostLower == normalizedPortalHost)
-                    val req = if (!isSameAsOrigin && !cookieJar.hasCookiesForHost(hostLower)) {
+                    val isPortalOrEdge = (streamHostLower != null && (hostLower == streamHostLower ||
+                        com.example.data.stalker.StalkerPortalClient.sameRootDomain(hostLower, streamHostLower))) ||
+                        (normalizedPortalHost != null && (hostLower == normalizedPortalHost ||
+                            com.example.data.stalker.StalkerPortalClient.sameRootDomain(hostLower, normalizedPortalHost)))
+                    val req = if (!isPortalOrEdge && !cookieJar.hasCookiesForHost(hostLower)) {
                         // Strip portal-origin Cookie/Authorization/Referer after cross-host 302 CDN redirects
                         val stripped = orig.newBuilder()
                             .removeHeader("Authorization")
@@ -313,7 +326,47 @@ class ZeroStreamEngine(
         httpDataSourceFactory = httpFactory
 
         val baseUpstreamFactory: DataSource.Factory = DefaultDataSource.Factory(context, httpFactory)
-        val upstreamDataSourceFactory: DataSource.Factory = if (isVodContent) {
+        val liveSourceRefreshBlocking: (() -> Pair<Uri, Map<String, String>>?)? =
+            if (!isVodContent && onRefreshLiveSource != null) {
+                {
+                    if (engineReleased) {
+                        null
+                    } else {
+                        runCatching {
+                            kotlinx.coroutines.runBlocking {
+                                kotlinx.coroutines.withTimeoutOrNull(8000L) {
+                                    onRefreshLiveSource?.invoke()
+                                }
+                            }
+                        }.getOrNull()?.also { (freshUri, freshHeaders) ->
+                            val clean = sanitizeHeaders(freshHeaders)
+                            if (clean.isNotEmpty()) {
+                                sanitizedHeaders = clean
+                                (clean["User-Agent"] ?: clean["user-agent"])?.let { ua ->
+                                    httpDataSourceFactory?.setUserAgent(ua)
+                                }
+                                httpDataSourceFactory?.setDefaultRequestProperties(clean)
+                                val targetHost = normalizedPortalHost ?: freshUri.host?.lowercase()
+                                val hdrCookie = clean["Cookie"] ?: clean["cookie"]
+                                sessionCookieStore?.seedCookiesForHost(
+                                    targetHost,
+                                    hdrCookie,
+                                    com.example.data.stalker.StalkerPortalClient.getSessionCookiesForHost(targetHost)
+                                )
+                            }
+                            currentStreamUri = freshUri
+                        }
+                    }
+                }
+            } else {
+                null
+            }
+        val progressiveUpstreamFactory: DataSource.Factory = if (isVodContent) {
+            baseUpstreamFactory
+        } else {
+            ContinuousLiveDataSource.Factory(baseUpstreamFactory, liveSourceRefreshBlocking)
+        }
+        val hlsUpstreamFactory: DataSource.Factory = if (isVodContent) {
             baseUpstreamFactory
         } else {
             LiveBufferedDataSource.Factory(baseUpstreamFactory)
@@ -330,7 +383,7 @@ class ZeroStreamEngine(
             .setFragmentedMp4ExtractorFlags(FragmentedMp4Extractor.FLAG_WORKAROUND_IGNORE_EDIT_LISTS)
 
         val liveLoadErrorPolicy = if (isVodContent) null else LiveLoadErrorHandlingPolicy()
-        val factory = DefaultMediaSourceFactory(upstreamDataSourceFactory, extractorsFactory)
+        val factory = DefaultMediaSourceFactory(progressiveUpstreamFactory, extractorsFactory)
         if (isVodContent) {
             val capturingSubFactory = CapturingSubtitleParserFactory(
                 delegate = DefaultSubtitleParserFactory(),
@@ -348,7 +401,7 @@ class ZeroStreamEngine(
 
             // Must probe first TS segment (allowChunklessPreparation = false) so muxed MP2/AC3/E-AC3
             // audio tracks omitted from HLS master/variant manifests are never silently dropped.
-            hlsMediaSourceFactory = HlsMediaSource.Factory(upstreamDataSourceFactory)
+            hlsMediaSourceFactory = HlsMediaSource.Factory(hlsUpstreamFactory)
                 .setAllowChunklessPreparation(false)
                 .setExtractorFactory(
                     DefaultHlsExtractorFactory(tsFlags, true)
@@ -1102,6 +1155,9 @@ class ZeroStreamEngine(
                         val clean = sanitizeHeaders(freshHeaders)
                         if (clean.isNotEmpty()) {
                             sanitizedHeaders = clean
+                            (clean["User-Agent"] ?: clean["user-agent"])?.let { ua ->
+                                httpDataSourceFactory?.setUserAgent(ua)
+                            }
                             httpDataSourceFactory?.setDefaultRequestProperties(clean)
                             val targetHost = portalHost?.trim()?.lowercase() ?: freshUri.host?.lowercase()
                             val hdrCookie = clean["Cookie"] ?: clean["cookie"]
@@ -1197,13 +1253,13 @@ class ZeroStreamEngine(
                 if ((playStalledMs >= DEAD_BUFFERING_STALL_MS && bufStalledMs >= DEAD_BUFFERING_STALL_MS) ||
                     playStalledMs >= MAX_BUFFERING_STALL_MS
                 ) {
-                    triggerZeroMsRefresh(forceImmediate = false)
+                    triggerZeroMsRefresh(forceImmediate = false, resolveFreshUrl = true)
                 }
             }
             Player.STATE_READY -> {
                 // AudioTrack / decoder clock freeze while reporting STATE_READY
                 if (playStalledMs >= READY_FREEZE_STALL_MS) {
-                    triggerZeroMsRefresh(forceImmediate = false)
+                    triggerZeroMsRefresh(forceImmediate = false, resolveFreshUrl = true)
                 }
             }
             else -> {}
@@ -1384,7 +1440,7 @@ class ZeroStreamEngine(
                 .retryOnConnectionFailure(true)
                 .followRedirects(true)
                 .followSslRedirects(true)
-                .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
+                .protocols(listOf(Protocol.HTTP_1_1))
                 .build()
         }
 

@@ -108,6 +108,7 @@ class PlayerActivity : AppCompatActivity() {
     private var activeMatchServerIdx: Int = 0
     private var matchResolveJob: Job? = null
     private var activeStalkerContext: StalkerPlaybackContext? = null
+    private var activeStalkerSessionSeq: Long? = null
     private var stalkerKeepAliveJob: Job? = null
     private var stalkerStoppedNotified = false
     private val stalkerPortalClient by lazy { StalkerPortalClient() }
@@ -217,6 +218,13 @@ class PlayerActivity : AppCompatActivity() {
         activeStalkerContext = StalkerPlaybackContext.fromJsonString(
             targetIntent?.getStringExtra(EXTRA_STALKER_CONTEXT)
         )
+        activeStalkerSessionSeq = activeStalkerContext?.let { ctx ->
+            if (!isVodPlayback && !isMatchPlayback) {
+                StalkerPortalClient.markPlaybackSessionActive(ctx.portalId)
+            } else {
+                null
+            }
+        }
 
         if (isMatchPlayback) {
             val watchUrl = targetIntent?.getStringExtra(EXTRA_MATCH_WATCH_URL)?.trim().orEmpty()
@@ -740,11 +748,14 @@ class PlayerActivity : AppCompatActivity() {
                         withContext(Dispatchers.IO) {
                             val db = ZenDatabaseHelper.getInstance(applicationContext)
                             val latestPortal = db.getStalkerPortalById(currentCtx.portalId) ?: currentCtx.toPortal()
+                            val previousUrlStr = activeStreamUri?.toString()
                             val (updatedPortal, freshUrl) = stalkerPortalClient.resolvePlaybackUrl(
-                                latestPortal,
-                                currentCtx.toMediaItem()
+                                portal = latestPortal,
+                                item = currentCtx.toMediaItem(),
+                                forceSessionRefresh = false,
+                                avoidStaleUrl = previousUrlStr
                             ) { hs ->
-                                db.updateStalkerPortalSession(latestPortal.id, hs.endpointUrl, hs.token)
+                                db.updateStalkerPortalSession(latestPortal.id, hs.endpointUrl, hs.token, hs.stbModel)
                             }
                             if (!freshUrl.isNullOrBlank() && StalkerPortalClient.isValidPlayableUrl(freshUrl)) {
                                 val finalUrl = PlayerUiSettingsManager(applicationContext)
@@ -753,7 +764,8 @@ class PlayerActivity : AppCompatActivity() {
                                 activeStalkerContext = currentCtx.copy(
                                     endpointUrl = updatedPortal.endpointUrl,
                                     lastToken = updatedPortal.lastToken,
-                                    watchdogTimeoutSec = StalkerPortalClient.getWatchdogTimeoutSec(updatedPortal.id)
+                                    watchdogTimeoutSec = StalkerPortalClient.getWatchdogTimeoutSec(updatedPortal.id),
+                                    stbModel = updatedPortal.stbModel
                                 )
                                 val parsedUri = Uri.parse(finalUrl)
                                 activeStreamUri = parsedUri
@@ -934,12 +946,13 @@ class PlayerActivity : AppCompatActivity() {
                 item = ctx.toMediaItem(),
                 curPlayType = 1
             ) { hs ->
-                db.updateStalkerPortalSession(currentPortal.id, hs.endpointUrl, hs.token)
+                db.updateStalkerPortalSession(currentPortal.id, hs.endpointUrl, hs.token, hs.stbModel)
             }
             activeStalkerContext = ctx.copy(
                 endpointUrl = currentPortal.endpointUrl,
                 lastToken = currentPortal.lastToken,
-                watchdogTimeoutSec = StalkerPortalClient.getWatchdogTimeoutSec(currentPortal.id)
+                watchdogTimeoutSec = StalkerPortalClient.getWatchdogTimeoutSec(currentPortal.id),
+                stbModel = currentPortal.stbModel
             )
 
             while (isActive) {
@@ -954,12 +967,13 @@ class PlayerActivity : AppCompatActivity() {
                         curPlayType = 1,
                         init = 0
                     ) { hs ->
-                        db.updateStalkerPortalSession(currentPortal.id, hs.endpointUrl, hs.token)
+                        db.updateStalkerPortalSession(currentPortal.id, hs.endpointUrl, hs.token, hs.stbModel)
                     }
                     activeStalkerContext = (activeStalkerContext ?: ctx).copy(
                         endpointUrl = currentPortal.endpointUrl,
                         lastToken = currentPortal.lastToken,
-                        watchdogTimeoutSec = StalkerPortalClient.getWatchdogTimeoutSec(currentPortal.id)
+                        watchdogTimeoutSec = StalkerPortalClient.getWatchdogTimeoutSec(currentPortal.id),
+                        stbModel = currentPortal.stbModel
                     )
                 } catch (ce: CancellationException) {
                     throw ce
@@ -975,8 +989,9 @@ class PlayerActivity : AppCompatActivity() {
         if (isVodPlayback || isMatchPlayback || stalkerStoppedNotified) return
         stalkerStoppedNotified = true
         val portalSnapshot = ctx.toPortal()
+        val seqSnapshot = activeStalkerSessionSeq
         Thread({
-            runCatching { stalkerPortalClient.notifyPlaybackStopped(portalSnapshot) }
+            runCatching { stalkerPortalClient.notifyPlaybackStopped(portalSnapshot, seqSnapshot) }
         }, "stalker-stop-notify").apply { isDaemon = true }.start()
     }
 

@@ -1515,13 +1515,37 @@ class MainActivity : FragmentActivity() {
             onChannelToggleFavorite = { channel, pos -> toggleChannelFavoritePaged(channel, pos) }
         )
         cachedCategoryAdapter = ChannelAdapter(
+            persistLogosInStorage = true,
             onChannelClick = { channel ->
-                lastPlayedInFavorites = false
-                lastPlayedChannelId = channel.id
-                lastPlayedChannelOrder = channel.sortOrder
-                playChannel(channel)
+                if (channel.id.startsWith(ZenDatabaseHelper.ENC_STK_ROW_PREFIX)) {
+                    lifecycleScope.launch {
+                        val resolved = withContext(Dispatchers.IO) {
+                            db.getCachedFavoriteCategoryStalkerItemByRowId(channel.id)
+                        }
+                        if (resolved != null) {
+                            val (portalId, stkItem) = resolved
+                            stalkerController.playCachedRowFromExternal(
+                                portalId = portalId,
+                                item = stkItem,
+                                fromFavorites = returnToFavoritesOnBack
+                            )
+                        }
+                    }
+                } else {
+                    lastPlayedInFavorites = returnToFavoritesOnBack
+                    lastPlayedChannelId = channel.id
+                    lastPlayedChannelOrder = channel.sortOrder
+                    playChannel(channel)
+                }
             },
-            onChannelToggleFavorite = { channel, pos -> toggleChannelFavoritePaged(channel, pos) }
+            onChannelToggleFavorite = { channel, pos ->
+                val favCat = showingCachedFavoriteCategory
+                if (favCat != null) {
+                    showCachedFavoriteCategoryChannelOptionsMenu(favCat, channel, pos)
+                } else {
+                    toggleChannelFavoritePaged(channel, pos)
+                }
+            }
         )
         rvChannels.adapter = channelAdapter
 
@@ -3322,7 +3346,12 @@ class MainActivity : FragmentActivity() {
         }
     }
 
-    private fun displayCachedM3uFavoriteCategory(favCat: FavoriteCategory, focusGrid: Boolean) {
+    private fun displayCachedM3uFavoriteCategory(
+        favCat: FavoriteCategory,
+        focusGrid: Boolean,
+        restorePosition: Int = RecyclerView.NO_POSITION,
+        restoreChannelId: String? = null
+    ) {
         pagingJob?.cancel()
         countJob?.cancel()
         val query = currentSearchQuery.ifBlank { null }
@@ -3346,9 +3375,21 @@ class MainActivity : FragmentActivity() {
                 layoutPlaylistEmpty.visibility = View.GONE
                 rvChannels.visibility = View.VISIBLE
                 cachedCategoryAdapter.submitList(channels) {
-                    if (focusGrid && !isFinishing && !isDestroyed && rvChannels.isAttachedToWindow) {
-                        rvChannels.scrollToPosition(0)
-                        rvChannels.requestFocus()
+                    if (!isFinishing && !isDestroyed && rvChannels.isAttachedToWindow) {
+                        val targetPos = when {
+                            restoreChannelId != null -> channels.indexOfFirst { it.id == restoreChannelId }
+                                .takeIf { it >= 0 }
+                                ?: restorePosition.takeIf { it >= 0 }?.coerceAtMost(channels.lastIndex)
+                                ?: RecyclerView.NO_POSITION
+                            restorePosition >= 0 -> restorePosition.coerceAtMost(channels.lastIndex)
+                            else -> RecyclerView.NO_POSITION
+                        }
+                        if (targetPos in channels.indices) {
+                            scrollToPositionAndFocus(rvChannels, targetPos)
+                        } else if (focusGrid) {
+                            rvChannels.scrollToPosition(0)
+                            rvChannels.requestFocus()
+                        }
                     }
                 }
             }
@@ -3360,10 +3401,14 @@ class MainActivity : FragmentActivity() {
         fromFavoritesTab: Boolean = true
     ) {
         lifecycleScope.launch {
-            val (playlist, hasCached) = withContext(Dispatchers.IO) {
-                db.getPlaylistById(favCat.playlistId) to db.hasCachedFavoriteCategoryItems(favCat.id)
+            val (playlist, hasCached, isMaterialized) = withContext(Dispatchers.IO) {
+                Triple(
+                    db.getPlaylistById(favCat.playlistId),
+                    db.hasCachedFavoriteCategoryItems(favCat.id),
+                    db.isFavoriteCategoryMaterialized(favCat.id)
+                )
             }
-            if (playlist == null && !hasCached) {
+            if (playlist == null && !hasCached && !isMaterialized) {
                 val removedLogos = withContext(Dispatchers.IO) { db.removeFavoriteCategory(favCat.id) }
                 withContext(Dispatchers.IO) {
                     val loader = TvImageLoader.get(this@MainActivity)
@@ -3408,7 +3453,7 @@ class MainActivity : FragmentActivity() {
             rvChannels.visibility = View.VISIBLE
             layoutPlaylistEmpty.visibility = View.GONE
 
-            if (!hasCached) {
+            if (!isMaterialized) {
                 withContext(Dispatchers.IO) {
                     val channels = db.playlistCache.getChannelsWithLogos(
                         playlistId = favCat.playlistId,
@@ -3416,7 +3461,7 @@ class MainActivity : FragmentActivity() {
                         limit = 2000
                     )
                     if (channels.isNotEmpty()) {
-                        db.saveCachedFavoriteCategoryM3uItems(favCat.id, channels)
+                        db.saveCachedFavoriteCategoryM3uItems(favCat.id, channels, overwriteExisting = false)
                     }
                 }
             }
@@ -3500,6 +3545,120 @@ class MainActivity : FragmentActivity() {
                 toggleFavoriteInFavoritesTab(channel, position)
             }
         )
+    }
+
+    private fun showCachedFavoriteCategoryChannelOptionsMenu(
+        favCat: FavoriteCategory,
+        channel: Channel,
+        position: Int
+    ) {
+        lifecycleScope.launch {
+            val destinations = withContext(Dispatchers.IO) {
+                db.getFavoriteCategoryDestinations(favCat.id, getString(R.string.category_all))
+            }
+            if (isFinishing || isDestroyed) return@launch
+            val subtitle = favCat.effectiveName(getString(R.string.category_all))
+            com.example.ui.FavoriteMenuDialogs.showOptionsMenu(
+                activity = this@MainActivity,
+                title = channel.name,
+                subtitle = subtitle,
+                isCategory = false,
+                onChangeImage = {
+                    com.example.ui.FavoriteMenuDialogs.showChangeImageDialog(
+                        activity = this@MainActivity,
+                        channelName = channel.name,
+                        currentLogoUrl = channel.logoUrl
+                    ) { newUrl ->
+                        val oldUrl = channel.logoUrl
+                        lifecycleScope.launch {
+                            withContext(Dispatchers.IO) {
+                                db.updateCachedFavoriteCategoryItemLogo(favCat.id, channel.id, newUrl)
+                                val loader = TvImageLoader.get(this@MainActivity)
+                                if (!oldUrl.isNullOrBlank() && oldUrl != newUrl && !db.isLogoUrlStillReferencedInFavorites(oldUrl)) {
+                                    loader.evictLogo(oldUrl, deletePermanent = true, context = this@MainActivity)
+                                }
+                                loader.evictLogo(newUrl, deletePermanent = false, context = this@MainActivity)
+                                val headers = if (channel.id.startsWith(ZenDatabaseHelper.ENC_STK_ROW_PREFIX)) {
+                                    val resolved = db.getCachedFavoriteCategoryStalkerItemByRowId(channel.id)
+                                    val portal = resolved?.first?.let { db.getStalkerPortalById(it) }
+                                    if (portal != null) StalkerPortalClient.buildImageHeaders(portal) else emptyMap()
+                                } else {
+                                    emptyMap()
+                                }
+                                loader.cacheFavoriteLogoPermanently(this@MainActivity, newUrl, headers)
+                            }
+                            favoritesDirty = true
+                            displayCachedM3uFavoriteCategory(
+                                favCat = favCat,
+                                focusGrid = true,
+                                restorePosition = position,
+                                restoreChannelId = channel.id
+                            )
+                        }
+                    }
+                },
+                onRename = {
+                    com.example.ui.FavoriteMenuDialogs.showRenameDialog(
+                        activity = this@MainActivity,
+                        dialogTitle = getString(R.string.fav_opt_rename_channel),
+                        inputLabel = "Channel Name",
+                        currentName = channel.name
+                    ) { newName ->
+                        lifecycleScope.launch {
+                            withContext(Dispatchers.IO) {
+                                db.renameCachedFavoriteCategoryItem(favCat.id, channel.id, newName)
+                            }
+                            favoritesDirty = true
+                            displayCachedM3uFavoriteCategory(
+                                favCat = favCat,
+                                focusGrid = true,
+                                restorePosition = position,
+                                restoreChannelId = channel.id
+                            )
+                        }
+                    }
+                },
+                onMove = if (destinations.isEmpty()) null else {
+                    {
+                        com.example.ui.FavoriteMenuDialogs.showMoveToCategoryDialog(
+                            activity = this@MainActivity,
+                            channelName = channel.name,
+                            destinations = destinations
+                        ) { target ->
+                            lifecycleScope.launch {
+                                withContext(Dispatchers.IO) {
+                                    db.moveCachedFavoriteCategoryItem(favCat.id, target.favCategoryId, channel.id)
+                                }
+                                favoritesDirty = true
+                                displayCachedM3uFavoriteCategory(
+                                    favCat = favCat,
+                                    focusGrid = true,
+                                    restorePosition = position
+                                )
+                            }
+                        }
+                    }
+                },
+                removeLabelRes = R.string.fav_opt_remove_from_category,
+                onRemove = {
+                    lifecycleScope.launch {
+                        withContext(Dispatchers.IO) {
+                            val oldLogo = db.removeCachedFavoriteCategoryItem(favCat.id, channel.id)
+                            if (!oldLogo.isNullOrBlank() && !db.isLogoUrlStillReferencedInFavorites(oldLogo)) {
+                                TvImageLoader.get(this@MainActivity)
+                                    .evictLogo(oldLogo, deletePermanent = true, context = this@MainActivity)
+                            }
+                        }
+                        favoritesDirty = true
+                        displayCachedM3uFavoriteCategory(
+                            favCat = favCat,
+                            focusGrid = true,
+                            restorePosition = position
+                        )
+                    }
+                }
+            )
+        }
     }
 
     private fun updateFavoriteChannelImage(channel: Channel, position: Int, newLogoUrl: String) {
@@ -3871,7 +4030,7 @@ class MainActivity : FragmentActivity() {
                     is BeinChannelTarget.StalkerChannelTarget -> {
                         val (updatedPortal, streamUrl) = withContext(Dispatchers.IO) {
                             StalkerPortalClient().resolvePlaybackUrl(target.portal, target.item) { hs ->
-                                db.updateStalkerPortalSession(target.portal.id, hs.endpointUrl, hs.token)
+                                db.updateStalkerPortalSession(target.portal.id, hs.endpointUrl, hs.token, hs.stbModel)
                             }
                         }
                         progressLoading.visibility = View.GONE

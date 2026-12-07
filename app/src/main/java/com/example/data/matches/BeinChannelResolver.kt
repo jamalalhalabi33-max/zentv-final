@@ -145,7 +145,7 @@ object BeinChannelResolver {
                 categoryId = fav.categoryId.ifBlank { "*" },
                 page = 1,
                 onSessionUpdated = { hs ->
-                    db.updateStalkerPortalSession(portal.id, hs.endpointUrl, hs.token)
+                    db.updateStalkerPortalSession(portal.id, hs.endpointUrl, hs.token, hs.stbModel)
                 }
             )
             val origin = StalkerPortalClient.extractPortalOrigin(
