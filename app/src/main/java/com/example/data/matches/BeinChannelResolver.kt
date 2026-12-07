@@ -77,7 +77,9 @@ object BeinChannelResolver {
                 )
             )
         }
-        return options
+        return options.sortedWith { a, b ->
+            com.example.data.model.FavoriteCategorySort.compareTitles(a.displayTitle, b.displayTitle)
+        }
     }
 
     suspend fun resolveChannelForMatch(

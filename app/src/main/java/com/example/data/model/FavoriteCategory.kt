@@ -8,7 +8,8 @@ data class FavoriteCategory(
     val isAllChannels: Boolean,
     val channelCount: Int,
     val createdAt: Long,
-    val displayName: String? = null
+    val displayName: String? = null,
+    val colorKey: String? = null
 ) {
     fun effectiveName(allLabel: String): String {
         val custom = displayName?.trim()

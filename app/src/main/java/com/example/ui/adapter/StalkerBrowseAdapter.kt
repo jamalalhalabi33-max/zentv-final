@@ -16,6 +16,7 @@ import com.example.data.stalker.StalkerItemKind
 import com.example.data.stalker.StalkerMediaItem
 import com.example.data.stalker.StalkerMediaType
 import com.example.data.stalker.StalkerPortal
+import com.example.ui.util.ArabicTypography
 import com.example.ui.util.FocusUtils
 
 sealed class StalkerListItem {
@@ -371,7 +372,7 @@ class StalkerBrowseAdapter(
 
         fun bind(portal: StalkerPortal) {
             boundPortal = portal
-            tvName.text = portal.name
+            ArabicTypography.setText(tvName, portal.name, bold = true)
         }
     }
 
@@ -445,9 +446,7 @@ class StalkerBrowseAdapter(
 
         fun bind(cat: StalkerCategory) {
             boundCategory = cat
-            if (tvName.text.toString() != cat.title) {
-                tvName.text = cat.title
-            }
+            ArabicTypography.setText(tvName, cat.title, bold = true)
             if (tvSubtitle.visibility != View.GONE) {
                 tvSubtitle.visibility = View.GONE
             }
@@ -543,9 +542,7 @@ class StalkerBrowseAdapter(
 
         fun bind(item: StalkerMediaItem) {
             boundItem = item
-            if (tvName.text.toString() != item.name) {
-                tvName.text = item.name
-            }
+            ArabicTypography.setText(tvName, item.name, bold = true)
             bindFavorite(item, animate = false)
         }
 
@@ -612,9 +609,7 @@ class StalkerBrowseAdapter(
 
         fun bind(item: StalkerMediaItem) {
             boundItem = item
-            if (tvName.text.toString() != item.name) {
-                tvName.text = item.name
-            }
+            ArabicTypography.setText(tvName, item.name, bold = true)
             TvImageLoader.get(itemView.context).loadPoster(
                 ivLogo,
                 item.logoUrl,
@@ -696,9 +691,7 @@ class StalkerBrowseAdapter(
 
         fun bind(item: StalkerMediaItem) {
             boundItem = item
-            if (tvTitle.text.toString() != item.name) {
-                tvTitle.text = item.name
-            }
+            ArabicTypography.setText(tvTitle, item.name, bold = true)
 
             val badgeText = when (item.kind) {
                 StalkerItemKind.FOLDER -> "FOLDER"

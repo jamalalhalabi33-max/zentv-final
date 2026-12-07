@@ -62,6 +62,7 @@ import com.example.data.matches.SportMatch
 import com.example.data.model.CategorySummary
 import com.example.data.model.Channel
 import com.example.data.model.FavoriteCategory
+import com.example.data.model.FavoriteCategorySort
 import com.example.data.model.Playlist
 import com.example.data.search.SearchMatcher
 import com.example.data.settings.LiveFrameMotionMode
@@ -89,6 +90,7 @@ import com.example.ui.dialog.GeminiApiKeyDialog
 import com.example.ui.dialog.MatchesSourceDialog
 import com.example.ui.dialog.StarterTabPickerDialog
 import com.example.ui.stalker.StalkerController
+import com.example.ui.util.ArabicTypography
 import com.example.ui.util.FocusUtils
 import com.example.ui.util.MobileScreenHelper
 import com.example.ui.util.TvGridLayoutManager
@@ -562,8 +564,8 @@ class MainActivity : FragmentActivity() {
         private const val KEY_STORAGE_PROMPTED = "storage_prompted_once"
         private const val SEARCH_COUNT_CAP = 10000
         private const val PLAYER_RETURN_BACK_GUARD_MS = 850L
-        private const val HELD_DPAD_MIN_INTERVAL_MS = 52L
-        private const val HELD_DPAD_FRAME_TIMEOUT_MS = 120L
+        private const val HELD_DPAD_MIN_INTERVAL_MS = 32L
+        private const val HELD_DPAD_FRAME_TIMEOUT_MS = 84L
     }
 
     private fun getPlaylistAndCategorySpanCount(
@@ -1245,6 +1247,7 @@ class MainActivity : FragmentActivity() {
 
         rvPlaylists.layoutManager = TvGridLayoutManager(this, playlistSpan, sidebarProvider, homeAddTopTarget)
         rvPlaylists.setHasFixedSize(true)
+        rvPlaylists.setItemViewCacheSize(6)
         rvPlaylists.itemAnimator = null
 
         val catLm = TvGridLayoutManager(this, playlistSpan, sidebarProvider, homeBackTopTarget).apply {
@@ -1263,13 +1266,15 @@ class MainActivity : FragmentActivity() {
         }
         rvCategories.layoutManager = catLm
         rvCategories.setHasFixedSize(true)
+        rvCategories.setItemViewCacheSize(8)
+        rvCategories.recycledViewPool.setMaxRecycledViews(0, 18)
         rvCategories.itemAnimator = null
 
-        // Tight pools & zero-animator rendering tuned for up to 1,000,000 channels on 1GB RAM TV sticks
+        // Tight pools & zero-animator rendering tuned for up to 1,000,000 channels with 60fps scrolling
         rvChannels.layoutManager = TvGridLayoutManager(this, channelSpan, sidebarProvider, homeBackTopTarget)
         rvChannels.setHasFixedSize(true)
-        rvChannels.setItemViewCacheSize(4)
-        rvChannels.recycledViewPool.setMaxRecycledViews(0, 14)
+        rvChannels.setItemViewCacheSize(8)
+        rvChannels.recycledViewPool.setMaxRecycledViews(0, 20)
         rvChannels.itemAnimator = null
         rvChannels.addOnScrollListener(object : RecyclerView.OnScrollListener() {
             override fun onScrollStateChanged(recyclerView: RecyclerView, newState: Int) {
@@ -1310,11 +1315,11 @@ class MainActivity : FragmentActivity() {
         }
         rvFavorites.layoutManager = favLm
         rvFavorites.setHasFixedSize(false)
-        rvFavorites.setItemViewCacheSize(4)
-        rvFavorites.recycledViewPool.setMaxRecycledViews(FavoritesAdapter.VIEW_TYPE_HEADER, 3)
-        rvFavorites.recycledViewPool.setMaxRecycledViews(FavoritesAdapter.VIEW_TYPE_CATEGORY, 6)
-        rvFavorites.recycledViewPool.setMaxRecycledViews(FavoritesAdapter.VIEW_TYPE_CHANNEL, 12)
-        rvFavorites.recycledViewPool.setMaxRecycledViews(FavoritesAdapter.VIEW_TYPE_STALKER_POSTER, 12)
+        rvFavorites.setItemViewCacheSize(8)
+        rvFavorites.recycledViewPool.setMaxRecycledViews(FavoritesAdapter.VIEW_TYPE_HEADER, 4)
+        rvFavorites.recycledViewPool.setMaxRecycledViews(FavoritesAdapter.VIEW_TYPE_CATEGORY, 14)
+        rvFavorites.recycledViewPool.setMaxRecycledViews(FavoritesAdapter.VIEW_TYPE_CHANNEL, 18)
+        rvFavorites.recycledViewPool.setMaxRecycledViews(FavoritesAdapter.VIEW_TYPE_STALKER_POSTER, 18)
         rvFavorites.itemAnimator = null
         rvFavorites.addOnScrollListener(object : RecyclerView.OnScrollListener() {
             override fun onScrollStateChanged(recyclerView: RecyclerView, newState: Int) {
@@ -1335,8 +1340,8 @@ class MainActivity : FragmentActivity() {
         // Strict 2 matches per row grid tuned for zero-lag scrolling on low-RAM armv7a TVs & phones
         rvMatches.layoutManager = TvGridLayoutManager(this, 2, sidebarProvider, matchesRefreshTopTarget)
         rvMatches.setHasFixedSize(true)
-        rvMatches.setItemViewCacheSize(4)
-        rvMatches.recycledViewPool.setMaxRecycledViews(0, 10)
+        rvMatches.setItemViewCacheSize(6)
+        rvMatches.recycledViewPool.setMaxRecycledViews(0, 14)
         rvMatches.itemAnimator = null
         rvMatches.addOnScrollListener(object : RecyclerView.OnScrollListener() {
             override fun onScrollStateChanged(recyclerView: RecyclerView, newState: Int) {
@@ -2770,10 +2775,14 @@ class MainActivity : FragmentActivity() {
                     setPaddingIfChanged(contentTopBar, 0, 0, 0, dpToPx(4f))
                     if (llMainTitleGroup.visibility != View.VISIBLE) llMainTitleGroup.visibility = View.VISIBLE
                     if (tvMainTitle.visibility != View.VISIBLE) tvMainTitle.visibility = View.VISIBLE
-                    if (tvMainTitle.typeface !== unboundedRegular) tvMainTitle.typeface = unboundedRegular
                     setMainTitleSizeSp(if (!isTv && screenWidthDp < 480) 16f else 18f)
                     val title = stalkerController.getTopBarTitle()
-                    if (tvMainTitle.text?.toString() != title) tvMainTitle.text = title
+                    if (ArabicTypography.containsArabic(title)) {
+                        ArabicTypography.setText(tvMainTitle, title, bold = true)
+                    } else {
+                        if (tvMainTitle.typeface !== unboundedRegular) tvMainTitle.typeface = unboundedRegular
+                        if (tvMainTitle.text?.toString() != title) tvMainTitle.text = title
+                    }
                     val crumb = stalkerController.getBreadcrumbLabel()
                     if (tvBreadcrumb.text?.toString() != crumb) tvBreadcrumb.text = crumb
                     if (btnPlaylistBack.visibility != View.VISIBLE) btnPlaylistBack.visibility = View.VISIBLE
@@ -2798,10 +2807,14 @@ class MainActivity : FragmentActivity() {
                             setPaddingIfChanged(contentTopBar, 0, 0, 0, dpToPx(4f))
                             if (llMainTitleGroup.visibility != View.VISIBLE) llMainTitleGroup.visibility = View.VISIBLE
                             if (tvMainTitle.visibility != View.VISIBLE) tvMainTitle.visibility = View.VISIBLE
-                            if (tvMainTitle.typeface !== unboundedRegular) tvMainTitle.typeface = unboundedRegular
                             setMainTitleSizeSp(if (!isTv && screenWidthDp < 480) 16f else 18f)
                             val pName = activePlaylist?.name ?: ""
-                            if (tvMainTitle.text?.toString() != pName) tvMainTitle.text = pName
+                            if (ArabicTypography.containsArabic(pName)) {
+                                ArabicTypography.setText(tvMainTitle, pName, bold = true)
+                            } else {
+                                if (tvMainTitle.typeface !== unboundedRegular) tvMainTitle.typeface = unboundedRegular
+                                if (tvMainTitle.text?.toString() != pName) tvMainTitle.text = pName
+                            }
                             val homeLabel = getString(R.string.nav_home)
                             if (tvBreadcrumb.text?.toString() != homeLabel) tvBreadcrumb.text = homeLabel
                             if (btnPlaylistBack.visibility != View.VISIBLE) btnPlaylistBack.visibility = View.VISIBLE
@@ -2817,7 +2830,6 @@ class MainActivity : FragmentActivity() {
                             setPaddingIfChanged(contentTopBar, 0, 0, 0, dpToPx(4f))
                             if (llMainTitleGroup.visibility != View.VISIBLE) llMainTitleGroup.visibility = View.VISIBLE
                             if (tvMainTitle.visibility != View.VISIBLE) tvMainTitle.visibility = View.VISIBLE
-                            if (tvMainTitle.typeface !== unboundedRegular) tvMainTitle.typeface = unboundedRegular
                             setMainTitleSizeSp(if (!isTv && screenWidthDp < 480) 16f else 18f)
                             val pName = activePlaylist?.name ?: ""
                             val allLabel = getString(R.string.category_all)
@@ -2825,7 +2837,12 @@ class MainActivity : FragmentActivity() {
                                 ?: activeCategory
                                 ?: allLabel
                             val nextTitle = "$pName • $catName"
-                            if (tvMainTitle.text?.toString() != nextTitle) tvMainTitle.text = nextTitle
+                            if (ArabicTypography.containsArabic(nextTitle)) {
+                                ArabicTypography.setText(tvMainTitle, nextTitle, bold = true)
+                            } else {
+                                if (tvMainTitle.typeface !== unboundedRegular) tvMainTitle.typeface = unboundedRegular
+                                if (tvMainTitle.text?.toString() != nextTitle) tvMainTitle.text = nextTitle
+                            }
                             val nextCrumb = if (returnToFavoritesOnBack) {
                                 getString(R.string.nav_favorites)
                             } else {
@@ -2925,6 +2942,7 @@ class MainActivity : FragmentActivity() {
         tvTitle.text = "Rename Playlist"
         tvLabel.text = "Playlist Name"
         etName.setText(playlist.name)
+        ArabicTypography.syncTypeface(etName, playlist.name, bold = false)
         etName.setSelection(playlist.name.length)
 
         val dialog = AlertDialog.Builder(this, R.style.Theme_ZenTV_Dialog)
@@ -3161,11 +3179,12 @@ class MainActivity : FragmentActivity() {
         stalkerFavorites: List<StalkerFavorite>,
         stalkerHeadersByPortal: Map<String, Map<String, String>>
     ): List<FavoriteListItem> {
-        val stkContainers = stalkerFavorites.filter {
-            it.itemKind == StalkerItemKind.CATEGORY ||
-                it.itemKind == StalkerItemKind.FOLDER ||
-                it.itemKind == StalkerItemKind.SHOW
+        val stkCategoriesOrFolders = stalkerFavorites.filter {
+            it.itemKind == StalkerItemKind.CATEGORY || it.itemKind == StalkerItemKind.FOLDER
         }
+        val stkShows = stalkerFavorites
+            .filter { it.itemKind == StalkerItemKind.SHOW }
+            .sortedWith { a, b -> FavoriteCategorySort.compareTitles(a.name, b.name) }
         val stkChannels = stalkerFavorites.filter { it.itemKind == StalkerItemKind.CHANNEL }
         val stkVod = stalkerFavorites.filter {
             it.itemKind == StalkerItemKind.MOVIE || it.itemKind == StalkerItemKind.EPISODE
@@ -3174,21 +3193,35 @@ class MainActivity : FragmentActivity() {
         val items = ArrayList<FavoriteListItem>(
             categories.size + channels.size + stalkerFavorites.size + 4
         )
-        val totalCats = categories.size + stkContainers.size
+        val totalCats = categories.size + stkCategoriesOrFolders.size + stkShows.size
         if (totalCats > 0) {
             items.add(FavoriteListItem.Header(getString(R.string.favorites_categories_header), totalCats))
             val allLabel = getString(R.string.category_all)
-            for (cat in categories) {
-                val title = cat.effectiveName(allLabel)
-                items.add(FavoriteListItem.CategoryItem(cat, title))
-            }
-            for (fav in stkContainers) {
-                if (fav.itemKind == StalkerItemKind.SHOW) {
-                    val hdrs = stalkerHeadersByPortal[fav.portalId] ?: emptyMap()
-                    items.add(FavoriteListItem.StalkerMediaPosterItem(fav, hdrs))
-                } else {
-                    items.add(FavoriteListItem.StalkerCategoryOrFolder(fav))
+            val sortedBars = ArrayList<FavoriteListItem>(categories.size + stkCategoriesOrFolders.size).apply {
+                for (cat in categories) {
+                    add(FavoriteListItem.CategoryItem(cat, cat.effectiveName(allLabel)))
                 }
+                for (fav in stkCategoriesOrFolders) {
+                    add(FavoriteListItem.StalkerCategoryOrFolder(fav))
+                }
+                sortWith { a, b ->
+                    val titleA = when (a) {
+                        is FavoriteListItem.CategoryItem -> a.displayTitle
+                        is FavoriteListItem.StalkerCategoryOrFolder -> a.favorite.name
+                        else -> ""
+                    }
+                    val titleB = when (b) {
+                        is FavoriteListItem.CategoryItem -> b.displayTitle
+                        is FavoriteListItem.StalkerCategoryOrFolder -> b.favorite.name
+                        else -> ""
+                    }
+                    FavoriteCategorySort.compareTitles(titleA, titleB)
+                }
+            }
+            items.addAll(sortedBars)
+            for (fav in stkShows) {
+                val hdrs = stalkerHeadersByPortal[fav.portalId] ?: emptyMap()
+                items.add(FavoriteListItem.StalkerMediaPosterItem(fav, hdrs))
             }
         }
         val totalChannels = channels.size + stkChannels.size
@@ -3705,6 +3738,21 @@ class MainActivity : FragmentActivity() {
                     }
                 }
             },
+            onColor = {
+                com.example.ui.FavoriteMenuDialogs.showCategoryColorDialog(
+                    activity = this,
+                    categoryName = currentDisplay,
+                    currentColorKey = favCat.colorKey
+                ) { colorKey ->
+                    lifecycleScope.launch {
+                        withContext(Dispatchers.IO) {
+                            db.updateFavoriteCategoryColor(favCat.id, colorKey)
+                        }
+                        favoritesDirty = true
+                        loadFavorites(focusGrid = true, restoreChannelId = favCat.id)
+                    }
+                }
+            },
             onRemove = {
                 removeFavoriteCategoryFromTab(favCat)
             }
@@ -3752,6 +3800,27 @@ class MainActivity : FragmentActivity() {
                             restorePosition = position,
                             restoreChannelId = fav.id
                         )
+                    }
+                }
+            },
+            onColor = if (!isCategoryOrFolder) null else {
+                {
+                    com.example.ui.FavoriteMenuDialogs.showCategoryColorDialog(
+                        activity = this,
+                        categoryName = fav.name,
+                        currentColorKey = fav.colorKey
+                    ) { colorKey ->
+                        lifecycleScope.launch {
+                            withContext(Dispatchers.IO) {
+                                db.updateStalkerFavoriteColor(fav.id, colorKey)
+                            }
+                            favoritesDirty = true
+                            loadFavorites(
+                                focusGrid = true,
+                                restorePosition = position,
+                                restoreChannelId = fav.id
+                            )
+                        }
                     }
                 }
             },

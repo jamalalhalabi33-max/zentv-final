@@ -560,9 +560,12 @@ class PlayerActivity : AppCompatActivity() {
                     isFocusableInTouchMode = true
                     keepScreenOn = true
                     useController = false
+                    setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
                 }
             } else {
-                layoutInflater.inflate(R.layout.view_vod_player_surface, container, false) as PlayerView
+                (layoutInflater.inflate(R.layout.view_vod_player_surface, container, false) as PlayerView).apply {
+                    setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
+                }
             }
             vodPlayerView = pv
             container.addView(pv, 0)

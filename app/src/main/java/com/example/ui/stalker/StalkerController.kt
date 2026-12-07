@@ -1961,6 +1961,7 @@ class StalkerController(
         tvTitle.text = "Rename Portal"
         tvLabel.text = "Portal Name"
         etName.setText(portal.name)
+        com.example.ui.util.ArabicTypography.syncTypeface(etName, portal.name, bold = false)
         etName.setSelection(portal.name.length)
 
         val dialog = AlertDialog.Builder(activity, R.style.Theme_ZenTV_Dialog)

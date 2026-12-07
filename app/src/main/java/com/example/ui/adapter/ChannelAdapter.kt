@@ -115,7 +115,7 @@ class ChannelAdapter(
 
         fun bind(channel: Channel) {
             boundChannel = channel
-            tvName.text = channel.name
+            com.example.ui.util.ArabicTypography.setText(tvName, channel.name, bold = true)
 
             bindFavoriteState(channel.isFavorite)
             TvImageLoader.get(itemView.context).load(ivLogo, channel.logoUrl, persistInStorage = persistLogosInStorage)

@@ -91,9 +91,13 @@ class MatchesAdapter(
         private val colorMuted = ContextCompat.getColor(itemView.context, R.color.zen_text_muted)
         private val colorGold = ContextCompat.getColor(itemView.context, R.color.zen_gold)
         private val colorEndedScore = ContextCompat.getColor(itemView.context, R.color.zen_match_ended_score)
+        private val strVs = itemView.context.getString(R.string.match_vs)
+        private val strFt = itemView.context.getString(R.string.match_ft)
 
         private var boundMatch: SportMatch? = null
         private var lastAppliedTier: LayoutTier? = null
+        private var lastVisualMode: Int = -1 // 0=live, 1=ended_score, 2=ended_ft, 3=upcoming
+        private var lastCompactMode: Boolean? = null
 
         private val liveClickListener = View.OnClickListener {
             val pos = bindingAdapterPosition
@@ -165,10 +169,11 @@ class MatchesAdapter(
             val ctx = itemView.context
             val isTv = MobileScreenHelper.isTelevisionDevice(ctx)
             val isMobilePortrait = !isTv && MobileScreenHelper.isPortrait(ctx)
-            val isCompact = !isTv && (isMobilePortrait || MobileScreenHelper.isShortLandscape(ctx))
+            val isShortLand = !isTv && !isMobilePortrait && MobileScreenHelper.isShortLandscape(ctx)
+            val isCompact = !isTv && (isMobilePortrait || isShortLand)
             val tier = when {
                 isMobilePortrait -> LayoutTier.MOBILE_PORTRAIT
-                !isTv && MobileScreenHelper.isShortLandscape(ctx) -> LayoutTier.MOBILE_SHORT_LANDSCAPE
+                isShortLand -> LayoutTier.MOBILE_SHORT_LANDSCAPE
                 else -> LayoutTier.STANDARD
             }
             applyResponsiveProportions(tier)
@@ -183,73 +188,98 @@ class MatchesAdapter(
             val liveNow = match.isLiveNow(nowMs)
             val isFinished = match.status == MatchStatus.FINISHED ||
                 (match.stopEpochMs > match.startEpochMs && nowMs >= match.stopEpochMs)
-            when {
-                liveNow -> {
-                    itemView.setBackgroundResource(R.drawable.bg_match_card_live)
-                    itemView.setOnClickListener(liveClickListener)
-                    itemView.isClickable = true
-                    ivHomeLogo.clearColorFilter()
-                    ivAwayLogo.clearColorFilter()
-                    ivHomeLogo.alpha = 1.0f
-                    ivAwayLogo.alpha = 1.0f
 
-                    tvCenterMain.text = ctx.getString(R.string.match_vs)
-                    tvCenterMain.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isCompact) 15.5f else 20f)
-                    tvCenterMain.setTextColor(colorPrimary)
-                    tvCenterMain.alpha = 1.0f
-                    tvCenterSub.alpha = 1.0f
-                    tvCenterSub.visibility = View.GONE
-                }
-                isFinished -> {
-                    itemView.setBackgroundResource(R.drawable.bg_match_card_ended)
-                    itemView.setOnClickListener(null)
-                    itemView.isClickable = false
-                    ivHomeLogo.colorFilter = ENDED_LOGO_FILTER
-                    ivAwayLogo.colorFilter = ENDED_LOGO_FILTER
-                    ivHomeLogo.alpha = 0.45f
-                    ivAwayLogo.alpha = 0.45f
+            val finalScore = if (!liveNow && isFinished) match.getFinalScoreText() else ""
+            val visualMode = when {
+                liveNow -> 0
+                isFinished && finalScore.isNotEmpty() -> 1
+                isFinished -> 2
+                else -> 3
+            }
 
-                    val finalScore = match.getFinalScoreText()
-                    if (finalScore.isNotEmpty()) {
-                        tvCenterMain.text = finalScore
+            if (lastVisualMode != visualMode || lastCompactMode != isCompact) {
+                lastVisualMode = visualMode
+                lastCompactMode = isCompact
+                when (visualMode) {
+                    0 -> {
+                        itemView.setBackgroundResource(R.drawable.bg_match_card_live)
+                        itemView.setOnClickListener(liveClickListener)
+                        itemView.isClickable = true
+                        ivHomeLogo.clearColorFilter()
+                        ivAwayLogo.clearColorFilter()
+                        ivHomeLogo.alpha = 1.0f
+                        ivAwayLogo.alpha = 1.0f
+
+                        tvCenterMain.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isCompact) 15.5f else 20f)
+                        tvCenterMain.setTextColor(colorPrimary)
+                        tvCenterMain.alpha = 1.0f
+                        tvCenterSub.alpha = 1.0f
+                        tvCenterSub.visibility = View.GONE
+                    }
+                    1 -> {
+                        itemView.setBackgroundResource(R.drawable.bg_match_card_ended)
+                        itemView.setOnClickListener(null)
+                        itemView.isClickable = false
+                        ivHomeLogo.colorFilter = ENDED_LOGO_FILTER
+                        ivAwayLogo.colorFilter = ENDED_LOGO_FILTER
+                        ivHomeLogo.alpha = 0.45f
+                        ivAwayLogo.alpha = 0.45f
+
                         tvCenterMain.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isCompact) 15.5f else 19.5f)
                         tvCenterMain.setTextColor(colorEndedScore)
                         tvCenterMain.alpha = 0.88f
-                        tvCenterSub.text = ctx.getString(R.string.match_ft)
                         tvCenterSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isCompact) 9.5f else 11f)
                         tvCenterSub.setTextColor(colorMuted)
                         tvCenterSub.alpha = 0.58f
                         tvCenterSub.visibility = View.VISIBLE
-                    } else {
-                        tvCenterMain.text = ctx.getString(R.string.match_ft)
+                    }
+                    2 -> {
+                        itemView.setBackgroundResource(R.drawable.bg_match_card_ended)
+                        itemView.setOnClickListener(null)
+                        itemView.isClickable = false
+                        ivHomeLogo.colorFilter = ENDED_LOGO_FILTER
+                        ivAwayLogo.colorFilter = ENDED_LOGO_FILTER
+                        ivHomeLogo.alpha = 0.45f
+                        ivAwayLogo.alpha = 0.45f
+
                         tvCenterMain.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isCompact) 14f else 17f)
                         tvCenterMain.setTextColor(colorMuted)
                         tvCenterMain.alpha = 0.68f
                         tvCenterSub.alpha = 0.58f
                         tvCenterSub.visibility = View.GONE
                     }
-                }
-                else -> {
-                    itemView.setBackgroundResource(R.drawable.bg_match_card_upcoming)
-                    itemView.setOnClickListener(null)
-                    itemView.isClickable = false
-                    ivHomeLogo.clearColorFilter()
-                    ivAwayLogo.clearColorFilter()
-                    ivHomeLogo.alpha = 1.0f
-                    ivAwayLogo.alpha = 1.0f
+                    else -> {
+                        itemView.setBackgroundResource(R.drawable.bg_match_card_upcoming)
+                        itemView.setOnClickListener(null)
+                        itemView.isClickable = false
+                        ivHomeLogo.clearColorFilter()
+                        ivAwayLogo.clearColorFilter()
+                        ivHomeLogo.alpha = 1.0f
+                        ivAwayLogo.alpha = 1.0f
 
+                        tvCenterMain.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isCompact) 11f else 13.5f)
+                        tvCenterMain.setTextColor(colorGold)
+                        tvCenterMain.alpha = 1.0f
+                        tvCenterSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isCompact) 13.5f else 16f)
+                        tvCenterSub.setTextColor(colorPrimary)
+                        tvCenterSub.alpha = 1.0f
+                        tvCenterSub.visibility = View.VISIBLE
+                    }
+                }
+            }
+
+            when (visualMode) {
+                0 -> if (tvCenterMain.text != strVs) tvCenterMain.text = strVs
+                1 -> {
+                    if (tvCenterMain.text != finalScore) tvCenterMain.text = finalScore
+                    if (tvCenterSub.text != strFt) tvCenterSub.text = strFt
+                }
+                2 -> if (tvCenterMain.text != strFt) tvCenterMain.text = strFt
+                else -> {
+                    if (tvCenterMain.text != strVs) tvCenterMain.text = strVs
                     val rawKickoff = match.localTimeText.ifBlank { match.rawTimeText }
                     val formattedKickoff = MatchHtmlParser.formatRawTime24Hour(rawKickoff).ifBlank { "TBD" }
-
-                    tvCenterMain.text = ctx.getString(R.string.match_vs)
-                    tvCenterMain.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isCompact) 11f else 13.5f)
-                    tvCenterMain.setTextColor(colorGold)
-                    tvCenterMain.alpha = 1.0f
-                    tvCenterSub.text = formattedKickoff
-                    tvCenterSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isCompact) 13.5f else 16f)
-                    tvCenterSub.setTextColor(colorPrimary)
-                    tvCenterSub.alpha = 1.0f
-                    tvCenterSub.visibility = View.VISIBLE
+                    if (tvCenterSub.text != formattedKickoff) tvCenterSub.text = formattedKickoff
                 }
             }
         }

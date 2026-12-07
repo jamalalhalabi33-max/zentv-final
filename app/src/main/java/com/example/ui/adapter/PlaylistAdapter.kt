@@ -84,7 +84,7 @@ class PlaylistAdapter(
 
         fun bind(playlist: Playlist) {
             boundPlaylist = playlist
-            tvName.text = playlist.name
+            com.example.ui.util.ArabicTypography.setText(tvName, playlist.name, bold = true)
             tvSub.text = "${playlist.sourceType} • Hold OK to rename"
             tvCount.text = "${playlist.channelCount} CH"
         }

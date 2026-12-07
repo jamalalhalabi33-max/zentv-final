@@ -61,6 +61,7 @@ class TvImageLoader private constructor(context: Context) {
     // Bounded caches so dead/404 or repeated IPTV image hosts never re-stall fast scrolling
     private val failedUrlTimestamps = LruCache<String, Long>(1024)
     private val recentPreloadUrls = LruCache<String, Boolean>(1024)
+    private val permanentFileCache = LruCache<String, File>(1024)
     private val activePreloads = AtomicInteger(0)
 
     @Volatile
@@ -161,6 +162,7 @@ class TvImageLoader private constructor(context: Context) {
         private const val MAX_PERM_LOGO_BYTES = 4 * 1024 * 1024
         private const val PRELOAD_TAG = "poster_preload"
         private const val PERM_LOGO_DIR_NAME = "zentv_fav_logos_perm"
+        private val NO_PERM_FILE = File("/__zentv_no_perm_file__")
 
         internal fun buildDiskCachePolicy(persistInStorage: Boolean): CachePolicy =
             if (persistInStorage) CachePolicy.ENABLED else CachePolicy.DISABLED
@@ -278,18 +280,30 @@ class TvImageLoader private constructor(context: Context) {
     fun getExistingPermanentLogoFile(context: Context, url: String?): File? {
         val clean = url?.trim() ?: return null
         if (clean.isEmpty()) return null
-        if (clean.startsWith("file://", ignoreCase = true)) {
-            val f = runCatching { Uri.parse(clean).path?.let { File(it) } }.getOrNull()
-            return if (f != null && f.exists() && f.length() > 16L) f else null
+        val cached = permanentFileCache.get(clean)
+        if (cached != null) {
+            return if (cached === NO_PERM_FILE) null else cached
         }
-        val dir = File(context.applicationContext.filesDir, PERM_LOGO_DIR_NAME)
-        if (!dir.exists()) return null
-        val key = sha256Hex(clean)
-        val pngFile = File(dir, "$key.png")
-        if (pngFile.exists() && pngFile.length() > 16L) return pngFile
-        val imgFile = File(dir, "$key.img")
-        if (imgFile.exists() && imgFile.length() > 16L) return imgFile
-        return null
+        val resolved: File? = if (clean.startsWith("file://", ignoreCase = true)) {
+            val f = runCatching { Uri.parse(clean).path?.let { File(it) } }.getOrNull()
+            if (f != null && f.exists() && f.length() > 16L) f else null
+        } else {
+            val dir = File(context.applicationContext.filesDir, PERM_LOGO_DIR_NAME)
+            if (!dir.exists()) {
+                null
+            } else {
+                val key = sha256Hex(clean)
+                val pngFile = File(dir, "$key.png")
+                if (pngFile.exists() && pngFile.length() > 16L) {
+                    pngFile
+                } else {
+                    val imgFile = File(dir, "$key.img")
+                    if (imgFile.exists() && imgFile.length() > 16L) imgFile else null
+                }
+            }
+        }
+        permanentFileCache.put(clean, resolved ?: NO_PERM_FILE)
+        return resolved
     }
 
     fun setPreloadsPaused(paused: Boolean) {
@@ -754,6 +768,7 @@ class TvImageLoader private constructor(context: Context) {
                 tmpFile.delete()
             }
             failedUrlTimestamps.remove(keyUrl)
+            permanentFileCache.put(keyUrl, targetFile)
             targetFile
         }.getOrElse {
             runCatching { tmpFile.delete() }
@@ -793,6 +808,7 @@ class TvImageLoader private constructor(context: Context) {
             imageLoader.diskCache?.remove(clean)
         } catch (_: Exception) {}
         if (deletePermanent && context != null) {
+            permanentFileCache.put(clean, NO_PERM_FILE)
             runCatching {
                 val dir = File(context.applicationContext.filesDir, PERM_LOGO_DIR_NAME)
                 if (dir.exists()) {

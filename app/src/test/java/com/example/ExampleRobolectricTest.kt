@@ -5471,14 +5471,114 @@ class ExampleRobolectricTest {
                 item = ch,
                 avoidStaleUrl = firstUrl
             )
-            assertEquals("http://stream.example.tv/live/10.ts?play_token=fresh_tok_2", refreshedUrl)
+            assertEquals("fresh_tok_2".let { "http://stream.example.tv/live/10.ts?play_token=$it" }, refreshedUrl)
             assertEquals("TOK_3", p2.lastToken)
             assertEquals(3, handshakeCalls)
         } finally {
             server.close()
         }
     }
+
+    @Test
+    fun `favorite categories support 17 contrast-verified colors, Cairo Arabic font, centered bar layout, and Arabic-first sorting`() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+
+        // 1. Palette has Default + 16 custom colors (17 options) with unique keys and WCAG >= 4.5 contrast
+        assertEquals(17, com.example.ui.FavoriteCategoryPalette.ALL_OPTIONS.size)
+        assertEquals(16, com.example.ui.FavoriteCategoryPalette.CUSTOM_PRESETS.size)
+        val keys = com.example.ui.FavoriteCategoryPalette.CUSTOM_PRESETS.mapNotNull { it.key }.toSet()
+        assertEquals(16, keys.size)
+        for (preset in com.example.ui.FavoriteCategoryPalette.ALL_OPTIONS) {
+            val restContrast = com.example.ui.FavoriteCategoryPalette.contrastRatio(preset.titleTextColor, preset.cardFillColor)
+            val focusContrast = com.example.ui.FavoriteCategoryPalette.contrastRatio(preset.titleTextColor, preset.cardFocusedFillColor)
+            val badgeContrast = com.example.ui.FavoriteCategoryPalette.contrastRatio(preset.badgeTextColor, preset.badgeBgColor)
+            assertTrue("${preset.label} rest contrast $restContrast < 4.5", restContrast >= 4.5)
+            assertTrue("${preset.label} focus contrast $focusContrast < 4.5", focusContrast >= 4.5)
+            assertTrue("${preset.label} badge contrast $badgeContrast < 4.5", badgeContrast >= 4.5)
+        }
+
+        // 2. DB persists custom color_key for both M3U and Stalker favorite categories
+        val db = ZenDatabaseHelper.getInstance(context)
+        db.toggleFavoriteCategory("pl_color", "Main", "Sports", isAllChannels = false, channelCount = 5)
+        val m3uFavId = db.buildFavoriteCategoryId("pl_color", "Sports", false)
+        assertTrue(db.updateFavoriteCategoryColor(m3uFavId, "crimson"))
+        assertEquals("crimson", db.getFavoriteCategories().first { it.id == m3uFavId }.colorKey)
+        assertTrue(db.updateFavoriteCategoryColor(m3uFavId, null))
+        assertNull(db.getFavoriteCategories().first { it.id == m3uFavId }.colorKey)
+
+        val portal = com.example.data.stalker.StalkerPortal("stk_col_p", "PortalC", "http://c.example.com/c/", null, "00:1A:79:AA:BB:CC", "S", "D", null)
+        db.insertStalkerPortal(portal)
+        db.toggleStalkerFavorite(portal, com.example.data.stalker.StalkerMediaType.ITV, com.example.data.stalker.StalkerItemKind.CATEGORY, "7", "7", "", "رياضة", "", "", 0, null)
+        val stkFavId = db.buildStalkerFavoriteId(portal.id, com.example.data.stalker.StalkerMediaType.ITV, com.example.data.stalker.StalkerItemKind.CATEGORY, "7")
+        assertTrue(db.updateStalkerFavoriteColor(stkFavId, "deep_teal"))
+        assertEquals("deep_teal", db.getStalkerFavorites().first { it.id == stkFavId }.colorKey)
+
+        // 3. Sorting places Arabic titles alphabetically before English titles
+        val unsorted = listOf("Sports", "أفلام", "beIN Sports", "رياضة", "News", "أخبار")
+        val sorted = unsorted.sortedWith(com.example.data.model.FavoriteCategorySort::compareTitles)
+        assertEquals(listOf("أخبار", "أفلام", "رياضة", "beIN Sports", "News", "Sports"), sorted)
+
+        // 4. Cairo Arabic font switches cleanly for Arabic vs non-Arabic text
+        val tv = android.widget.TextView(context)
+        com.example.ui.util.ArabicTypography.setText(tv, "Channels", bold = true)
+        val latinTf = tv.typeface
+        com.example.ui.util.ArabicTypography.setText(tv, "قنوات الرياضة", bold = true)
+        assertNotNull(tv.typeface)
+        assertNotEquals(latinTf, tv.typeface)
+        com.example.ui.util.ArabicTypography.setText(tv, "Movies", bold = true)
+        assertEquals(latinTf, tv.typeface)
+
+        // 5. CenteredCategoryBarLayout centers category title horizontally in both LTR and RTL
+        for (dir in listOf(android.view.View.LAYOUT_DIRECTION_LTR, android.view.View.LAYOUT_DIRECTION_RTL)) {
+            val row = android.view.LayoutInflater.from(context)
+                .inflate(R.layout.item_favorite_category_card, null) as com.example.ui.util.CenteredCategoryBarLayout
+            row.layoutDirection = dir
+            row.findViewById<android.widget.TextView>(R.id.tv_category_name).text = "Sports"
+            row.findViewById<android.widget.TextView>(R.id.tv_category_count).text = "LIVE TV"
+            val wSpec = android.view.View.MeasureSpec.makeMeasureSpec(800, android.view.View.MeasureSpec.EXACTLY)
+            val hSpec = android.view.View.MeasureSpec.makeMeasureSpec(0, android.view.View.MeasureSpec.UNSPECIFIED)
+            row.measure(wSpec, hSpec)
+            row.layout(0, 0, 800, row.measuredHeight)
+            val titleView = row.findViewById<android.widget.TextView>(R.id.tv_category_name)
+            val titleCenter = (titleView.left + titleView.right) / 2
+            assertTrue("Title center $titleCenter should be centered near 400 in dir=$dir", kotlin.math.abs(titleCenter - 400) <= 6)
+        }
+    }
+
+    @Test
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    fun `vod player views disable buffering indicator and player control backgrounds maintain focus contrast`() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+
+        val surfacePv = android.view.LayoutInflater.from(context)
+            .inflate(R.layout.view_vod_player_surface, null) as androidx.media3.ui.PlayerView
+        val texturePv = android.view.LayoutInflater.from(context)
+            .inflate(R.layout.view_vod_player_texture, null) as androidx.media3.ui.PlayerView
+
+        assertNull("Surface PlayerView should suppress buffering view", surfacePv.findViewById<android.view.View?>(androidx.media3.ui.R.id.exo_buffering)?.takeIf { it.visibility == android.view.View.VISIBLE })
+        assertNull("Texture PlayerView should suppress buffering view", texturePv.findViewById<android.view.View?>(androidx.media3.ui.R.id.exo_buffering)?.takeIf { it.visibility == android.view.View.VISIBLE })
+
+        val surfaceXml = context.resources.getLayout(R.layout.view_vod_player_surface)
+        var foundNeverSurface = false
+        while (surfaceXml.next() != org.xmlpull.v1.XmlPullParser.END_DOCUMENT) {
+            if (surfaceXml.eventType == org.xmlpull.v1.XmlPullParser.START_TAG) {
+                for (i in 0 until surfaceXml.attributeCount) {
+                    if (surfaceXml.getAttributeName(i) == "show_buffering" &&
+                        surfaceXml.getAttributeValue(i) == "0"
+                    ) {
+                        foundNeverSurface = true
+                    }
+                }
+            }
+        }
+        surfaceXml.close()
+        assertTrue("view_vod_player_surface must configure show_buffering=never", foundNeverSurface)
+
+        // Verify focused state contrast for bg_vod_icon_btn / bg_vod_pill dark fill (#EB2A2210 -> RGB #2A2210) against zen_gold (#D4AF37)
+        val focusedFill = 0xFF2A2210.toInt()
+        val goldIconInk = 0xFFD4AF37.toInt()
+        val creamTextInk = 0xFFF4F1EA.toInt()
+        assertTrue(com.example.ui.FavoriteCategoryPalette.contrastRatio(goldIconInk, focusedFill) >= 6.0)
+        assertTrue(com.example.ui.FavoriteCategoryPalette.contrastRatio(creamTextInk, focusedFill) >= 12.0)
+    }
 }
-
-
-

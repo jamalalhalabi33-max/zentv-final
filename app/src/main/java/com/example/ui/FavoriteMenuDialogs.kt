@@ -30,6 +30,7 @@ internal object FavoriteMenuDialogs {
         isCategory: Boolean,
         onChangeImage: (() -> Unit)? = null,
         onRename: () -> Unit,
+        onColor: (() -> Unit)? = null,
         onMove: (() -> Unit)? = null,
         removeLabelRes: Int? = null,
         onRemove: () -> Unit
@@ -40,13 +41,14 @@ internal object FavoriteMenuDialogs {
         val btnImage = view.findViewById<View>(R.id.btn_fav_opt_image)
         val btnRename = view.findViewById<View>(R.id.btn_fav_opt_rename)
         val tvRenameLabel = view.findViewById<TextView>(R.id.tv_fav_opt_rename_label)
+        val btnColor = view.findViewById<View>(R.id.btn_fav_opt_color)
         val btnMove = view.findViewById<View>(R.id.btn_fav_opt_move)
         val btnRemove = view.findViewById<View>(R.id.btn_fav_opt_remove)
         val tvRemoveLabel = view.findViewById<TextView>(R.id.tv_fav_opt_remove_label)
         val btnCancel = view.findViewById<Button>(R.id.btn_fav_opt_cancel)
 
-        tvTitle.text = title
-        tvSubtitle.text = subtitle
+        com.example.ui.util.ArabicTypography.setText(tvTitle, title, bold = true)
+        com.example.ui.util.ArabicTypography.setText(tvSubtitle, subtitle, bold = false)
         tvSubtitle.visibility = if (subtitle.isBlank()) View.GONE else View.VISIBLE
 
         if (isCategory || onChangeImage == null) {
@@ -59,6 +61,7 @@ internal object FavoriteMenuDialogs {
             tvRemoveLabel.setText(removeLabelRes ?: R.string.fav_opt_remove_channel)
         }
 
+        btnColor.visibility = if (isCategory && onColor != null) View.VISIBLE else View.GONE
         btnMove.visibility = if (!isCategory && onMove != null) View.VISIBLE else View.GONE
 
         val dialog = AlertDialog.Builder(activity, R.style.Theme_ZenTV_Dialog)
@@ -72,6 +75,10 @@ internal object FavoriteMenuDialogs {
         btnRename.setOnClickListener {
             dialog.dismiss()
             onRename()
+        }
+        btnColor.setOnClickListener {
+            dialog.dismiss()
+            onColor?.invoke()
         }
         btnMove.setOnClickListener {
             dialog.dismiss()
@@ -90,6 +97,188 @@ internal object FavoriteMenuDialogs {
         } else {
             btnRename.requestFocus()
         }
+    }
+
+    fun showCategoryColorDialog(
+        activity: Activity,
+        categoryName: String,
+        currentColorKey: String?,
+        onColorSelected: (String?) -> Unit
+    ) {
+        val density = activity.resources.displayMetrics.density
+        val dp = { v: Int -> (v * density).toInt() }
+        val currentPreset = FavoriteCategoryPalette.resolve(currentColorKey)
+
+        val root = android.widget.LinearLayout(activity).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            setBackgroundResource(R.drawable.bg_dialog)
+            setPadding(dp(20), dp(18), dp(20), dp(16))
+        }
+
+        val tvTitle = TextView(activity).apply {
+            text = activity.getString(R.string.fav_color_dialog_title)
+            setTextColor(androidx.core.content.ContextCompat.getColor(activity, R.color.zen_gold))
+            textSize = 16f
+            setTypeface(androidx.core.content.res.ResourcesCompat.getFont(activity, R.font.unbounded), android.graphics.Typeface.BOLD)
+        }
+        val tvSub = TextView(activity).apply {
+            textSize = 12.5f
+            setTextColor(androidx.core.content.ContextCompat.getColor(activity, R.color.zen_text_secondary))
+            setPadding(0, dp(3), 0, dp(12))
+            setTypeface(androidx.core.content.res.ResourcesCompat.getFont(activity, R.font.space_grotesk))
+            com.example.ui.util.ArabicTypography.setText(this, categoryName, bold = true)
+        }
+        root.addView(tvTitle)
+        root.addView(tvSub)
+
+        val dialog = AlertDialog.Builder(activity, R.style.Theme_ZenTV_Dialog)
+            .setView(root)
+            .create()
+
+        val grotesk = androidx.core.content.res.ResourcesCompat.getFont(activity, R.font.space_grotesk)
+        val primaryColor = androidx.core.content.ContextCompat.getColor(activity, R.color.zen_text_primary)
+        val goldColor = androidx.core.content.ContextCompat.getColor(activity, R.color.zen_gold)
+
+        val defaultRow = android.widget.LinearLayout(activity).apply {
+            orientation = android.widget.LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            isFocusable = true
+            isClickable = true
+            background = FavoriteCategoryPalette.createCardBackground(activity, FavoriteCategoryPalette.DEFAULT)
+            isSelected = currentPreset.isDefault
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            layoutParams = android.widget.LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(50)
+            ).apply {
+                bottomMargin = dp(10)
+            }
+        }
+        val defaultBadge = TextView(activity).apply {
+            text = "Aa"
+            textSize = 13f
+            gravity = android.view.Gravity.CENTER
+            setTextColor(FavoriteCategoryPalette.DEFAULT.titleTextColor)
+            setTypeface(grotesk, android.graphics.Typeface.BOLD)
+            background = FavoriteCategoryPalette.createBadgeBackground(activity, FavoriteCategoryPalette.DEFAULT)
+            setPadding(dp(8), dp(2), dp(8), dp(2))
+        }
+        val defaultLabel = TextView(activity).apply {
+            text = activity.getString(R.string.fav_color_default)
+            textSize = 13.5f
+            setTextColor(primaryColor)
+            setTypeface(grotesk, android.graphics.Typeface.BOLD)
+            layoutParams = android.widget.LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dp(10)
+                marginEnd = dp(8)
+            }
+        }
+        defaultRow.addView(defaultBadge)
+        defaultRow.addView(defaultLabel)
+        if (currentPreset.isDefault) {
+            val check = TextView(activity).apply {
+                text = "✓"
+                textSize = 14f
+                setTextColor(goldColor)
+                setTypeface(grotesk, android.graphics.Typeface.BOLD)
+            }
+            defaultRow.addView(check)
+        }
+        defaultRow.setOnClickListener {
+            dialog.dismiss()
+            onColorSelected(null)
+        }
+        root.addView(defaultRow)
+
+        val grid = android.widget.GridLayout(activity).apply {
+            columnCount = 4
+            rowCount = 4
+            layoutParams = android.widget.LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        var selectedFocusView: View? = if (currentPreset.isDefault) defaultRow else null
+        val customPresets = FavoriteCategoryPalette.CUSTOM_PRESETS
+        for (i in customPresets.indices) {
+            val preset = customPresets[i]
+            val isChosen = preset.key == currentPreset.key
+            val swatch = android.widget.LinearLayout(activity).apply {
+                orientation = android.widget.LinearLayout.VERTICAL
+                gravity = android.view.Gravity.CENTER
+                isFocusable = true
+                isClickable = true
+                isSelected = isChosen
+                contentDescription = preset.label
+                background = FavoriteCategoryPalette.createCardBackground(activity, preset)
+                setPadding(dp(6), dp(6), dp(6), dp(6))
+                layoutParams = android.widget.GridLayout.LayoutParams().apply {
+                    width = 0
+                    height = dp(56)
+                    columnSpec = android.widget.GridLayout.spec(i % 4, 1f)
+                    rowSpec = android.widget.GridLayout.spec(i / 4)
+                    setMargins(dp(4), dp(4), dp(4), dp(4))
+                }
+            }
+            val tvSample = TextView(activity).apply {
+                text = if (isChosen) "Aa ✓" else "Aa"
+                textSize = 15f
+                gravity = android.view.Gravity.CENTER
+                setTextColor(preset.titleTextColor)
+                setTypeface(grotesk, android.graphics.Typeface.BOLD)
+            }
+            val tvName = TextView(activity).apply {
+                text = preset.label
+                textSize = 9.5f
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                gravity = android.view.Gravity.CENTER
+                setTextColor(preset.titleTextColor)
+                setTypeface(grotesk, android.graphics.Typeface.BOLD)
+            }
+            swatch.addView(tvSample)
+            swatch.addView(tvName)
+            swatch.setOnClickListener {
+                dialog.dismiss()
+                onColorSelected(preset.key)
+            }
+            if (isChosen) selectedFocusView = swatch
+            grid.addView(swatch)
+        }
+
+        val scroll = android.widget.ScrollView(activity).apply {
+            isFocusable = false
+            layoutParams = android.widget.LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            addView(grid)
+        }
+        root.addView(scroll)
+
+        val btnRow = android.widget.LinearLayout(activity).apply {
+            gravity = android.view.Gravity.END
+            setPadding(0, dp(12), 0, 0)
+        }
+        val btnCancel = Button(activity).apply {
+            text = activity.getString(R.string.gemini_btn_cancel)
+            setBackgroundResource(R.drawable.bg_button_secondary)
+            setTextColor(androidx.core.content.ContextCompat.getColor(activity, R.color.zen_text_secondary))
+            textSize = 12.5f
+            isAllCaps = false
+            setTypeface(grotesk, android.graphics.Typeface.BOLD)
+            isFocusable = true
+            setPadding(dp(16), 0, dp(16), 0)
+            minHeight = dp(44)
+            setOnClickListener { dialog.dismiss() }
+        }
+        btnRow.addView(btnCancel)
+        root.addView(btnRow)
+
+        dialog.show()
+        styleDialogWindow(activity, dialog, maxWidthDp = 500)
+        (selectedFocusView ?: defaultRow).requestFocus()
     }
 
     fun showMoveToCategoryDialog(
@@ -166,10 +355,10 @@ internal object FavoriteMenuDialogs {
                 }
             }
             val rowTitle = TextView(activity).apply {
-                text = dest.title
                 setTextColor(primaryColor)
                 textSize = 14.5f
                 setTypeface(grotesk, android.graphics.Typeface.BOLD)
+                com.example.ui.util.ArabicTypography.setText(this, dest.title, bold = true)
             }
             row.addView(rowTitle)
             if (dest.subtitle.isNotBlank()) {
@@ -230,6 +419,7 @@ internal object FavoriteMenuDialogs {
         tvTitle.text = dialogTitle
         tvLabel.text = inputLabel
         etName.setText(currentName)
+        com.example.ui.util.ArabicTypography.syncTypeface(etName, currentName, bold = false)
         etName.setSelection(currentName.length)
 
         val dialog = AlertDialog.Builder(activity, R.style.Theme_ZenTV_Dialog)
@@ -281,7 +471,7 @@ internal object FavoriteMenuDialogs {
         val btnCancel = view.findViewById<Button>(R.id.btn_fav_img_cancel)
         val btnSave = view.findViewById<Button>(R.id.btn_fav_img_save)
 
-        tvChannelName.text = channelName
+        com.example.ui.util.ArabicTypography.setText(tvChannelName, channelName, bold = true)
         val initial = currentLogoUrl?.trim().orEmpty()
         etUrl.setText(initial)
         etUrl.setSelection(initial.length)

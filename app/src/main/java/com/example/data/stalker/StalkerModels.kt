@@ -144,7 +144,8 @@ data class StalkerFavorite(
     val parentCmd: String,
     val seriesNumber: Int,
     val logoUrl: String?,
-    val createdAt: Long
+    val createdAt: Long,
+    val colorKey: String? = null
 ) {
     val isNavigableContainer: Boolean
         get() = itemKind == StalkerItemKind.FOLDER || itemKind == StalkerItemKind.SHOW

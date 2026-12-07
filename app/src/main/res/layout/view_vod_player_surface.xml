@@ -10,6 +10,6 @@
     android:keepScreenOn="true"
     app:hide_on_touch="true"
     app:resize_mode="fit"
-    app:show_buffering="when_playing"
+    app:show_buffering="never"
     app:surface_type="surface_view"
     app:use_controller="false" />

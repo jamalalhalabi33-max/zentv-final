@@ -85,6 +85,9 @@
     <string name="fav_opt_remove_channel">Remove channel from favorites</string>
     <string name="fav_opt_remove_from_category">Remove from this category</string>
     <string name="fav_opt_rename_category">Rename category</string>
+    <string name="fav_opt_change_color">Change category color</string>
+    <string name="fav_color_dialog_title">Choose Category Color</string>
+    <string name="fav_color_default">Default (Obsidian Gold)</string>
     <string name="fav_opt_remove_category">Remove from favorites</string>
     <string name="fav_move_dialog_title">Move to Favorites Category</string>
     <string name="fav_move_no_other_categories">No other favorite categories available</string>

@@ -115,7 +115,7 @@ class HomeSourceAdapter(
 
         fun bind(playlist: Playlist) {
             boundPlaylist = playlist
-            tvName.text = playlist.name
+            com.example.ui.util.ArabicTypography.setText(tvName, playlist.name, bold = true)
             tvSub.text = "M3U ${playlist.sourceType} • Hold OK to rename"
             tvCount.text = "${playlist.channelCount} CH"
         }
@@ -154,7 +154,7 @@ class HomeSourceAdapter(
 
         fun bind(portal: StalkerPortal) {
             boundPortal = portal
-            tvName.text = portal.name
+            com.example.ui.util.ArabicTypography.setText(tvName, portal.name, bold = true)
         }
     }
 }

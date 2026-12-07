@@ -123,6 +123,9 @@ class CategoryAdapter(
         private val ivFavStar: ImageView = itemView.findViewById(R.id.iv_category_fav_star)
         private val tvCount: TextView = itemView.findViewById(R.id.tv_category_count)
         private var boundCategory: CategorySummary? = null
+        private var lastBoundAll: Boolean? = null
+        private var lastBoundFavorite: Boolean? = null
+        private var lastBoundCount: Int = -1
 
         init {
             FocusUtils.applyFocusHighlight(itemView, scale = 1.0f, elevationDp = 0f)
@@ -163,18 +166,23 @@ class CategoryAdapter(
 
         fun bind(category: CategorySummary) {
             boundCategory = category
-            tvName.text = category.name
-            tvCount.text = "${category.count} CH"
+            com.example.ui.util.ArabicTypography.setText(tvName, category.name, bold = true)
+            if (lastBoundCount != category.count) {
+                lastBoundCount = category.count
+                tvCount.text = "${category.count} CH"
+            }
 
             val isAllChannels = category.name == allChannelsLabel
-            if (isAllChannels) {
-                ivIcon.setImageResource(R.drawable.ic_star_filled)
-                tvCount.setBackgroundResource(R.drawable.bg_badge_gold)
-                tvCount.setTextColor(0xFF121212.toInt())
-            } else {
-                ivIcon.setImageResource(R.drawable.ic_nav_playlists)
-                tvCount.setBackgroundResource(R.drawable.bg_badge)
-                tvCount.setTextColor(ContextCompat.getColor(itemView.context, R.color.zen_gold))
+            if (lastBoundAll != isAllChannels) {
+                if (isAllChannels) {
+                    ivIcon.setImageResource(R.drawable.ic_star_filled)
+                    tvCount.setBackgroundResource(R.drawable.bg_badge_gold)
+                    tvCount.setTextColor(0xFF121212.toInt())
+                } else {
+                    ivIcon.setImageResource(R.drawable.ic_nav_playlists)
+                    tvCount.setBackgroundResource(R.drawable.bg_badge)
+                    tvCount.setTextColor(ContextCompat.getColor(itemView.context, R.color.zen_gold))
+                }
             }
 
             bindFavoriteState(category, animate = false)
@@ -183,6 +191,11 @@ class CategoryAdapter(
         fun bindFavoriteState(category: CategorySummary, animate: Boolean) {
             boundCategory = category
             val isAllChannels = category.name == allChannelsLabel
+            if (!animate && lastBoundAll == isAllChannels && lastBoundFavorite == category.isFavorite) {
+                return
+            }
+            lastBoundAll = isAllChannels
+            lastBoundFavorite = category.isFavorite
             when {
                 isAllChannels -> itemView.setBackgroundResource(R.drawable.bg_card_category_all)
                 category.isFavorite -> itemView.setBackgroundResource(R.drawable.bg_card_channel_fav)

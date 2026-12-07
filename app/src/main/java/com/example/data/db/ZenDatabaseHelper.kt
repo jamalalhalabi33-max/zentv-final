@@ -66,7 +66,7 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
 
     companion object {
         private const val DATABASE_NAME = "zentv.db"
-        private const val DATABASE_VERSION = 11
+        private const val DATABASE_VERSION = 12
 
         const val TABLE_PLAYLISTS = "playlists"
         const val TABLE_FAVORITE_CHANNELS = "favorite_channels"
@@ -111,6 +111,7 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
         private const val COL_FC_IS_ALL_CHANNELS = "is_all_channels"
         private const val COL_FC_CHANNEL_COUNT = "channel_count"
         private const val COL_FC_CREATED_AT = "created_at"
+        private const val COL_FC_COLOR_KEY = "color_key"
 
         @Volatile
         private var instance: ZenDatabaseHelper? = null
@@ -213,7 +214,8 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
                 $COL_FC_DISPLAY_NAME TEXT,
                 $COL_FC_IS_ALL_CHANNELS INTEGER NOT NULL DEFAULT 0,
                 $COL_FC_CHANNEL_COUNT INTEGER NOT NULL DEFAULT 0,
-                $COL_FC_CREATED_AT INTEGER NOT NULL
+                $COL_FC_CREATED_AT INTEGER NOT NULL,
+                $COL_FC_COLOR_KEY TEXT
             )
             """.trimIndent()
         )
@@ -266,6 +268,10 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
         }
         if (oldVersion < 11) {
             ensureColumnExists(db, TABLE_STALKER_PORTALS, "stb_model", "TEXT NOT NULL DEFAULT 'MAG424'")
+        }
+        if (oldVersion < 12) {
+            ensureColumnExists(db, TABLE_FAVORITE_CATEGORIES, COL_FC_COLOR_KEY, "TEXT")
+            ensureColumnExists(db, TABLE_STALKER_FAVORITES, "color_key", "TEXT")
         }
     }
 
@@ -324,7 +330,8 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
                 logo_url TEXT,
                 has_provider_logo INTEGER NOT NULL DEFAULT 0,
                 ai_logo_status INTEGER NOT NULL DEFAULT 0,
-                created_at INTEGER NOT NULL
+                created_at INTEGER NOT NULL,
+                color_key TEXT
             )
             """.trimIndent()
         )
@@ -952,6 +959,7 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
             val allIdx = it.getColumnIndexOrThrow(COL_FC_IS_ALL_CHANNELS)
             val countIdx = it.getColumnIndexOrThrow(COL_FC_CHANNEL_COUNT)
             val timeIdx = it.getColumnIndexOrThrow(COL_FC_CREATED_AT)
+            val colorIdx = it.getColumnIndex(COL_FC_COLOR_KEY)
 
             while (it.moveToNext()) {
                 list.add(
@@ -963,7 +971,8 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
                         isAllChannels = it.getInt(allIdx) == 1,
                         channelCount = it.getInt(countIdx),
                         createdAt = it.getLong(timeIdx),
-                        displayName = if (dispIdx >= 0) it.getString(dispIdx) else null
+                        displayName = if (dispIdx >= 0) it.getString(dispIdx) else null,
+                        colorKey = if (colorIdx >= 0 && !it.isNull(colorIdx)) it.getString(colorIdx) else null
                     )
                 )
             }
@@ -976,6 +985,15 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
         if (trimmed.isEmpty()) return false
         val db = writableDatabase
         val cv = ContentValues().apply { put(COL_FC_DISPLAY_NAME, trimmed) }
+        return db.update(TABLE_FAVORITE_CATEGORIES, cv, "$COL_FC_ID = ?", arrayOf(favoriteCategoryId)) > 0
+    }
+
+    fun updateFavoriteCategoryColor(favoriteCategoryId: String, colorKey: String?): Boolean {
+        val clean = colorKey?.trim()?.takeIf { it.isNotEmpty() }
+        val db = writableDatabase
+        val cv = ContentValues().apply {
+            if (clean != null) put(COL_FC_COLOR_KEY, clean) else putNull(COL_FC_COLOR_KEY)
+        }
         return db.update(TABLE_FAVORITE_CATEGORIES, cv, "$COL_FC_ID = ?", arrayOf(favoriteCategoryId)) > 0
     }
 
@@ -1009,6 +1027,15 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
         if (trimmed.isEmpty()) return false
         val db = writableDatabase
         val cv = ContentValues().apply { put("name", trimmed) }
+        return db.update(TABLE_STALKER_FAVORITES, cv, "id = ?", arrayOf(favoriteId)) > 0
+    }
+
+    fun updateStalkerFavoriteColor(favoriteId: String, colorKey: String?): Boolean {
+        val clean = colorKey?.trim()?.takeIf { it.isNotEmpty() }
+        val db = writableDatabase
+        val cv = ContentValues().apply {
+            if (clean != null) put("color_key", clean) else putNull("color_key")
+        }
         return db.update(TABLE_STALKER_FAVORITES, cv, "id = ?", arrayOf(favoriteId)) > 0
     }
 
@@ -1365,6 +1392,7 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
             val serIdx = it.getColumnIndexOrThrow("series_number")
             val logoIdx = it.getColumnIndexOrThrow("logo_url")
             val timeIdx = it.getColumnIndexOrThrow("created_at")
+            val colorIdx = it.getColumnIndex("color_key")
 
             while (it.moveToNext()) {
                 val mt = try {
@@ -1392,7 +1420,8 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
                         parentCmd = it.getString(pCmdIdx),
                         seriesNumber = it.getInt(serIdx),
                         logoUrl = it.getString(logoIdx),
-                        createdAt = it.getLong(timeIdx)
+                        createdAt = it.getLong(timeIdx),
+                        colorKey = if (colorIdx >= 0 && !it.isNull(colorIdx)) it.getString(colorIdx) else null
                     )
                 )
             }
@@ -1786,7 +1815,9 @@ class ZenDatabaseHelper(context: Context) : SQLiteOpenHelper(
                 )
             }
         }
-        return out
+        return out.sortedWith { a, b ->
+            com.example.data.model.FavoriteCategorySort.compareTitles(a.title, b.title)
+        }
     }
 
     private fun resolveCachedItemWhereClause(itemKey: String): Pair<String, Array<String>> {

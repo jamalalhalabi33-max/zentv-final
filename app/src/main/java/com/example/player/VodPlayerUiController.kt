@@ -31,6 +31,7 @@ import com.example.ai.SubtitleCueNormalizer
 import com.example.ai.SubtitleExtractor
 import com.example.ai.SubtitleLanguage
 import com.example.ai.TimedSubtitleCue
+import com.example.ui.util.ArabicTypography
 import com.example.ui.util.MobileScreenHelper
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -110,7 +111,8 @@ class VodPlayerUiController(
     init {
         legacyErrorOverlay.visibility = View.GONE
         btnDecoder.visibility = View.GONE
-        tvTitle.text = streamTitle.ifBlank { activity.getString(R.string.app_name) }
+        ArabicTypography.setText(tvTitle, streamTitle.ifBlank { activity.getString(R.string.app_name) }, bold = true)
+        playerView.setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
         configureSubtitleViewAppearance(aiSubtitleView)
         configureSubtitleViewAppearance(playerView.subtitleView)
 
@@ -192,8 +194,13 @@ class VodPlayerUiController(
         showController(focusPlayPause = true)
     }
 
-    private fun configureSubtitleViewAppearance(subView: SubtitleView?) {
+    private fun configureSubtitleViewAppearance(subView: SubtitleView?, useArabicFont: Boolean = false) {
         if (subView == null) return
+        val typeface = if (useArabicFont) {
+            ArabicTypography.getCairoBold(activity) ?: Typeface.DEFAULT_BOLD
+        } else {
+            Typeface.DEFAULT_BOLD
+        }
         subView.setStyle(
             CaptionStyleCompat(
                 Color.WHITE,
@@ -201,7 +208,7 @@ class VodPlayerUiController(
                 Color.TRANSPARENT,
                 CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW,
                 Color.BLACK,
-                Typeface.DEFAULT_BOLD
+                typeface
             )
         )
         subView.setFractionalTextSize(SubtitleView.DEFAULT_TEXT_SIZE_FRACTION * 1.08f)
@@ -210,6 +217,7 @@ class VodPlayerUiController(
 
     fun updatePlayerView(newPlayerView: PlayerView) {
         this.playerView = newPlayerView
+        newPlayerView.setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
         configureSubtitleViewAppearance(newPlayerView.subtitleView)
         newPlayerView.subtitleView?.visibility = View.GONE
         aiSubtitleView.visibility = View.VISIBLE
@@ -289,6 +297,8 @@ class VodPlayerUiController(
         if (clean == null) {
             aiSubtitleView.setCues(emptyList())
         } else {
+            val isArabicCue = activeLanguage == SubtitleLanguage.ARABIC || ArabicTypography.containsArabic(clean)
+            configureSubtitleViewAppearance(aiSubtitleView, useArabicFont = isArabicCue)
             aiSubtitleView.setCues(listOf(Cue.Builder().setText(clean).build()))
         }
     }
@@ -581,6 +591,7 @@ class VodPlayerUiController(
         activeLanguage = language
         lastNativeRenderedLines = emptyList()
         lastDisplayedSubText = null
+        configureSubtitleViewAppearance(aiSubtitleView, useArabicFont = (language == SubtitleLanguage.ARABIC))
         aiSubtitleView.setCues(emptyList())
 
         // Ensure player subtitle demuxing feeds already-buffered subtitle samples into liveCueBuffer
@@ -760,6 +771,7 @@ class VodPlayerUiController(
         rawTimedCues = emptyList()
         displayedTranslatedCues = emptyList()
         lastDisplayedSubText = null
+        configureSubtitleViewAppearance(aiSubtitleView, useArabicFont = false)
         aiSubtitleView.setCues(emptyList())
         updateTranslateButtonUi()
     }

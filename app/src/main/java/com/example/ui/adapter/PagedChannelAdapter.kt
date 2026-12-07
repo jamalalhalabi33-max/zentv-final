@@ -107,7 +107,7 @@ class PagedChannelAdapter(
         private val ivFavStar: ImageView = itemView.findViewById(R.id.iv_fav_star)
 
         private var boundChannel: Channel? = null
-        private var lastBoundFavorite: Boolean? = false
+        private var lastBoundFavorite: Boolean? = null
 
         init {
             FocusUtils.applyFocusHighlight(cardRoot, scale = 1.0f, elevationDp = 0f)
@@ -162,7 +162,7 @@ class PagedChannelAdapter(
 
         fun bind(channel: Channel) {
             boundChannel = channel
-            tvName.text = channel.name
+            com.example.ui.util.ArabicTypography.setText(tvName, channel.name, bold = true)
             bindFavoriteState(channel.isFavorite)
         }
 

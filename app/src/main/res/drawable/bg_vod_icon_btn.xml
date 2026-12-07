@@ -2,20 +2,20 @@
 <selector xmlns:android="http://schemas.android.com/apk/res/android">
     <item android:state_focused="true">
         <shape android:shape="oval">
-            <solid android:color="#D4AF37" />
-            <stroke android:width="2.5dp" android:color="#FFFFFF" />
+            <solid android:color="#EB2A2210" />
+            <stroke android:width="2.5dp" android:color="#FFE27A" />
         </shape>
     </item>
     <item android:state_pressed="true">
         <shape android:shape="oval">
-            <solid android:color="#8C6D33" />
-            <stroke android:width="1.5dp" android:color="#D4AF37" />
+            <solid android:color="#EB382D16" />
+            <stroke android:width="2dp" android:color="#FFE27A" />
         </shape>
     </item>
     <item>
         <shape android:shape="oval">
-            <solid android:color="#CC1E1E1E" />
-            <stroke android:width="1.2dp" android:color="#4DD4AF37" />
+            <solid android:color="#D6181818" />
+            <stroke android:width="1.2dp" android:color="#5CD4AF37" />
         </shape>
     </item>
 </selector>

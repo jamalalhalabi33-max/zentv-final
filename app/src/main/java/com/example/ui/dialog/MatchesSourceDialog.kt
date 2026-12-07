@@ -196,7 +196,7 @@ class MatchesSourceDialog(
             val ctx = holder.itemView.context
             val isSelected = opt.id == selectedId
             holder.itemView.isSelected = isSelected
-            holder.tvName.text = opt.displayTitle
+            com.example.ui.util.ArabicTypography.setText(holder.tvName, opt.displayTitle, bold = true)
             holder.tvName.setTextColor(
                 ContextCompat.getColor(ctx, if (isSelected) R.color.zen_gold else R.color.zen_text_primary)
             )
