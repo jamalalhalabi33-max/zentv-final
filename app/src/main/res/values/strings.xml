@@ -106,4 +106,20 @@
     <string name="bein_pick_category_empty">No Favorite categories found. Star your beIN SPORTS category in Home first.</string>
     <string name="bein_setup_required_toast">Select your beIN SPORTS 1–9 Favorites category first</string>
     <string name="bein_channel_missing_toast">beIN SPORTS %1$d was not found in the selected Favorites category</string>
+    <string name="fav_color_custom_hex">Custom Hex Color</string>
+    <string name="fav_hex_dialog_title">Custom Hex Color</string>
+    <string name="fav_hex_dialog_label">Enter hex color (#RRGGBB)</string>
+    <string name="fav_hex_dialog_hint">#E91E63</string>
+    <string name="fav_hex_invalid">Enter a valid hex color (e.g. #E91E63 or FF6B00)</string>
+    <string name="fav_add_menu_title">Favorites Options</string>
+    <string name="fav_opt_add_to_favorites">Add to Favorites</string>
+    <string name="fav_opt_remove_from_favorites">Remove from Favorites</string>
+    <string name="fav_opt_add_to_category">Add to Favorite Category</string>
+    <string name="fav_add_category_dialog_title">Choose Favorite Category</string>
+    <string name="fav_add_category_empty">No favorite categories yet. Long-press a category bar to add one first.</string>
+    <string name="fav_added_to_category_toast">Added to %1$s</string>
+    <string name="fav_already_in_category_toast">Already in %1$s</string>
+    <string name="fav_opt_remove_4k_8k">Remove 4K &amp; 8K channels</string>
+    <string name="fav_removed_4k_8k_toast">Removed %1$d 4K/8K channels</string>
+    <string name="fav_no_4k_8k_toast">No 4K or 8K channels found in this category</string>
 </resources>

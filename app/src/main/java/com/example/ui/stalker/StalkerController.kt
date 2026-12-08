@@ -163,7 +163,12 @@ class StalkerController(
         onCategoryClick = { category -> openCategory(category) },
         onCategoryLongClick = { category, pos -> toggleCategoryFavorite(category, pos) },
         onMediaClick = { item, pos -> onMediaItemActivated(item, pos) },
-        onMediaLongClick = { item, pos -> toggleMediaFavorite(item, pos) }
+        onMediaLongClick = { item, pos -> toggleMediaFavorite(item, pos) },
+        onNearEndReached = {
+            if (level >= 3 && hasMore && !loadingMore && showingCachedFavCategoryId == null) {
+                loadNextPage()
+            }
+        }
     )
 
     init {
@@ -764,10 +769,13 @@ class StalkerController(
         val isFav = category.isFavorite || (portalId.isNotEmpty() && db.isStalkerFavorite(portalId, category.mediaType, StalkerItemKind.CATEGORY, category.id))
         val favId = if (portalId.isNotEmpty()) db.buildStalkerFavoriteId(portalId, category.mediaType, StalkerItemKind.CATEGORY, category.id) else null
 
-        val useCachedLogos = (cachedMode || isFav) && category.mediaType == StalkerMediaType.ITV
-        showingCachedFavCategoryId = if (useCachedLogos) favId else null
-        adapter.showCachedChannelLogos = useCachedLogos
-        adapter.hideFavoriteStars = useCachedLogos || isFav
+        val hasLocalCatItems = favId != null &&
+            (db.hasCachedFavoriteCategoryItems(favId) || db.isFavoriteCategoryMaterialized(favId))
+        val useCachedCategoryMode = (cachedMode || isFav) &&
+            (category.mediaType == StalkerMediaType.ITV || hasLocalCatItems)
+        showingCachedFavCategoryId = if (useCachedCategoryMode) favId else null
+        adapter.showCachedChannelLogos = useCachedCategoryMode && category.mediaType == StalkerMediaType.ITV
+        adapter.hideFavoriteStars = useCachedCategoryMode || isFav
         activeCategory = if (category.isFavorite == isFav) category else category.copy(isFavorite = isFav)
         activeShow = null
         activeSeason = null
@@ -780,9 +788,7 @@ class StalkerController(
         onTopBarUpdate()
         onStateChanged?.invoke()
 
-        if (useCachedLogos && favId != null &&
-            (db.hasCachedFavoriteCategoryItems(favId) || db.isFavoriteCategoryMaterialized(favId))
-        ) {
+        if (useCachedCategoryMode && favId != null && hasLocalCatItems) {
             displayCachedFavoriteCategory(favId, focusGrid = focusGrid)
             ChannelLogoEnricher.enqueueMissingLogos(activity, activity.lifecycleScope, priorityFavCategoryId = favId) {
                 refreshVisibleCachedCategoryLogos()
@@ -1009,7 +1015,19 @@ class StalkerController(
 
                 var latestPortal = portal
                 var rawJson = withContext(Dispatchers.IO) {
-                    db.playlistCache.getStalkerCache(cacheKey)
+                    db.playlistCache.getStalkerCache(cacheKey)?.takeIf { cachedStr ->
+                        StalkerPortalClient.parseOrderedListJson(
+                            jsonText = cachedStr,
+                            portalId = portal.id,
+                            portalOrigin = origin,
+                            mediaType = activeMediaType,
+                            categoryId = catId,
+                            fallbackParentCmd = activeSeason?.cmd?.ifBlank { activeShow?.cmd } ?: activeShow?.cmd ?: "",
+                            movieIdContext = effectiveMovieId,
+                            seasonIdContext = effectiveSeasonId,
+                            requestedPage = page
+                        ).items.isNotEmpty()
+                    }
                 }
                 if (rawJson == null) {
                     val (updatedPortal, fetched) = withContext(Dispatchers.IO) {
@@ -1030,7 +1048,20 @@ class StalkerController(
                     cachedPortals = null
                     rawJson = fetched
                     withContext(Dispatchers.IO) {
-                        db.playlistCache.putStalkerCache(cacheKey, portal.id, fetched)
+                        val quickCheck = StalkerPortalClient.parseOrderedListJson(
+                            jsonText = fetched,
+                            portalId = portal.id,
+                            portalOrigin = origin,
+                            mediaType = activeMediaType,
+                            categoryId = catId,
+                            fallbackParentCmd = activeSeason?.cmd?.ifBlank { activeShow?.cmd } ?: activeShow?.cmd ?: "",
+                            movieIdContext = effectiveMovieId,
+                            seasonIdContext = effectiveSeasonId,
+                            requestedPage = page
+                        )
+                        if (quickCheck.items.isNotEmpty()) {
+                            db.playlistCache.putStalkerCache(cacheKey, portal.id, fetched)
+                        }
                     }
                 }
 
@@ -1043,7 +1074,8 @@ class StalkerController(
                         categoryId = catId,
                         fallbackParentCmd = activeSeason?.cmd?.ifBlank { activeShow?.cmd } ?: activeShow?.cmd ?: "",
                         movieIdContext = effectiveMovieId,
-                        seasonIdContext = effectiveSeasonId
+                        seasonIdContext = effectiveSeasonId,
+                        requestedPage = page
                     )
                     var items = pageResult.items
                     if (items.isEmpty() && level >= 4 && !append) {
@@ -1056,8 +1088,10 @@ class StalkerController(
                         }
                     }
                     // Handle portals where get_all_channels returns every channel regardless of categoryId
+                    val isAllCategory = activeCategory?.isAllCategory == true ||
+                        StalkerPortalClient.isAllCategoryId(catId)
                     if (activeMediaType == StalkerMediaType.ITV &&
-                        catId != "*" &&
+                        !isAllCategory &&
                         page == 1 &&
                         items.any { it.categoryId == catId }
                     ) {
@@ -1200,6 +1234,15 @@ class StalkerController(
                                 }
                             }
                         }
+                    }
+                    if (hasMore &&
+                        newlyAdded.isNotEmpty() &&
+                        loadedItems.size < 42 &&
+                        level == 3 &&
+                        showingCachedFavCategoryId == null &&
+                        query.isBlank()
+                    ) {
+                        loadNextPage()
                     }
                 }
             } catch (e: Throwable) {
@@ -1631,18 +1674,30 @@ class StalkerController(
                         }
                         currentPortal = updated
                         rawJson = fetched
-                        db.playlistCache.putStalkerCache(cacheKey, portal.id, fetched)
+                        val quickCheck = StalkerPortalClient.parseOrderedListJson(
+                            jsonText = fetched,
+                            portalId = portal.id,
+                            portalOrigin = origin,
+                            mediaType = category.mediaType,
+                            categoryId = category.id,
+                            requestedPage = page
+                        )
+                        if (quickCheck.items.isNotEmpty()) {
+                            db.playlistCache.putStalkerCache(cacheKey, portal.id, fetched)
+                        }
                     }
                     val parsed = StalkerPortalClient.parseOrderedListJson(
                         jsonText = rawJson,
                         portalId = portal.id,
                         portalOrigin = origin,
                         mediaType = category.mediaType,
-                        categoryId = category.id
+                        categoryId = category.id,
+                        requestedPage = page
                     )
                     var pageItems = parsed.items
                     if (category.mediaType == StalkerMediaType.ITV &&
-                        category.id != "*" &&
+                        !category.isAllCategory &&
+                        !StalkerPortalClient.isAllCategoryId(category.id) &&
                         page == 1 &&
                         pageItems.any { it.categoryId == category.id }
                     ) {
@@ -1747,6 +1802,89 @@ class StalkerController(
         }
     }
 
+    fun cancelCategoryCacheJob(favKey: String) {
+        categoryCacheJobs.remove(favKey)?.cancel()
+    }
+
+    suspend fun ensureCategoryMaterializedBeforeMutation(favId: String) {
+        withContext(Dispatchers.IO) {
+            if (db.hasCachedFavoriteCategoryItems(favId) || db.isFavoriteCategoryMaterialized(favId)) {
+                return@withContext
+            }
+            val stkCat = db.getStalkerFavorites().firstOrNull {
+                it.id == favId && it.itemKind == StalkerItemKind.CATEGORY
+            } ?: return@withContext
+            val portal = db.getStalkerPortalById(stkCat.portalId) ?: return@withContext
+            val origin = StalkerPortalClient.extractPortalOrigin(portal.endpointUrl ?: portal.portalUrl)
+            val collected = ArrayList<StalkerMediaItem>(128)
+            val seenKeys = HashSet<String>()
+            var currentPortal = portal
+            var page = 1
+            val maxPages = 10
+            val maxItems = 1000
+            val isAllCat = StalkerPortalClient.isAllCategoryId(stkCat.categoryId)
+
+            while (page <= maxPages && collected.size < maxItems) {
+                val cacheKey = "list_v2:${portal.id}:${stkCat.mediaType.apiType}:${stkCat.categoryId}:::p$page"
+                var rawJson = db.playlistCache.getStalkerCache(cacheKey)
+                if (rawJson == null) {
+                    val (updated, fetched) = stalkerClient.fetchOrderedListRaw(
+                        portal = currentPortal,
+                        mediaType = stkCat.mediaType,
+                        categoryId = stkCat.categoryId,
+                        page = page
+                    ) { hs ->
+                        db.updateStalkerPortalSession(portal.id, hs.endpointUrl, hs.token, hs.stbModel)
+                    }
+                    currentPortal = updated
+                    rawJson = fetched
+                    val quickCheck = StalkerPortalClient.parseOrderedListJson(
+                        jsonText = fetched,
+                        portalId = portal.id,
+                        portalOrigin = origin,
+                        mediaType = stkCat.mediaType,
+                        categoryId = stkCat.categoryId,
+                        requestedPage = page
+                    )
+                    if (quickCheck.items.isNotEmpty()) {
+                        db.playlistCache.putStalkerCache(cacheKey, portal.id, fetched)
+                    }
+                }
+                val parsed = StalkerPortalClient.parseOrderedListJson(
+                    jsonText = rawJson,
+                    portalId = portal.id,
+                    portalOrigin = origin,
+                    mediaType = stkCat.mediaType,
+                    categoryId = stkCat.categoryId,
+                    requestedPage = page
+                )
+                var pageItems = parsed.items
+                if (stkCat.mediaType == StalkerMediaType.ITV &&
+                    !isAllCat &&
+                    page == 1 &&
+                    pageItems.any { it.categoryId == stkCat.categoryId }
+                ) {
+                    pageItems = pageItems.filter { it.categoryId == stkCat.categoryId }
+                }
+                if (pageItems.isEmpty()) break
+                var addedInPage = 0
+                for (item in pageItems) {
+                    if (collected.size >= maxItems) break
+                    val key = "${item.kind.name}:${item.id}:${item.seriesNumber}"
+                    if (seenKeys.add(key)) {
+                        collected.add(item)
+                        addedInPage++
+                    }
+                }
+                if (!parsed.hasMore || addedInPage == 0) break
+                page++
+            }
+            if (collected.isNotEmpty()) {
+                db.saveCachedFavoriteCategoryStalkerItems(favId, currentPortal, collected, overwriteExisting = false)
+            }
+        }
+    }
+
     private fun toggleMediaFavorite(item: StalkerMediaItem, position: Int) {
         val cachedFavId = showingCachedFavCategoryId
         if (cachedFavId != null) {
@@ -1754,6 +1892,32 @@ class StalkerController(
             return
         }
         val portal = activePortal ?: return
+        activity.lifecycleScope.launch {
+            val isFavNow = withContext(Dispatchers.IO) {
+                db.isStalkerFavorite(portal.id, item.mediaType, item.kind, item.id)
+            }
+            if (activity.isFinishing || activity.isDestroyed) return@launch
+            val subtitle = activeCategory?.title ?: portal.name
+            com.example.ui.FavoriteMenuDialogs.showAddToFavoriteMenu(
+                activity = activity,
+                itemTitle = item.name,
+                itemSubtitle = subtitle,
+                isAlreadyFavorite = isFavNow,
+                onToggleDirectFavorite = {
+                    performToggleMediaFavorite(portal, item, position)
+                },
+                onAddToFavoriteCategory = {
+                    showChooseFavoriteCategoryForStalkerItem(portal, item)
+                }
+            )
+        }
+    }
+
+    private fun performToggleMediaFavorite(
+        portal: StalkerPortal,
+        item: StalkerMediaItem,
+        position: Int
+    ) {
         val favKey = db.buildStalkerFavoriteId(portal.id, item.mediaType, item.kind, item.id)
         if (!inFlightFavKeys.add(favKey)) return
 
@@ -1800,9 +1964,65 @@ class StalkerController(
                         }
                     }
                 }
-
             } finally {
                 inFlightFavKeys.remove(favKey)
+            }
+        }
+    }
+
+    private fun showChooseFavoriteCategoryForStalkerItem(
+        portal: StalkerPortal,
+        item: StalkerMediaItem
+    ) {
+        activity.lifecycleScope.launch {
+            val destinations = withContext(Dispatchers.IO) {
+                db.getFavoriteCategoryDestinations("", activity.getString(R.string.category_all))
+            }
+            if (activity.isFinishing || activity.isDestroyed) return@launch
+            com.example.ui.FavoriteMenuDialogs.showChooseFavoriteCategoryDialog(
+                activity = activity,
+                channelName = item.name,
+                destinations = destinations
+            ) { dest ->
+                activity.lifecycleScope.launch {
+                    if (dest.sourceType == "STALKER") {
+                        cancelCategoryCacheJob(dest.favCategoryId)
+                        ensureCategoryMaterializedBeforeMutation(dest.favCategoryId)
+                    }
+                    val addRes = withContext(Dispatchers.IO) {
+                        db.addStalkerItemToFavoriteCategory(dest.favCategoryId, portal, item)
+                    }
+                    if (addRes.alreadyExists) {
+                        android.widget.Toast.makeText(
+                            activity,
+                            activity.getString(R.string.fav_already_in_category_toast, dest.title),
+                            android.widget.Toast.LENGTH_SHORT
+                        ).show()
+                        return@launch
+                    }
+                    if (addRes.added) {
+                        onFavoritesDirty()
+                        android.widget.Toast.makeText(
+                            activity,
+                            activity.getString(R.string.fav_added_to_category_toast, dest.title),
+                            android.widget.Toast.LENGTH_SHORT
+                        ).show()
+                        val loader = TvImageLoader.get(activity)
+                        val headers = StalkerPortalClient.buildImageHeaders(portal)
+                        loader.cacheFavoriteLogo(activity, addRes.logoUrl)
+                        activity.lifecycleScope.launch(Dispatchers.IO) {
+                            loader.cacheFavoriteLogoPermanently(activity, addRes.logoUrl, headers)
+                            ChannelLogoEnricher.enqueueMissingLogos(
+                                context = activity,
+                                scope = activity.lifecycleScope,
+                                priorityFavCategoryId = dest.favCategoryId
+                            ) {
+                                refreshVisibleCachedCategoryLogos()
+                                onFavoritesDirty()
+                            }
+                        }
+                    }
+                }
             }
         }
     }

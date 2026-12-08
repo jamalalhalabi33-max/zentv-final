@@ -101,9 +101,13 @@ object FootballTeamLogoResolver {
             .trim()
     }
 
+    private val SAFE_NATIONALITY_SUFFIX_REGEX =
+        Regex("""\s+(?:الانجليزي|الاسباني|الالماني|الايطالي|الفرنسي|البرتغالي|الهولندي|التركي|الاسكتلندي|البلجيكي|الروسي|اليوناني|fc|sc|cf|ac)$""")
+
     /**
      * Looks up a verified transparent PNG URL from the built-in Arabic/English club & national
-     * team table without performing network I/O.
+     * team table without performing network I/O. Avoids unsafe substring collisions (e.g.
+     * "الأهلي السعودي" vs "الأهلي" or "إنتر ميامي" vs "إنتر").
      */
     fun lookupBuiltInPngUrl(rawTeamName: String): String? {
         val norm = normalizeTeamName(rawTeamName)
@@ -113,25 +117,18 @@ object FootballTeamLogoResolver {
         BUILT_IN_ESPN_IDS[norm]?.let { return "${ESPN_CDN_BASE}$it.png" }
         BUILT_IN_ESPN_IDS[noAl]?.let { return "${ESPN_CDN_BASE}$it.png" }
 
-        // Fuzzy token match against built-in keys when phrasing differs (e.g. "مانشستر يونايتد الإنجليزي")
-        var bestId: String? = null
-        var bestScore = 0.0
-        for ((key, id) in BUILT_IN_ESPN_IDS) {
-            if (norm.contains(key) && key.length >= 5) {
-                val score = key.length.toDouble() / norm.length.toDouble()
-                if (score > bestScore && score >= 0.45) {
-                    bestScore = score
-                    bestId = id
-                }
-            } else if (key.contains(norm) && norm.length >= 5) {
-                val score = norm.length.toDouble() / key.length.toDouble()
-                if (score > bestScore && score >= 0.65) {
-                    bestScore = score
-                    bestId = id
-                }
-            }
+        // Only retry after removing non-disambiguating nationality/suffix descriptors
+        // (e.g., "مانشستر يونايتد الإنجليزي" -> "مانشستر يونايتد") or leading "fc/sc ".
+        val trimmedSuffix = norm
+            .replace(SAFE_NATIONALITY_SUFFIX_REGEX, "")
+            .replace(Regex("""^(?:fc|sc|cf|ac)\s+"""), "")
+            .trim()
+        if (trimmedSuffix.isNotEmpty() && trimmedSuffix != norm) {
+            BUILT_IN_ESPN_IDS[trimmedSuffix]?.let { return "${ESPN_CDN_BASE}$it.png" }
+            val trimmedNoAl = stripArabicDefiniteArticle(trimmedSuffix)
+            BUILT_IN_ESPN_IDS[trimmedNoAl]?.let { return "${ESPN_CDN_BASE}$it.png" }
         }
-        return bestId?.let { "${ESPN_CDN_BASE}$it.png" }
+        return null
     }
 
     /**
@@ -408,33 +405,58 @@ object FootballTeamLogoResolver {
             clean.startsWith("https://", ignoreCase = true) -> clean
             else -> ""
         }
-        return if (normalized.endsWith(".svg", ignoreCase = true)) "" else normalized
+        if (normalized.isEmpty()) return ""
+        val lower = normalized.lowercase(Locale.US)
+        if (lower.endsWith(".svg") ||
+            lower.contains("no-club") ||
+            lower.contains("no_club") ||
+            lower.contains("noclub") ||
+            lower.contains("placeholder") ||
+            lower.contains("default-team") ||
+            lower.contains("default_team") ||
+            lower.contains("/missing")
+        ) {
+            return ""
+        }
+        return normalized
     }
 
     private val GENERIC_MATCH_TOKENS = setOf(
         "city", "united", "real", "club", "fc", "cf", "sc", "al", "el", "sporting",
-        "de", "athletic", "town", "san", "saint", "ac", "as", "fk", "bk", "sk", "afc", "cd"
+        "de", "athletic", "town", "san", "saint", "ac", "as", "fk", "bk", "sk", "afc", "cd",
+        "inter", "ahli", "ahly"
     )
 
     private fun namesRoughlyMatch(queryNorm: String, candidateNorm: String): Boolean {
         if (queryNorm.isEmpty() || candidateNorm.isEmpty()) return false
         if (queryNorm == candidateNorm) return true
-        if (candidateNorm.contains(queryNorm) || queryNorm.contains(candidateNorm)) {
-            val shorterLen = minOf(queryNorm.length, candidateNorm.length)
-            if (shorterLen >= 4) return true
-        }
-        val qTokens = queryNorm.split(' ').filter { it.length >= 3 }.toSet()
-        val cTokens = candidateNorm.split(' ').filter { it.length >= 3 }.toSet()
+        val qTokens = queryNorm.split(' ').filter { it.length >= 2 }
+        val cTokens = candidateNorm.split(' ').filter { it.length >= 2 }
         if (qTokens.isEmpty() || cTokens.isEmpty()) return false
 
-        val qSpecific = qTokens - GENERIC_MATCH_TOKENS
-        val cSpecific = cTokens - GENERIC_MATCH_TOKENS
+        // Single-word vs multi-word: allow only if the shared word is a specific, unambiguous token
+        if (qTokens.size == 1 && cTokens.size > 1) {
+            val single = qTokens[0]
+            if (single in GENERIC_MATCH_TOKENS) return false
+            return cTokens.contains(single) && cTokens.size <= 3
+        }
+        if (cTokens.size == 1 && qTokens.size > 1) {
+            val single = cTokens[0]
+            if (single in GENERIC_MATCH_TOKENS) return false
+            return qTokens.contains(single) && qTokens.size <= 3
+        }
+
+        val qSet = qTokens.toSet()
+        val cSet = cTokens.toSet()
+        val qSpecific = qSet - GENERIC_MATCH_TOKENS
+        val cSpecific = cSet - GENERIC_MATCH_TOKENS
         if (qSpecific.isNotEmpty() && cSpecific.isNotEmpty()) {
             val specificOverlap = qSpecific.intersect(cSpecific).size
-            return specificOverlap >= 1 && (specificOverlap.toFloat() / minOf(qSpecific.size, cSpecific.size)) >= 0.5f
+            return specificOverlap >= 1 &&
+                specificOverlap == minOf(qSpecific.size, cSpecific.size)
         }
-        val overlap = qTokens.intersect(cTokens).size
-        return overlap >= 2 && (overlap.toFloat() / minOf(qTokens.size, cTokens.size)) >= 0.6f
+        val overlap = qSet.intersect(cSet).size
+        return overlap >= 2 && overlap == minOf(qSet.size, cSet.size)
     }
 
     /**
@@ -651,7 +673,7 @@ object FootballTeamLogoResolver {
         addTeam("664", "الإمارات", "الامارات", "uae", "united arab emirates")
         addTeam("627", "البحرين", "bahrain")
         addTeam("641", "عمان", "سلطنة عمان", "oman")
-        addTeam("629", "مصر", "كوت ديفوار", "ivory coast")
+        addTeam("629", "كوت ديفوار", "ساحل العاج", "ivory coast", "cote divoire")
         addTeam("656", "السنغال", "senegal")
         addTeam("650", "نيجيريا", "nigeria")
         addTeam("626", "الكاميرون", "cameroon")

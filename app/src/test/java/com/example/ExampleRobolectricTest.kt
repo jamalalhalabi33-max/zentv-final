@@ -5563,8 +5563,8 @@ class ExampleRobolectricTest {
         assertEquals("dusty_rose", dustyRose.key)
         // Focus border is vibrant pink
         assertEquals(0xFFFF7597.toInt(), dustyRose.cardFocusBorderColor)
-        // Background card fill is dark so the bar shape remains constant and never collapses
-        assertEquals(0xFF20191B.toInt(), dustyRose.cardFillColor)
+        // Rich saturated fill preserves crisp >= 4.5 contrast across rest and focus states
+        assertEquals(0xFF7D2849.toInt(), dustyRose.cardFillColor)
 
         // 2. Favorite category card layout has no indicator/badge icons, leaving only centered category name
         val card = android.view.LayoutInflater.from(context)
@@ -5724,5 +5724,139 @@ class ExampleRobolectricTest {
         assertEquals(0x47.toByte(), buf[0])
         assertEquals(0x22.toByte(), buf[1])
         ds.close()
+    }
+
+    @Test
+    fun `bein Arabic matches resolve logos from Default Matches tvsiir source with strict anti-collision matching`() {
+        // 1. Canonical Arabic -> Default English pair match works cleanly with tvsiir.co logos
+        val defaultMatches = listOf(
+            com.example.data.matches.SportMatch(
+                id = "def_1",
+                externalMatchId = "101",
+                homeName = "Arsenal",
+                awayName = "Chelsea",
+                homeLogo = "https://tvsiir.co/images/arsenal.png",
+                awayLogo = "https://tvsiir.co/images/chelsea.png",
+                rawTimeText = "20:00",
+                startEpochMs = 1_700_000_000_000L,
+                localTimeText = "20:00",
+                status = com.example.data.matches.MatchStatus.LIVE,
+                watchUrl = ""
+            ),
+            com.example.data.matches.SportMatch(
+                id = "def_2",
+                externalMatchId = "102",
+                homeName = "Al-Hilal",
+                awayName = "Al-Ahli Saudi",
+                homeLogo = "https://tvsiir.co/images/hilal.png",
+                awayLogo = "https://tvsiir.co/images/ahli_saudi.png",
+                rawTimeText = "21:00",
+                startEpochMs = 1_700_003_600_000L,
+                localTimeText = "21:00",
+                status = com.example.data.matches.MatchStatus.NOT_STARTED,
+                watchUrl = ""
+            )
+        )
+        val index = com.example.data.matches.BeinArabicEpgRepository.buildDefaultLogoIndex(defaultMatches)
+        val (arsenalLogo, chelseaLogo) = com.example.data.matches.BeinArabicEpgRepository.resolveLogosFromDefaultIndex(
+            homeName = "آرسنال",
+            awayName = "تشيلسي",
+            index = index
+        )
+        assertEquals("https://tvsiir.co/images/arsenal.png", arsenalLogo)
+        assertEquals("https://tvsiir.co/images/chelsea.png", chelseaLogo)
+
+        // 2. Egypt vs Ivory Coast bug is fixed and Saudi Al-Ahli does NOT collide with Cairo Al Ahly
+        val egypt = com.example.data.matches.FootballTeamLogoResolver.lookupBuiltInPngUrl("مصر")
+        val ahlyCairo = com.example.data.matches.FootballTeamLogoResolver.lookupBuiltInPngUrl("الأهلي المصري")
+        val ahliSaudi = com.example.data.matches.FootballTeamLogoResolver.lookupBuiltInPngUrl("الأهلي السعودي")
+        assertTrue(egypt != null && egypt.endsWith("/458.png"))
+        assertNotEquals(ahlyCairo, ahliSaudi)
+    }
+
+    @Test
+    fun `custom hex colors adapt contrast and focus outlines and iOS squircle drawables render cleanly`() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+
+        // 1. All hex formats parse cleanly
+        assertEquals(0xFFE91E63.toInt(), com.example.ui.FavoriteCategoryPalette.parseCustomHexColor("#E91E63"))
+        assertEquals(0xFFE91E63.toInt(), com.example.ui.FavoriteCategoryPalette.parseCustomHexColor("E91E63"))
+        assertEquals(0xFFFF8800.toInt(), com.example.ui.FavoriteCategoryPalette.parseCustomHexColor("#F80"))
+        assertEquals(0xFF00AAFF.toInt(), com.example.ui.FavoriteCategoryPalette.parseCustomHexColor("#FF00AAFF"))
+        val semiTransparent = com.example.ui.FavoriteCategoryPalette.parseCustomHexColor("#8000AAFF")!!
+        assertEquals(255, android.graphics.Color.alpha(semiTransparent))
+        assertTrue(android.graphics.Color.blue(semiTransparent) > android.graphics.Color.red(semiTransparent))
+        assertNull(com.example.ui.FavoriteCategoryPalette.parseCustomHexColor("not-a-hex"))
+
+        // 2. Extreme bright/dark custom hexes adapt ink >= 4.5 contrast on rest & focus + vibrant visible outline
+        for (hex in listOf("#000000", "#FFFFFF", "#FFEB3B", "#00E5FF", "#E91E63", "#1E88E5")) {
+            val preset = com.example.ui.FavoriteCategoryPalette.resolve(hex)
+            assertTrue(preset.isCustomHex)
+            val restContrast = com.example.ui.FavoriteCategoryPalette.contrastRatio(preset.titleTextColor, preset.cardFillColor)
+            val focusContrast = com.example.ui.FavoriteCategoryPalette.contrastRatio(preset.titleTextColor, preset.cardFocusedFillColor)
+            assertTrue("$hex rest contrast $restContrast < 4.5", restContrast >= 4.5)
+            assertTrue("$hex focus contrast $focusContrast < 4.5", focusContrast >= 4.5)
+            assertTrue("$hex focus border should stand out from card fill", com.example.ui.FavoriteCategoryPalette.contrastRatio(preset.cardFocusBorderColor, preset.cardFocusedFillColor) >= 2.2)
+
+            val bg = com.example.ui.FavoriteCategoryPalette.createCardBackground(context, preset)
+            assertTrue(bg is android.graphics.drawable.StateListDrawable)
+            bg.setBounds(0, 0, 320, 84)
+            val bmp = android.graphics.Bitmap.createBitmap(320, 84, android.graphics.Bitmap.Config.ARGB_8888)
+            bg.draw(android.graphics.Canvas(bmp))
+            bmp.recycle()
+        }
+    }
+
+    @Test
+    fun `stalker All pagination continues without total_items and favorite category add and 4k8k cleanup work accurately`() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+
+        // 1. Stalker "All" entry detection & pagination when total_items is omitted/0
+        assertTrue(com.example.data.stalker.StalkerPortalClient.isAllCategoryId("0"))
+        assertTrue(com.example.data.stalker.StalkerPortalClient.isAllCategoryId("*"))
+        assertTrue(com.example.data.stalker.StalkerPortalClient.isAllCategoryEntry("0", "All Channels"))
+
+        val fakeRows = (1..14).joinToString(",") { idx ->
+            """{"id":"$idx","name":"Channel $idx","cmd":"ffmpeg http://live/$idx"}"""
+        }
+        val missingTotalJson = """{"js":{"total_items":0,"max_page_items":14,"cur_page":1,"data":[$fakeRows]}}"""
+        val page1 = com.example.data.stalker.StalkerPortalClient.parseOrderedListJson(
+            jsonText = missingTotalJson,
+            portalId = "p1",
+            portalOrigin = "http://portal.test",
+            mediaType = com.example.data.stalker.StalkerMediaType.ITV,
+            categoryId = "*",
+            requestedPage = 1
+        )
+        assertEquals(14, page1.items.size)
+        assertTrue("Missing/0 total_items with full page must set hasMore=true", page1.hasMore)
+
+        // 2. 4K/8K token detector excludes 24Kitchen / 4Kids while catching real 4K/8K channel names
+        assertTrue(ZenDatabaseHelper.is4kOr8kChannelName("beIN SPORTS 4K"))
+        assertTrue(ZenDatabaseHelper.is4kOr8kChannelName("Sky Sports [8K]"))
+        assertTrue(ZenDatabaseHelper.is4kOr8kChannelName("OSN Movies HD4K"))
+        assertTrue(ZenDatabaseHelper.is4kOr8kChannelName("4K Cinema"))
+        assertFalse(ZenDatabaseHelper.is4kOr8kChannelName("24Kitchen HD"))
+        assertFalse(ZenDatabaseHelper.is4kOr8kChannelName("4Kids TV"))
+
+        // 3. Single-item add to M3U favorite category deduplicates and removes 4K/8K cleanly
+        val db = ZenDatabaseHelper.getInstance(context)
+        db.toggleFavoriteCategory("pl_mix", "Main", "Sports", isAllChannels = false, channelCount = 0)
+        val favCatId = db.buildFavoriteCategoryId("pl_mix", "Sports", false)
+        val chKeep = Channel("ch_k1", "pl_mix", "Main", "24Kitchen HD", "https://cdn/24k.png", "Sports", "http://s/24k")
+        val ch4k = Channel("ch_4k", "pl_mix", "Main", "beIN SPORTS 4K", "https://cdn/b4k.png", "Sports", "http://s/b4k")
+        val ch8k = Channel("ch_8k", "pl_mix", "Main", "Canal+ [8K]", "https://cdn/c8k.png", "Sports", "http://s/c8k")
+
+        val r1 = db.addM3uChannelToFavoriteCategory(favCatId, chKeep)
+        val rDup = db.addM3uChannelToFavoriteCategory(favCatId, chKeep)
+        db.addM3uChannelToFavoriteCategory(favCatId, ch4k)
+        db.addM3uChannelToFavoriteCategory(favCatId, ch8k)
+        assertTrue(r1.added)
+        assertTrue(rDup.alreadyExists)
+
+        val (removedCount, _) = db.remove4k8kChannelsFromFavoriteCategory(favCatId)
+        assertEquals(2, removedCount)
+        val remaining = db.getCachedFavoriteCategoryM3uChannels(favCatId)
+        assertEquals(listOf("24Kitchen HD"), remaining.map { it.name })
     }
 }

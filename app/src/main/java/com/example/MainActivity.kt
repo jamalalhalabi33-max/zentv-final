@@ -36,6 +36,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
+import android.widget.Toast
 import android.widget.ViewFlipper
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AlertDialog
@@ -1522,7 +1523,7 @@ class MainActivity : FragmentActivity() {
                 lastPlayedChannelOrder = channel.sortOrder
                 playChannel(channel)
             },
-            onChannelToggleFavorite = { channel, pos -> toggleChannelFavoritePaged(channel, pos) }
+            onChannelToggleFavorite = { channel, pos -> showChannelAddToFavoriteMenu(channel, pos) }
         )
         cachedCategoryAdapter = ChannelAdapter(
             persistLogosInStorage = true,
@@ -1554,7 +1555,7 @@ class MainActivity : FragmentActivity() {
                 if (favCat != null) {
                     showCachedFavoriteCategoryChannelOptionsMenu(favCat, channel, pos)
                 } else {
-                    toggleChannelFavoritePaged(channel, pos)
+                    showChannelAddToFavoriteMenu(channel, pos)
                 }
             }
         )
@@ -3497,6 +3498,9 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun removeStalkerFavoriteFromTab(fav: StalkerFavorite) {
+        if (fav.itemKind == StalkerItemKind.CATEGORY) {
+            stalkerController.cancelCategoryCacheJob(fav.id)
+        }
         lifecycleScope.launch {
             val (removedLogo, catLogos) = withContext(Dispatchers.IO) {
                 val catUrls = if (fav.itemKind == StalkerItemKind.CATEGORY) {
@@ -3737,6 +3741,9 @@ class MainActivity : FragmentActivity() {
                     }
                 }
             },
+            onRemove4k8k = {
+                remove4k8kChannelsFromM3uCategory(favCat)
+            },
             onRemove = {
                 removeFavoriteCategoryFromTab(favCat)
             }
@@ -3808,10 +3815,158 @@ class MainActivity : FragmentActivity() {
                     }
                 }
             },
+            onRemove4k8k = if (fav.itemKind != StalkerItemKind.CATEGORY) null else {
+                {
+                    remove4k8kChannelsFromStalkerCategory(fav, position)
+                }
+            },
             onRemove = {
                 removeStalkerFavoriteFromTab(fav)
             }
         )
+    }
+
+    private fun remove4k8kChannelsFromM3uCategory(favCat: FavoriteCategory) {
+        m3uCategoryCacheJobs.remove(favCat.id)?.cancel()
+        lifecycleScope.launch {
+            val (removedCount, removedLogos) = withContext(Dispatchers.IO) {
+                db.remove4k8kChannelsFromFavoriteCategory(favCat.id)
+            }
+            if (removedLogos.isNotEmpty()) {
+                withContext(Dispatchers.IO) {
+                    val loader = TvImageLoader.get(this@MainActivity)
+                    for (logo in removedLogos) {
+                        if (!db.isLogoUrlStillReferencedInFavorites(logo)) {
+                            loader.evictLogo(logo, deletePermanent = true, context = this@MainActivity)
+                        }
+                    }
+                }
+            }
+            Toast.makeText(
+                this@MainActivity,
+                if (removedCount > 0) {
+                    getString(R.string.fav_removed_4k_8k_toast, removedCount)
+                } else {
+                    getString(R.string.fav_no_4k_8k_toast)
+                },
+                Toast.LENGTH_SHORT
+            ).show()
+            if (removedCount > 0) {
+                favoritesDirty = true
+                loadFavorites(focusGrid = true, restoreChannelId = favCat.id)
+            }
+        }
+    }
+
+    private fun remove4k8kChannelsFromStalkerCategory(fav: StalkerFavorite, position: Int) {
+        stalkerController.cancelCategoryCacheJob(fav.id)
+        lifecycleScope.launch {
+            stalkerController.ensureCategoryMaterializedBeforeMutation(fav.id)
+            val (removedCount, removedLogos) = withContext(Dispatchers.IO) {
+                db.remove4k8kChannelsFromFavoriteCategory(fav.id)
+            }
+            if (removedLogos.isNotEmpty()) {
+                withContext(Dispatchers.IO) {
+                    val loader = TvImageLoader.get(this@MainActivity)
+                    for (logo in removedLogos) {
+                        if (!db.isLogoUrlStillReferencedInFavorites(logo)) {
+                            loader.evictLogo(logo, deletePermanent = true, context = this@MainActivity)
+                        }
+                    }
+                }
+            }
+            Toast.makeText(
+                this@MainActivity,
+                if (removedCount > 0) {
+                    getString(R.string.fav_removed_4k_8k_toast, removedCount)
+                } else {
+                    getString(R.string.fav_no_4k_8k_toast)
+                },
+                Toast.LENGTH_SHORT
+            ).show()
+            if (removedCount > 0) {
+                favoritesDirty = true
+                loadFavorites(
+                    focusGrid = true,
+                    restorePosition = position,
+                    restoreChannelId = fav.id
+                )
+            }
+        }
+    }
+
+    private fun showChannelAddToFavoriteMenu(channel: Channel, position: Int) {
+        lifecycleScope.launch {
+            val isFavNow: Boolean = withContext(Dispatchers.IO) {
+                db.isChannelFavorite(channel.id)
+            }
+            if (isFinishing || isDestroyed) return@launch
+            val subtitle = channel.groupTitle.ifBlank { channel.playlistName }
+            com.example.ui.FavoriteMenuDialogs.showAddToFavoriteMenu(
+                activity = this@MainActivity,
+                itemTitle = channel.name,
+                itemSubtitle = subtitle,
+                isAlreadyFavorite = isFavNow,
+                onToggleDirectFavorite = {
+                    toggleChannelFavoritePaged(channel, position)
+                },
+                onAddToFavoriteCategory = {
+                    showChooseFavoriteCategoryForM3uChannel(channel)
+                }
+            )
+        }
+    }
+
+    private fun showChooseFavoriteCategoryForM3uChannel(channel: Channel) {
+        lifecycleScope.launch {
+            val destinations = withContext(Dispatchers.IO) {
+                db.getFavoriteCategoryDestinations("", getString(R.string.category_all))
+            }
+            if (isFinishing || isDestroyed) return@launch
+            com.example.ui.FavoriteMenuDialogs.showChooseFavoriteCategoryDialog(
+                activity = this@MainActivity,
+                channelName = channel.name,
+                destinations = destinations
+            ) { dest ->
+                lifecycleScope.launch {
+                    if (dest.sourceType == "STALKER") {
+                        stalkerController.cancelCategoryCacheJob(dest.favCategoryId)
+                        stalkerController.ensureCategoryMaterializedBeforeMutation(dest.favCategoryId)
+                    }
+                    val addRes = withContext(Dispatchers.IO) {
+                        db.addM3uChannelToFavoriteCategory(dest.favCategoryId, channel)
+                    }
+                    if (addRes.alreadyExists) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            getString(R.string.fav_already_in_category_toast, dest.title),
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        return@launch
+                    }
+                    if (addRes.added) {
+                        favoritesDirty = true
+                        Toast.makeText(
+                            this@MainActivity,
+                            getString(R.string.fav_added_to_category_toast, dest.title),
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        val loader = TvImageLoader.get(this@MainActivity)
+                        loader.cacheFavoriteLogo(this@MainActivity, addRes.logoUrl)
+                        lifecycleScope.launch(Dispatchers.IO) {
+                            loader.cacheFavoriteLogoPermanently(this@MainActivity, addRes.logoUrl)
+                            ChannelLogoEnricher.enqueueMissingLogos(
+                                context = this@MainActivity,
+                                scope = lifecycleScope,
+                                priorityFavCategoryId = dest.favCategoryId
+                            ) {
+                                refreshUiAfterLogoEnrichment()
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private fun updateStalkerFavoriteImage(fav: StalkerFavorite, position: Int, newLogoUrl: String) {

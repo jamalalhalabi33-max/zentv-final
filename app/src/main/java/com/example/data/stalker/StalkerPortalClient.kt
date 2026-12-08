@@ -481,6 +481,34 @@ class StalkerPortalClient(
             }
         }
 
+        fun isAllCategoryId(categoryId: String?): Boolean {
+            val clean = categoryId?.trim().orEmpty()
+            return clean.isEmpty() ||
+                clean == "*" ||
+                clean == "0" ||
+                clean.equals("all", ignoreCase = true)
+        }
+
+        fun isAllCategoryEntry(id: String, title: String, alias: String = ""): Boolean {
+            val cleanId = id.trim()
+            val cleanTitle = title.trim()
+            val cleanAlias = alias.trim()
+            if (cleanId == "*" || cleanId.equals("all", ignoreCase = true)) return true
+            if (cleanAlias.equals("all", ignoreCase = true)) return true
+            if (cleanTitle.equals("All", ignoreCase = true) ||
+                cleanTitle.equals("All Channels", ignoreCase = true) ||
+                cleanTitle.equals("All Movies", ignoreCase = true) ||
+                cleanTitle.equals("All Shows", ignoreCase = true) ||
+                cleanTitle.equals("All Series", ignoreCase = true) ||
+                cleanTitle.equals("All VOD", ignoreCase = true) ||
+                cleanTitle.equals("الكل", ignoreCase = true) ||
+                cleanTitle.equals("جميع القنوات", ignoreCase = true)
+            ) {
+                return true
+            }
+            return cleanId == "0" && (cleanTitle.isEmpty() || cleanTitle.contains("all", ignoreCase = true))
+        }
+
         fun parseCategoriesJson(jsonText: String, mediaType: StalkerMediaType): List<StalkerCategory> {
             val out = ArrayList<StalkerCategory>()
             val trimmed = jsonText.trim()
@@ -508,7 +536,7 @@ class StalkerPortalClient(
                 val alias = optClean(obj, "alias")
                 val censoredVal = obj.opt("censored")
                 val censored = censoredVal == 1 || censoredVal == true || censoredVal?.toString() == "1"
-                val isAll = id == "*" || title.equals("All", ignoreCase = true)
+                val isAll = isAllCategoryEntry(id, title, alias)
                 out.add(
                     StalkerCategory(
                         id = id,
@@ -531,44 +559,50 @@ class StalkerPortalClient(
             categoryId: String,
             fallbackParentCmd: String = "",
             movieIdContext: String = "",
-            seasonIdContext: String = ""
+            seasonIdContext: String = "",
+            requestedPage: Int = 1
         ): StalkerPageResult {
             val trimmed = jsonText.trim()
             if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) {
-                return StalkerPageResult(emptyList(), 0, 1, false)
+                return StalkerPageResult(emptyList(), 0, requestedPage.coerceAtLeast(1), false)
             }
             val arr: JSONArray
-            var totalItems = 0
+            var rawTotalItems = 0
             var maxPageItems = 14
-            var curPage = 1
+            var curPage = requestedPage.coerceAtLeast(1)
+            var isUnpaginatedArray = false
 
             try {
                 if (trimmed.startsWith("[")) {
                     arr = JSONArray(trimmed)
-                    totalItems = arr.length()
+                    rawTotalItems = arr.length()
                     maxPageItems = arr.length().coerceAtLeast(14)
+                    isUnpaginatedArray = true
                 } else {
                     val root = JSONObject(trimmed)
                     when (val jsAny = root.opt("js")) {
                         is JSONObject -> {
                             arr = jsAny.optJSONArray("data") ?: JSONArray()
-                            totalItems = optIntSafe(jsAny, "total_items").takeIf { it > 0 } ?: arr.length()
-                            maxPageItems = optIntSafe(jsAny, "max_page_items").takeIf { it > 0 }
-                                ?: if (arr.length() > 0) arr.length() else 14
-                            curPage = optIntSafe(jsAny, "cur_page").takeIf { it > 0 } ?: 1
+                            rawTotalItems = optIntSafe(jsAny, "total_items")
+                            maxPageItems = optIntSafe(jsAny, "max_page_items").takeIf { it > 0 } ?: 14
+                            val reportedPage = optIntSafe(jsAny, "cur_page")
+                            if (reportedPage > 0) {
+                                curPage = reportedPage.coerceAtLeast(requestedPage.coerceAtLeast(1))
+                            }
                         }
                         is JSONArray -> {
                             arr = jsAny
-                            totalItems = arr.length()
+                            rawTotalItems = arr.length()
                             maxPageItems = arr.length().coerceAtLeast(14)
+                            isUnpaginatedArray = true
                         }
                         else -> {
-                            return StalkerPageResult(emptyList(), 0, 1, false)
+                            return StalkerPageResult(emptyList(), 0, requestedPage.coerceAtLeast(1), false)
                         }
                     }
                 }
             } catch (_: Throwable) {
-                return StalkerPageResult(emptyList(), 0, 1, false)
+                return StalkerPageResult(emptyList(), 0, requestedPage.coerceAtLeast(1), false)
             }
 
             val cleanFallbackCmd = if (fallbackParentCmd.equals("null", ignoreCase = true)) "" else fallbackParentCmd
@@ -739,13 +773,18 @@ class StalkerPortalClient(
             } else {
                 items.size
             }
-            val hasMore = arr.length() > 0 && (
-                (totalItems > loadedCountEstimate) ||
-                    (totalItems <= 0 && arr.length() >= maxPageItems && maxPageItems > 0)
+            val hasMore = !isUnpaginatedArray && arr.length() > 0 && (
+                (rawTotalItems > loadedCountEstimate) ||
+                    (rawTotalItems <= 0 && maxPageItems > 0 && arr.length() >= maxPageItems)
                 )
+            val reportedTotal = if (rawTotalItems > 0) {
+                rawTotalItems.coerceAtLeast(loadedCountEstimate)
+            } else {
+                loadedCountEstimate.coerceAtLeast(items.size)
+            }
             return StalkerPageResult(
                 items = items,
-                totalItems = totalItems.coerceAtLeast(items.size),
+                totalItems = reportedTotal,
                 page = curPage,
                 hasMore = hasMore
             )
@@ -1360,75 +1399,145 @@ class StalkerPortalClient(
         episodeId: String = "0",
         onSessionUpdated: ((HandshakeResult) -> Unit)? = null
     ): Pair<StalkerPortal, String> {
-        val params = LinkedHashMap<String, String>()
-        params["type"] = mediaType.apiType
-        params["action"] = "get_ordered_list"
-        if (mediaType == StalkerMediaType.ITV) {
-            params["genre"] = categoryId.ifBlank { "*" }
-            params["force_ch_link_check"] = ""
-            params["fav"] = "0"
-            params["sortby"] = "number"
-            params["hd"] = "0"
-        } else {
-            if (movieId.isNotBlank()) {
-                params["movie_id"] = movieId
-                params["season_id"] = seasonId.ifBlank { "0" }
-                params["episode_id"] = episodeId.ifBlank { "0" }
+        val safePage = page.coerceAtLeast(1)
+        val isAllRequest = movieId.isBlank() && isAllCategoryId(categoryId)
+        val primaryId = when {
+            categoryId.isBlank() -> "*"
+            categoryId.equals("all", ignoreCase = true) -> "*"
+            else -> categoryId
+        }
+
+        fun buildRequestParams(
+            catOrGenreValue: String,
+            typeOverride: String = mediaType.apiType,
+            omitOptionalFilters: Boolean = false
+        ): LinkedHashMap<String, String> {
+            val params = LinkedHashMap<String, String>()
+            params["type"] = typeOverride
+            params["action"] = "get_ordered_list"
+            if (mediaType == StalkerMediaType.ITV) {
+                if (catOrGenreValue.isNotEmpty() || !omitOptionalFilters) {
+                    params["genre"] = catOrGenreValue
+                }
+                if (!omitOptionalFilters) {
+                    params["force_ch_link_check"] = ""
+                    params["fav"] = "0"
+                    params["sortby"] = "number"
+                    params["hd"] = "0"
+                }
             } else {
-                params["category"] = categoryId.ifBlank { "*" }
-                params["genre"] = "*"
-                params["sortby"] = "added"
+                if (movieId.isNotBlank()) {
+                    params["movie_id"] = movieId
+                    params["season_id"] = seasonId.ifBlank { "0" }
+                    params["episode_id"] = episodeId.ifBlank { "0" }
+                } else {
+                    if (catOrGenreValue.isNotEmpty() || !omitOptionalFilters) {
+                        params["category"] = catOrGenreValue
+                        params["genre"] = catOrGenreValue.ifEmpty { "*" }
+                    }
+                    if (!omitOptionalFilters) {
+                        params["sortby"] = "added"
+                    }
+                }
+                if (!omitOptionalFilters) {
+                    params["fav"] = "0"
+                }
             }
-            params["fav"] = "0"
+            if (searchQuery.isNotBlank()) {
+                params["search"] = searchQuery.trim()
+            }
+            params["p"] = safePage.toString()
+            params["JsHttpRequest"] = "1-xml"
+            return params
         }
-        if (searchQuery.isNotBlank()) {
-            params["search"] = searchQuery.trim()
-        }
-        params["p"] = page.coerceAtLeast(1).toString()
-        params["JsHttpRequest"] = "1-xml"
 
-        val (updated, body) = executeAuthenticated(portal, params, onSessionUpdated)
-
-        // Fallback: portals frequently expect type=vod for Series seasons/episodes or type=series for VOD shows
-        if (movieId.isNotBlank() && (mediaType == StalkerMediaType.SERIES || mediaType == StalkerMediaType.VOD)) {
-            val origin = extractPortalOrigin(updated.endpointUrl ?: updated.portalUrl)
-            val testParsed = try {
-                parseOrderedListJson(body, updated.id, origin, mediaType, categoryId, "", movieId, seasonId)
+        fun parseCandidate(p: StalkerPortal, rawBody: String): StalkerPageResult? {
+            val origin = extractPortalOrigin(p.endpointUrl ?: p.portalUrl)
+            return try {
+                parseOrderedListJson(
+                    jsonText = rawBody,
+                    portalId = p.id,
+                    portalOrigin = origin,
+                    mediaType = mediaType,
+                    categoryId = categoryId,
+                    fallbackParentCmd = "",
+                    movieIdContext = movieId,
+                    seasonIdContext = seasonId,
+                    requestedPage = safePage
+                )
             } catch (_: Exception) {
                 null
             }
-            if (testParsed == null || testParsed.items.isEmpty()) {
-                val altType = if (mediaType == StalkerMediaType.SERIES) "vod" else "series"
-                val altParams = LinkedHashMap(params)
-                altParams["type"] = altType
-                val (updatedAlt, altBody) = executeAuthenticated(updated, altParams, onSessionUpdated)
-                val altParsed = try {
-                    parseOrderedListJson(altBody, updatedAlt.id, origin, mediaType, categoryId, "", movieId, seasonId)
-                } catch (_: Exception) {
-                    null
+        }
+
+        var (updated, body) = executeAuthenticated(
+            portal,
+            buildRequestParams(primaryId),
+            onSessionUpdated
+        )
+        var parsed = parseCandidate(updated, body)
+
+        // Fallback: portals frequently expect type=vod for Series seasons/episodes or type=series for VOD shows
+        if ((parsed == null || parsed.items.isEmpty()) &&
+            movieId.isNotBlank() &&
+            (mediaType == StalkerMediaType.SERIES || mediaType == StalkerMediaType.VOD)
+        ) {
+            val altType = if (mediaType == StalkerMediaType.SERIES) "vod" else "series"
+            val (updatedAlt, altBody) = executeAuthenticated(
+                updated,
+                buildRequestParams(primaryId, typeOverride = altType),
+                onSessionUpdated
+            )
+            val altParsed = parseCandidate(updatedAlt, altBody)
+            if (altParsed != null && altParsed.items.isNotEmpty()) {
+                return updatedAlt to altBody
+            }
+            updated = updatedAlt
+        }
+
+        // Fallback for "All" across ITV / VOD / SERIES when primary "*" or "0" yields empty items
+        if ((parsed == null || parsed.items.isEmpty()) && isAllRequest) {
+            val allCandidates = listOf("*", "0", "").filter { it != primaryId }
+            for (cand in allCandidates) {
+                val (candPortal, candBody) = executeAuthenticated(
+                    updated,
+                    buildRequestParams(cand, omitOptionalFilters = cand.isEmpty()),
+                    onSessionUpdated
+                )
+                updated = candPortal
+                val candParsed = parseCandidate(candPortal, candBody)
+                if (candParsed != null && candParsed.items.isNotEmpty()) {
+                    body = candBody
+                    parsed = candParsed
+                    break
                 }
-                if (altParsed != null && altParsed.items.isNotEmpty()) {
-                    return updatedAlt to altBody
+            }
+            // Some portals reject category="*" & genre="*" unless sortby/fav filters are omitted or all_channels is used
+            if ((parsed == null || parsed.items.isEmpty()) && primaryId == "*") {
+                val (cleanPortal, cleanBody) = executeAuthenticated(
+                    updated,
+                    buildRequestParams("*", omitOptionalFilters = true),
+                    onSessionUpdated
+                )
+                updated = cleanPortal
+                val cleanParsed = parseCandidate(cleanPortal, cleanBody)
+                if (cleanParsed != null && cleanParsed.items.isNotEmpty()) {
+                    body = cleanBody
+                    parsed = cleanParsed
                 }
             }
         }
 
         // Fallback: some ITV portals only respond on get_all_channels when get_ordered_list returns empty
-        if (mediaType == StalkerMediaType.ITV && page == 1 && searchQuery.isBlank()) {
-            val origin = extractPortalOrigin(updated.endpointUrl ?: updated.portalUrl)
-            val testParsed = try {
-                parseOrderedListJson(body, updated.id, origin, mediaType, categoryId)
-            } catch (_: Exception) {
-                null
-            }
-            if (testParsed == null || testParsed.items.isEmpty()) {
-                val allParams = linkedMapOf(
-                    "type" to "itv",
-                    "action" to "get_all_channels",
-                    "JsHttpRequest" to "1-xml"
-                )
-                return executeAuthenticated(updated, allParams, onSessionUpdated)
-            }
+        if (mediaType == StalkerMediaType.ITV && safePage == 1 && searchQuery.isBlank() &&
+            (parsed == null || parsed.items.isEmpty())
+        ) {
+            val allParams = linkedMapOf(
+                "type" to "itv",
+                "action" to "get_all_channels",
+                "JsHttpRequest" to "1-xml"
+            )
+            return executeAuthenticated(updated, allParams, onSessionUpdated)
         }
 
         return updated to body

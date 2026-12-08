@@ -45,6 +45,26 @@ object BeinArabicEpgRepository {
     @Volatile
     private var cacheTimestampMs: Long = 0L
 
+    internal data class DefaultFixtureLogoEntry(
+        val homeNorm: String,
+        val awayNorm: String,
+        val homeCanonical: String,
+        val awayCanonical: String,
+        val homeLogo: String,
+        val awayLogo: String
+    )
+
+    internal data class DefaultLogoIndex(
+        val fetchedAtMs: Long,
+        val fixtures: List<DefaultFixtureLogoEntry>,
+        val teamLogos: Map<String, String>
+    )
+
+    private const val DEFAULT_LOGO_INDEX_TTL_MS = 5L * 60_000L
+
+    @Volatile
+    private var cachedDefaultLogoIndex: DefaultLogoIndex? = null
+
     private val cairoTimeZone = TimeZone.getTimeZone("GMT+02:00")
 
     private val epgClient: OkHttpClient by lazy {
@@ -124,10 +144,12 @@ object BeinArabicEpgRepository {
                 return@runCatching cached
             }
 
+            // Launch default matches logo source sync concurrently so it adds zero latency
+            val defaultLogoIndexDeferred = async { fetchDefaultLogoIndexIfNeeded(nowMs) }
+
             var parsedMatches: List<SportMatch> = emptyList()
 
             // 1. Primary: Fast real-time Arabic beIN SPORTS 1-9 fixtures from Yallakora
-            // (Loads in <1s, gives exact channels 1-9, live scores, real kickoff times, and official CDN logos)
             try {
                 parsedMatches = fetchYallakoraMatches(nowMs)
             } catch (t: Throwable) {
@@ -164,7 +186,8 @@ object BeinArabicEpgRepository {
                 }
             }
 
-            val finalMatches = enrichWithLogosAndOrder(parsedMatches, nowMs)
+            val defaultIndex = defaultLogoIndexDeferred.await()
+            val finalMatches = enrichWithLogosAndOrder(parsedMatches, nowMs, defaultIndex)
             if (finalMatches.isNotEmpty()) {
                 cachedMatches = finalMatches
                 cacheTimestampMs = nowMs
@@ -641,31 +664,180 @@ object BeinArabicEpgRepository {
         return m.groupValues[1] to m.groupValues[2]
     }
 
+    private suspend fun fetchDefaultLogoIndexIfNeeded(nowMs: Long): DefaultLogoIndex? {
+        val current = cachedDefaultLogoIndex
+        if (current != null &&
+            current.fixtures.isNotEmpty() &&
+            nowMs - current.fetchedAtMs in 0L..DEFAULT_LOGO_INDEX_TTL_MS
+        ) {
+            return current
+        }
+        val defaultMatches = kotlinx.coroutines.withTimeoutOrNull(4_500L) {
+            MatchRepository.fetchTodayMatches().getOrNull()
+        }
+        if (defaultMatches.isNullOrEmpty()) return current
+        val index = buildDefaultLogoIndex(defaultMatches, nowMs)
+        cachedDefaultLogoIndex = index
+        return index
+    }
+
+    internal fun buildDefaultLogoIndex(
+        defaultMatches: List<SportMatch>,
+        nowMs: Long = System.currentTimeMillis()
+    ): DefaultLogoIndex {
+        val fixtures = ArrayList<DefaultFixtureLogoEntry>(defaultMatches.size)
+        val teamLogos = HashMap<String, String>(defaultMatches.size * 3)
+        for (m in defaultMatches) {
+            val hLogo = FootballTeamLogoResolver.sanitizeLogoUrl(m.homeLogo)
+            val aLogo = FootballTeamLogoResolver.sanitizeLogoUrl(m.awayLogo)
+            val hNorm = FootballTeamLogoResolver.normalizeTeamName(m.homeName)
+            val aNorm = FootballTeamLogoResolver.normalizeTeamName(m.awayName)
+            val hCan = canonicalTeamKey(hNorm)
+            val aCan = canonicalTeamKey(aNorm)
+            if (hNorm.isNotEmpty() && hLogo.isNotEmpty()) {
+                teamLogos.putIfAbsent(hNorm, hLogo)
+                val hNoAl = FootballTeamLogoResolver.stripArabicDefiniteArticle(hNorm)
+                if (hNoAl.isNotEmpty()) teamLogos.putIfAbsent(hNoAl, hLogo)
+                if (hCan.isNotEmpty()) teamLogos.putIfAbsent(hCan, hLogo)
+            }
+            if (aNorm.isNotEmpty() && aLogo.isNotEmpty()) {
+                teamLogos.putIfAbsent(aNorm, aLogo)
+                val aNoAl = FootballTeamLogoResolver.stripArabicDefiniteArticle(aNorm)
+                if (aNoAl.isNotEmpty()) teamLogos.putIfAbsent(aNoAl, aLogo)
+                if (aCan.isNotEmpty()) teamLogos.putIfAbsent(aCan, aLogo)
+            }
+            if ((hLogo.isNotEmpty() || aLogo.isNotEmpty()) && hNorm.isNotEmpty() && aNorm.isNotEmpty()) {
+                fixtures.add(
+                    DefaultFixtureLogoEntry(
+                        homeNorm = hNorm,
+                        awayNorm = aNorm,
+                        homeCanonical = hCan,
+                        awayCanonical = aCan,
+                        homeLogo = hLogo,
+                        awayLogo = aLogo
+                    )
+                )
+            }
+        }
+        return DefaultLogoIndex(
+            fetchedAtMs = nowMs,
+            fixtures = fixtures,
+            teamLogos = teamLogos
+        )
+    }
+
+    internal fun canonicalTeamKey(normalizedName: String): String {
+        if (normalizedName.isBlank()) return ""
+        CANONICAL_TEAM_MAP[normalizedName]?.let { return it }
+        val noAl = FootballTeamLogoResolver.stripArabicDefiniteArticle(normalizedName)
+        CANONICAL_TEAM_MAP[noAl]?.let { return it }
+        return normalizedName
+    }
+
+    private fun canonicalTeamsEquivalent(normA: String, canA: String, normB: String, canB: String): Boolean {
+        if (normA.isEmpty() || normB.isEmpty()) return false
+        if (normA == normB) return true
+        if (canA.isNotEmpty() && canA == canB) return true
+        val noAlA = FootballTeamLogoResolver.stripArabicDefiniteArticle(normA)
+        val noAlB = FootballTeamLogoResolver.stripArabicDefiniteArticle(normB)
+        return noAlA.isNotEmpty() && noAlA == noAlB
+    }
+
+    internal fun resolveLogosFromDefaultIndex(
+        homeName: String,
+        awayName: String,
+        index: DefaultLogoIndex?
+    ): Pair<String, String> {
+        if (index == null) return "" to ""
+        val hNorm = FootballTeamLogoResolver.normalizeTeamName(homeName)
+        val aNorm = FootballTeamLogoResolver.normalizeTeamName(awayName)
+        val hCan = canonicalTeamKey(hNorm)
+        val aCan = canonicalTeamKey(aNorm)
+
+        // 1. Exact/canonical fixture pair match against tvsiir.co (guarantees 100% disambiguated crests)
+        for (fx in index.fixtures) {
+            if (canonicalTeamsEquivalent(hNorm, hCan, fx.homeNorm, fx.homeCanonical) &&
+                canonicalTeamsEquivalent(aNorm, aCan, fx.awayNorm, fx.awayCanonical)
+            ) {
+                return fx.homeLogo to fx.awayLogo
+            }
+            if (canonicalTeamsEquivalent(hNorm, hCan, fx.awayNorm, fx.awayCanonical) &&
+                canonicalTeamsEquivalent(aNorm, aCan, fx.homeNorm, fx.homeCanonical)
+            ) {
+                return fx.awayLogo to fx.homeLogo
+            }
+        }
+
+        // 2. Strict per-team lookup against tvsiir.co canonical logo index
+        fun lookupSingleTeam(norm: String, can: String): String {
+            if (norm.isEmpty()) return ""
+            index.teamLogos[norm]?.let { return it }
+            val noAl = FootballTeamLogoResolver.stripArabicDefiniteArticle(norm)
+            if (noAl.isNotEmpty()) index.teamLogos[noAl]?.let { return it }
+            if (can.isNotEmpty()) index.teamLogos[can]?.let { return it }
+            return ""
+        }
+        return lookupSingleTeam(hNorm, hCan) to lookupSingleTeam(aNorm, aCan)
+    }
+
+    internal fun resolveLogosForMatch(
+        match: SportMatch,
+        defaultIndex: DefaultLogoIndex?,
+        scoreboard: List<FootballTeamLogoResolver.ScoreboardFixture>
+    ): Pair<String, String> {
+        val (defaultHomeLogo, defaultAwayLogo) = resolveLogosFromDefaultIndex(
+            homeName = match.homeName,
+            awayName = match.awayName,
+            index = defaultIndex
+        )
+        val fx = FootballTeamLogoResolver.matchScoreboardFixture(
+            homeRaw = match.homeName,
+            awayRaw = match.awayName,
+            scoreboard = scoreboard
+        )
+        val homeLogo = defaultHomeLogo.takeIf { it.isNotEmpty() }
+            ?: fx?.homeLogo?.takeIf { it.isNotBlank() }
+            ?: FootballTeamLogoResolver.resolveLogoUrl(epgClient, match.homeName, scoreboard).takeIf { it.isNotBlank() }
+            ?: FootballTeamLogoResolver.sanitizeLogoUrl(match.homeLogo)
+        val awayLogo = defaultAwayLogo.takeIf { it.isNotEmpty() }
+            ?: fx?.awayLogo?.takeIf { it.isNotBlank() }
+            ?: FootballTeamLogoResolver.resolveLogoUrl(epgClient, match.awayName, scoreboard).takeIf { it.isNotBlank() }
+            ?: FootballTeamLogoResolver.sanitizeLogoUrl(match.awayLogo)
+        return homeLogo to awayLogo
+    }
+
     private suspend fun enrichWithLogosAndOrder(
         rawMatches: List<SportMatch>,
-        nowMs: Long
+        nowMs: Long,
+        defaultIndex: DefaultLogoIndex?
     ): List<SportMatch> = coroutineScope {
         if (rawMatches.isEmpty()) return@coroutineScope emptyList()
 
-        val scoreboard = runCatching {
-            FootballTeamLogoResolver.getTodayScoreboard(epgClient, nowMs)
-        }.getOrDefault(emptyList())
+        // Only hit ESPN scoreboard if at least one match is missing from tvsiir.co Default Matches index
+        val needsScoreboard = rawMatches.any { m ->
+            val (dh, da) = resolveLogosFromDefaultIndex(m.homeName, m.awayName, defaultIndex)
+            dh.isEmpty() || da.isEmpty()
+        }
+        val scoreboard = if (needsScoreboard) {
+            runCatching {
+                FootballTeamLogoResolver.getTodayScoreboard(epgClient, nowMs)
+            }.getOrDefault(emptyList())
+        } else {
+            emptyList()
+        }
 
         val semaphore = Semaphore(6)
         val enriched = rawMatches.map { match ->
             async(Dispatchers.IO) {
                 semaphore.withPermit {
-                    val fx = FootballTeamLogoResolver.matchScoreboardFixture(
-                        homeRaw = match.homeName,
-                        awayRaw = match.awayName,
-                        scoreboard = scoreboard
-                    )
-                    val homeLogo = match.homeLogo.takeIf { it.startsWith("http") }
-                        ?: fx?.homeLogo?.takeIf { it.isNotBlank() }
-                        ?: FootballTeamLogoResolver.resolveLogoUrl(epgClient, match.homeName, scoreboard)
-                    val awayLogo = match.awayLogo.takeIf { it.startsWith("http") }
-                        ?: fx?.awayLogo?.takeIf { it.isNotBlank() }
-                        ?: FootballTeamLogoResolver.resolveLogoUrl(epgClient, match.awayName, scoreboard)
+                    val fx = if (scoreboard.isNotEmpty()) {
+                        FootballTeamLogoResolver.matchScoreboardFixture(
+                            homeRaw = match.homeName,
+                            awayRaw = match.awayName,
+                            scoreboard = scoreboard
+                        )
+                    } else null
+                    val (homeLogo, awayLogo) = resolveLogosForMatch(match, defaultIndex, scoreboard)
 
                     val finalHomeScore = match.homeScore ?: fx?.homeScore
                     val finalAwayScore = match.awayScore ?: fx?.awayScore
@@ -697,6 +869,59 @@ object BeinArabicEpgRepository {
                 if (m.status == MatchStatus.FINISHED) -m.startEpochMs else m.startEpochMs
             }.thenBy { it.beinChannelNumber }
         )
+    }
+
+    private val CANONICAL_TEAM_MAP: Map<String, String> = buildMap {
+        fun alias(canonicalKey: String, vararg names: String) {
+            for (n in names) {
+                val norm = FootballTeamLogoResolver.normalizeTeamName(n)
+                if (norm.isNotEmpty()) put(norm, canonicalKey)
+                val noAl = FootballTeamLogoResolver.stripArabicDefiniteArticle(norm)
+                if (noAl.isNotEmpty()) putIfAbsent(noAl, canonicalKey)
+            }
+        }
+        alias("real_madrid", "ريال مدريد", "الريال", "real madrid")
+        alias("barcelona", "برشلونة", "برشلونه", "البرسا", "barcelona", "fc barcelona")
+        alias("atletico_madrid", "أتلتيكو مدريد", "أتليتكو مدريد", "اتلتيكو مدريد", "اتليتكو مدريد", "atletico madrid")
+        alias("athletic_bilbao", "أتلتيك بلباو", "أتليتك بلباو", "اتلتيك بلباو", "athletic bilbao", "athletic club")
+        alias("sevilla", "إشبيلية", "اشبيلية", "sevilla")
+        alias("man_city", "مانشستر سيتي", "مان سيتي", "السيتي", "manchester city", "man city")
+        alias("man_utd", "مانشستر يونايتد", "مان يونايتد", "manchester united", "man united")
+        alias("liverpool", "ليفربول", "liverpool")
+        alias("arsenal", "أرسنال", "ارسنال", "الارسنال", "arsenal")
+        alias("chelsea", "تشيلسي", "chelsea")
+        alias("tottenham", "توتنهام", "توتنهام هوتسبير", "tottenham", "tottenham hotspur")
+        alias("newcastle", "نيوكاسل", "نيوكاسل يونايتد", "newcastle", "newcastle united")
+        alias("aston_villa", "أستون فيلا", "استون فيلا", "aston villa")
+        alias("nottingham", "نوتنغهام فورست", "نوتنجهام فورست", "nottingham forest")
+        alias("wolverhampton", "وولفرهامبتون", "ولفرهامبتون", "wolves", "wolverhampton")
+        alias("bayern", "بايرن ميونخ", "بايرن ميونيخ", "البايرن", "bayern munich")
+        alias("dortmund", "بروسيا دورتموند", "بوروسيا دورتموند", "دورتموند", "borussia dortmund")
+        alias("leverkusen", "باير ليفركوزن", "بايرن ليفركوزن", "ليفركوزن", "bayer leverkusen")
+        alias("rb_leipzig", "لايبزيغ", "لايبزيج", "ار بي لايبزيج", "rb leipzig")
+        alias("psg", "باريس سان جيرمان", "باريس سانجيرمان", "بي اس جي", "paris saint germain", "psg")
+        alias("inter_milan", "إنتر ميلان", "انتر ميلان", "انتر ميلانو", "إنتر ميلانو", "إنتر", "انتر", "inter milan", "inter")
+        alias("inter_miami", "إنتر ميامي", "انتر ميامي", "inter miami")
+        alias("ac_milan", "ميلان", "إي سي ميلان", "اي سي ميلان", "الميلان", "ac milan", "milan")
+        alias("juventus", "يوفنتوس", "يوفي", "juventus")
+        alias("napoli", "نابولي", "napoli")
+        alias("roma", "روما", "إي إس روما", "اي اس روما", "roma", "as roma")
+        alias("sporting_cp", "سبورتينغ لشبونة", "سبورتنج لشبونة", "sporting cp", "sporting lisbon")
+        alias("galatasaray", "غلطة سراي", "جالطة سراي", "جالاطا سراي", "galatasaray")
+        alias("fenerbahce", "فنربخشة", "فنربخشه", "فنار بخشه", "fenerbahce")
+        alias("besiktas", "بشكتاش", "بشيكتاش", "besiktas")
+        alias("ahly_eg", "الأهلي", "الاهلي", "الأهلي المصري", "الاهلي المصري", "al ahly")
+        alias("ahly_sa", "الأهلي السعودي", "الاهلي السعودي", "أهلي جدة", "اهلي جدة", "al ahli saudi")
+        alias("ittihad_sa", "الاتحاد", "الاتحاد السعودي", "اتحاد جدة", "al ittihad")
+        alias("hilal_sa", "الهلال", "الهلال السعودي", "al hilal")
+        alias("nassr_sa", "النصر", "النصر السعودي", "al nassr")
+        alias("zamalek", "الزمالك", "zamalek")
+        alias("egypt", "مصر", "منتخب مصر", "egypt")
+        alias("ivory_coast", "كوت ديفوار", "ساحل العاج", "ivory coast", "cote divoire")
+        alias("morocco", "المغرب", "منتخب المغرب", "morocco")
+        alias("algeria", "الجزائر", "منتخب الجزائر", "algeria")
+        alias("tunisia", "تونس", "منتخب تونس", "tunisia")
+        alias("saudi_arabia", "السعودية", "السعوديه", "منتخب السعودية", "saudi arabia")
     }
 
     /**

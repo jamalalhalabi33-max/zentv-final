@@ -58,7 +58,8 @@ class StalkerBrowseAdapter(
     private val onCategoryClick: (StalkerCategory) -> Unit,
     private val onCategoryLongClick: (StalkerCategory, Int) -> Unit,
     private val onMediaClick: (StalkerMediaItem, Int) -> Unit,
-    private val onMediaLongClick: (StalkerMediaItem, Int) -> Unit
+    private val onMediaLongClick: (StalkerMediaItem, Int) -> Unit,
+    private val onNearEndReached: (() -> Unit)? = null
 ) : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
 
     private val items = ArrayList<StalkerListItem>()
@@ -305,6 +306,10 @@ class StalkerBrowseAdapter(
                     is MediaPosterViewHolder -> holder.bind(eff)
                 }
             }
+        }
+        val nearEnd = onNearEndReached
+        if (nearEnd != null && items.isNotEmpty() && position >= items.size - 8) {
+            attachedRv?.post { nearEnd() }
         }
     }
 
