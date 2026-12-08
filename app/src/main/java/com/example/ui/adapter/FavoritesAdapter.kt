@@ -268,19 +268,10 @@ class FavoritesAdapter(
             if (lastVisualSignature == sig) return
             lastVisualSignature = sig
 
-            if (!preset.isDefault) {
-                itemView.background = FavoriteCategoryPalette.createCardBackground(itemView.context, preset)
-                itemView.setPaddingRelative(cardPadStart, cardPadTop, cardPadEnd, cardPadBottom)
-                tvName.setTextColor(preset.titleTextColor)
-            } else {
-                tvName.setTextColor(defaultTitleColor)
-                if (isAllChannels) {
-                    itemView.setBackgroundResource(R.drawable.bg_card_category_all)
-                } else {
-                    itemView.setBackgroundResource(R.drawable.bg_card_channel_fav)
-                }
-                itemView.setPaddingRelative(cardPadStart, cardPadTop, cardPadEnd, cardPadBottom)
-            }
+            itemView.background = FavoriteCategoryPalette.createCardBackground(itemView.context, preset)
+            itemView.setPaddingRelative(cardPadStart, cardPadTop, cardPadEnd, cardPadBottom)
+            itemView.invalidateOutline()
+            tvName.setTextColor(if (preset.isDefault) defaultTitleColor else preset.titleTextColor)
         }
 
         fun bind(item: FavoriteListItem.CategoryItem) {
@@ -384,13 +375,10 @@ class FavoritesAdapter(
             lastBoundFavorite = isFav
             if (isFav) {
                 cardRoot.setBackgroundResource(R.drawable.bg_card_channel_fav)
-                ivFavStar.setImageResource(R.drawable.ic_star_filled)
-                ivFavStar.visibility = View.VISIBLE
             } else {
                 cardRoot.setBackgroundResource(R.drawable.bg_card_channel)
-                ivFavStar.setImageResource(R.drawable.ic_star_outline)
-                ivFavStar.visibility = View.GONE
             }
+            ivFavStar.visibility = View.GONE
         }
 
         fun recycle() {
@@ -467,8 +455,7 @@ class FavoritesAdapter(
                 chromeInitialized = true
                 tvBadge.visibility = View.VISIBLE
                 cardRoot.setBackgroundResource(R.drawable.bg_card_channel_fav)
-                ivFavStar.setImageResource(R.drawable.ic_star_filled)
-                ivFavStar.visibility = View.VISIBLE
+                ivFavStar.visibility = View.GONE
             }
             TvImageLoader.get(itemView.context).loadPoster(ivPoster, fav.logoUrl, item.headers, persistInStorage = true)
         }

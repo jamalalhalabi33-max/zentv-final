@@ -22,7 +22,7 @@ class AutoFrameRateHelper(private val activity: Activity) {
     }
 
     fun applyFrameRate(frameRate: Float, surface: Surface? = null) {
-        if (frameRate <= 0f) return
+        if (frameRate < 23.5f || frameRate > 125f) return
 
         // Avoid redundant surface/display mode switching on chunk refreshes when FPS hasn't changed
         if (lastAppliedFps > 0f && abs(frameRate - lastAppliedFps) < 0.1f) {
@@ -32,12 +32,12 @@ class AutoFrameRateHelper(private val activity: Activity) {
 
         Log.d(tag, "Applying Auto Frame Rate for video fps: $frameRate")
 
-        // API 30+ Surface-level frame rate hint aligned with MediaCodecVideoRenderer FIXED_SOURCE
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && surface != null && surface.isValid) {
+        // Avoid locking 25i->50p / 30i->60p streams to half-rate with FIXED_SOURCE
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && surface != null && surface.isValid && frameRate > 30.5f) {
             try {
                 surface.setFrameRate(
                     frameRate,
-                    Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE
+                    Surface.FRAME_RATE_COMPATIBILITY_DEFAULT
                 )
             } catch (e: Exception) {
                 Log.w(tag, "Failed to set surface frame rate: ${e.message}")
@@ -59,10 +59,10 @@ class AutoFrameRateHelper(private val activity: Activity) {
                 if (supportedModes.size <= 1) return
 
                 val targetRefreshRates = when {
-                    isClose(frameRate, 24f) || isClose(frameRate, 23.976f) -> listOf(24f, 23.976f, 48f, 120f)
-                    isClose(frameRate, 25f) || isClose(frameRate, 50f) -> listOf(50f, 25f, 100f)
+                    isClose(frameRate, 24f) || isClose(frameRate, 23.976f) -> listOf(48f, 120f, 60f)
+                    isClose(frameRate, 25f) || isClose(frameRate, 50f) -> listOf(50f, 100f)
                     isClose(frameRate, 30f) || isClose(frameRate, 29.97f) || isClose(frameRate, 60f) || isClose(frameRate, 59.94f) -> listOf(60f, 59.94f, 120f)
-                    else -> listOf(frameRate, frameRate * 2)
+                    else -> listOf(frameRate * 2f, frameRate).filter { it >= 48f }
                 }
 
                 var bestMatch: Display.Mode? = null

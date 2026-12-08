@@ -362,6 +362,7 @@ class StalkerController(
         level = 0
         showingCachedFavCategoryId = null
         adapter.showCachedChannelLogos = false
+        adapter.hideFavoriteStars = false
         returnToFavoritesOnBack = false
         activePortal = null
         activeCategory = null
@@ -493,6 +494,7 @@ class StalkerController(
         level = 0
         showingCachedFavCategoryId = null
         adapter.showCachedChannelLogos = false
+        adapter.hideFavoriteStars = false
         returnToFavoritesOnBack = false
         activePortal = null
         activeCategory = null
@@ -566,6 +568,7 @@ class StalkerController(
         pageJob?.cancel()
         showingCachedFavCategoryId = null
         adapter.showCachedChannelLogos = false
+        adapter.hideFavoriteStars = false
         returnToFavoritesOnBack = false
         activePortal = portal
         activeCategory = null
@@ -630,6 +633,7 @@ class StalkerController(
         pageJob?.cancel()
         showingCachedFavCategoryId = null
         adapter.showCachedChannelLogos = false
+        adapter.hideFavoriteStars = false
         activeMediaType = mediaType
         activeCategory = null
         activeShow = null
@@ -763,6 +767,7 @@ class StalkerController(
         val useCachedLogos = (cachedMode || isFav) && category.mediaType == StalkerMediaType.ITV
         showingCachedFavCategoryId = if (useCachedLogos) favId else null
         adapter.showCachedChannelLogos = useCachedLogos
+        adapter.hideFavoriteStars = useCachedLogos || isFav
         activeCategory = if (category.isFavorite == isFav) category else category.copy(isFavorite = isFav)
         activeShow = null
         activeSeason = null
@@ -1239,6 +1244,7 @@ class StalkerController(
             }
         }
         val portal = activePortal ?: return
+        adapter.hideFavoriteStars = fromFavorites || showingCachedFavCategoryId != null || (activeCategory?.isFavorite == true)
         updateAdapterImageHeaders(StalkerPortalClient.buildImageHeaders(portal))
 
         // Fast local expansion when portal embedded "series": [1,2,3...] directly on the item
@@ -1430,6 +1436,7 @@ class StalkerController(
                     }
                     showingCachedFavCategoryId = fav.id
                     adapter.showCachedChannelLogos = (fav.mediaType == StalkerMediaType.ITV)
+                    adapter.hideFavoriteStars = true
 
                     if (hasCached || isMaterialized) {
                         displayCachedFavoriteCategory(fav.id, focusGrid = true)
@@ -1471,6 +1478,7 @@ class StalkerController(
                     returnToFavoritesOnBack = true
                     showingCachedFavCategoryId = null
                     adapter.showCachedChannelLogos = false
+                    adapter.hideFavoriteStars = true
                     activePortal = portal
                     activeMediaType = fav.mediaType
                     activeCategory = null
@@ -2028,6 +2036,7 @@ class StalkerController(
             returnToFavoritesOnBack = false
             showingCachedFavCategoryId = null
             adapter.showCachedChannelLogos = false
+            adapter.hideFavoriteStars = false
             level = 0
             activePortal = null
             activeCategory = null
@@ -2066,6 +2075,7 @@ class StalkerController(
                 level = 3
                 onTopBarUpdate()
                 val cachedFavId = showingCachedFavCategoryId
+                adapter.hideFavoriteStars = cachedFavId != null || (activeCategory?.isFavorite == true)
                 if (cachedFavId != null) {
                     displayCachedFavoriteCategory(
                         favCatId = cachedFavId,
@@ -2086,6 +2096,7 @@ class StalkerController(
             3 -> {
                 showingCachedFavCategoryId = null
                 adapter.showCachedChannelLogos = false
+                adapter.hideFavoriteStars = false
                 val mediaType = activeMediaType
                 val prevCatId = activeCategory?.id ?: lastCategoryId
                 activeCategory = null

@@ -364,7 +364,11 @@ class ZeroStreamEngine(
         val progressiveUpstreamFactory: DataSource.Factory = if (isVodContent) {
             baseUpstreamFactory
         } else {
-            ContinuousLiveDataSource.Factory(baseUpstreamFactory, liveSourceRefreshBlocking)
+            ContinuousLiveDataSource.Factory(
+                baseUpstreamFactory,
+                liveSourceRefreshBlocking,
+                assumeContinuousLive = true
+            )
         }
         val hlsUpstreamFactory: DataSource.Factory = if (isVodContent) {
             baseUpstreamFactory
@@ -431,8 +435,8 @@ class ZeroStreamEngine(
                 .setBufferDurationsMs(
                     if (constrainedHeap) 8_000 else 12_000,
                     if (constrainedHeap) 20_000 else 30_000,
-                    450,
-                    1_200
+                    750,
+                    1_500
                 )
                 .setTargetBufferBytes(if (constrainedHeap) 18 * 1024 * 1024 else 44 * 1024 * 1024)
                 .setPrioritizeTimeOverSizeThresholds(true)
@@ -481,7 +485,7 @@ class ZeroStreamEngine(
             setMediaCodecSelector(buildCodecSelector())
             if (!isVodContent && !forceSoftwareVideo &&
                 (!settings.amlogicFix || !isRealAmlogic) &&
-                Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
             ) {
                 forceEnableMediaCodecAsynchronousQueueing()
             }
@@ -1381,16 +1385,14 @@ class ZeroStreamEngine(
                         tunnelingAudioSessionId
                     )
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !isRealAmlogic) {
-                        // Priority 0 = realtime decoding clock (prevents DVFS throttling & mid-GOP drops on Live TV)
+                        // Priority 0 = realtime decoding clock across all resolutions (prevents 15fps DVFS throttling on SD/576i/HD)
                         runCatching { mf.setInteger(MediaFormat.KEY_PRIORITY, 0) }
-                        if (format.width >= 1280 || format.height >= 720) {
-                            val fps = if (format.frameRate > 0f) {
-                                kotlin.math.ceil(format.frameRate.toDouble()).toInt().coerceIn(60, 120)
-                            } else {
-                                60
-                            }
-                            runCatching { mf.setInteger(MediaFormat.KEY_OPERATING_RATE, fps) }
+                        val fps = if (format.frameRate > 0f) {
+                            kotlin.math.ceil(format.frameRate.toDouble()).toInt().coerceIn(60, 120)
+                        } else {
+                            60
                         }
+                        runCatching { mf.setInteger(MediaFormat.KEY_OPERATING_RATE, fps) }
                     }
                     if (preferUniversal8Bit && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                         // Force universal 8-bit SDR hints when recovering from 10-bit/HDR decoder failures
@@ -1417,9 +1419,9 @@ class ZeroStreamEngine(
         private const val DEAD_BUFFERING_STALL_MS = 6_000L
         private const val MAX_BUFFERING_STALL_MS = 10_000L
         private const val READY_FREEZE_STALL_MS = 5_000L
-        private const val LIVE_TARGET_OFFSET_MS = 2_500L
-        private const val LIVE_MIN_OFFSET_MS = 1_200L
-        private const val LIVE_MAX_OFFSET_MS = 15_000L
+        private const val LIVE_TARGET_OFFSET_MS = 4_000L
+        private const val LIVE_MIN_OFFSET_MS = 2_000L
+        private const val LIVE_MAX_OFFSET_MS = 18_000L
 
         private val CODEC_NAME_REGEX = Regex("""Decoder(?:\s+init)?\s+failed:\s*([^\s,]+)""", RegexOption.IGNORE_CASE)
 

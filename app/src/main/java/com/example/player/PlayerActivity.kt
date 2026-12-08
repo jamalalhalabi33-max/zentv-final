@@ -116,6 +116,7 @@ class PlayerActivity : AppCompatActivity() {
 
     private var isVodPlayback = false
     private var isMatchPlayback = false
+    private var forceLiveM3u8Playback = false
     private var currentVideoWidth = 0
     private var currentVideoHeight = 0
     private var previousUncaughtHandler: Thread.UncaughtExceptionHandler? = null
@@ -213,6 +214,7 @@ class PlayerActivity : AppCompatActivity() {
 
         isMatchPlayback = targetIntent?.getBooleanExtra(EXTRA_IS_MATCH, false) ?: false
         isVodPlayback = !isMatchPlayback && (targetIntent?.getBooleanExtra(EXTRA_IS_VOD, false) ?: false)
+        forceLiveM3u8Playback = !isMatchPlayback && !isVodPlayback && (targetIntent?.getBooleanExtra(EXTRA_FORCE_M3U8, false) == true)
         activeTitle = targetIntent?.getStringExtra(EXTRA_TITLE)?.trim().orEmpty()
         activeExternalSubUrl = targetIntent?.getStringExtra(EXTRA_SUBTITLE_URL)?.trim()
         activeStalkerContext = StalkerPlaybackContext.fromJsonString(
@@ -317,6 +319,7 @@ class PlayerActivity : AppCompatActivity() {
             }.apply {
                 useController = false
                 setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
+                setShutterBackgroundColor(Color.TRANSPARENT)
             }
             vodPlayerView = pv
             if (motionMode != LiveFrameMotionMode.OFF) {
@@ -565,6 +568,7 @@ class PlayerActivity : AppCompatActivity() {
             } else {
                 (layoutInflater.inflate(R.layout.view_vod_player_surface, container, false) as PlayerView).apply {
                     setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
+                    setShutterBackgroundColor(Color.TRANSPARENT)
                 }
             }
             vodPlayerView = pv
@@ -751,18 +755,17 @@ class PlayerActivity : AppCompatActivity() {
                         withContext(Dispatchers.IO) {
                             val db = ZenDatabaseHelper.getInstance(applicationContext)
                             val latestPortal = db.getStalkerPortalById(currentCtx.portalId) ?: currentCtx.toPortal()
-                            val previousUrlStr = activeStreamUri?.toString()
                             val (updatedPortal, freshUrl) = stalkerPortalClient.resolvePlaybackUrl(
                                 portal = latestPortal,
                                 item = currentCtx.toMediaItem(),
                                 forceSessionRefresh = false,
-                                avoidStaleUrl = previousUrlStr
+                                avoidStaleUrl = null
                             ) { hs ->
                                 db.updateStalkerPortalSession(latestPortal.id, hs.endpointUrl, hs.token, hs.stbModel)
                             }
                             if (!freshUrl.isNullOrBlank() && StalkerPortalClient.isValidPlayableUrl(freshUrl)) {
                                 val finalUrl = PlayerUiSettingsManager(applicationContext)
-                                    .applyLiveM3u8Preference(freshUrl, isVod = false)
+                                    .applyLiveM3u8Preference(freshUrl, isVod = false, forceM3u8 = forceLiveM3u8Playback)
                                 val freshHeaders = StalkerPortalClient.buildStreamPlaybackHeaders(updatedPortal, finalUrl)
                                 activeStalkerContext = currentCtx.copy(
                                     endpointUrl = updatedPortal.endpointUrl,
@@ -835,7 +838,7 @@ class PlayerActivity : AppCompatActivity() {
                         override fun surfaceCreated(holder: SurfaceHolder) {
                             val fps = exoPlayer.videoFormat?.frameRate ?: 0f
                             if (settings.autoFrameRate && fps > 0f) {
-                                afrHelper?.applyFrameRate(fps, holder.surface)
+                                afrHelper?.applyFrameRate(fps, null)
                             }
                         }
 
@@ -887,8 +890,7 @@ class PlayerActivity : AppCompatActivity() {
                             0f
                         }
                         if (liveMotionSurfaceView == null && settings.autoFrameRate && effectiveFps > 0f) {
-                            val surface = rawSurfaceView?.holder?.surface
-                            afrHelper?.applyFrameRate(effectiveFps, surface)
+                            afrHelper?.applyFrameRate(effectiveFps, null)
                         }
                     }
                 }
@@ -1289,6 +1291,7 @@ class PlayerActivity : AppCompatActivity() {
         const val EXTRA_TITLE = "extra_title"
         const val EXTRA_SUBTITLE_URL = "extra_subtitle_url"
         const val EXTRA_STALKER_CONTEXT = "extra_stalker_context"
+        const val EXTRA_FORCE_M3U8 = "extra_force_m3u8"
         const val EXTRA_IS_MATCH = "extra_is_match"
         const val EXTRA_MATCH_WATCH_URL = "extra_match_watch_url"
         const val EXTRA_MATCH_EXTERNAL_ID = "extra_match_external_id"

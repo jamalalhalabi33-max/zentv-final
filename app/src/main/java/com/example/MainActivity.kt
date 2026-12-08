@@ -1526,6 +1526,7 @@ class MainActivity : FragmentActivity() {
         )
         cachedCategoryAdapter = ChannelAdapter(
             persistLogosInStorage = true,
+            hideFavoriteStars = true,
             onChannelClick = { channel ->
                 if (channel.id.startsWith(ZenDatabaseHelper.ENC_STK_ROW_PREFIX)) {
                     lifecycleScope.launch {
@@ -4097,7 +4098,8 @@ class MainActivity : FragmentActivity() {
                             streamUrl = ch.streamUrl,
                             forceNewTask = true,
                             isVod = false,
-                            streamTitle = ch.name
+                            streamTitle = ch.name,
+                            forceLiveM3u8 = true
                         )
                         if (intent == null) return@launch
                         lastPlayedInMatches = true
@@ -4123,19 +4125,21 @@ class MainActivity : FragmentActivity() {
                             ).show()
                             return@launch
                         }
-                        val headers = StalkerPortalClient.buildStreamPlaybackHeaders(updatedPortal, streamUrl)
+                        val m3u8Url = settingsManager.applyLiveM3u8Preference(streamUrl, isVod = false, forceM3u8 = true)
+                        val headers = StalkerPortalClient.buildStreamPlaybackHeaders(updatedPortal, m3u8Url)
                         val playbackCtx = StalkerPlaybackContext.from(
                             portal = updatedPortal,
                             item = target.item,
                             watchdogTimeoutSec = StalkerPortalClient.getWatchdogTimeoutSec(updatedPortal.id)
                         )
                         val intent = settingsManager.buildStreamIntent(
-                            streamUrl = streamUrl,
+                            streamUrl = m3u8Url,
                             forceNewTask = true,
                             headers = headers,
                             isVod = false,
                             streamTitle = target.item.name,
-                            stalkerContextJson = playbackCtx.toJsonString()
+                            stalkerContextJson = playbackCtx.toJsonString(),
+                            forceLiveM3u8 = true
                         )
                         if (intent == null) return@launch
                         lastPlayedInMatches = true

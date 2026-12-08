@@ -43,12 +43,12 @@ object FavoriteCategoryPalette {
         isDarkText = false,
         cardFillColor = 0xFF1E1E1E.toInt(),
         cardFocusedFillColor = 0xFF38311A.toInt(),
-        cardStrokeColor = 0xFF5C4A21.toInt(),
+        cardStrokeColor = 0xFF8C7232.toInt(),
         cardFocusBorderColor = 0xFFFFE074.toInt(),
         titleTextColor = 0xFFF4F1EA.toInt(),
         iconTintColor = 0xFFD4AF37.toInt(),
         badgeBgColor = 0xFF262215.toInt(),
-        badgeBorderColor = 0xFF5C4A21.toInt(),
+        badgeBorderColor = 0xFF8C7232.toInt(),
         badgeTextColor = 0xFFD4AF37.toInt()
     )
 
@@ -293,15 +293,10 @@ object FavoriteCategoryPalette {
 
     fun createCardBackground(context: Context, preset: CategoryColorPreset): Drawable {
         val density = context.resources.displayMetrics.density
-        val cacheKey = "${preset.key ?: "default"}:${(density * 100).toInt()}"
-        val cachedState = cardStatesCache[cacheKey]
-        if (cachedState != null) {
-            return cachedState.newDrawable(context.resources)
-        }
         val radiusPx = 11f * density
-        val focusStrokePx = (2.5f * density).toInt().coerceAtLeast(2)
-        val selStrokePx = (2f * density).toInt().coerceAtLeast(2)
-        val normStrokePx = (1.2f * density).toInt().coerceAtLeast(1)
+        val focusStrokePx = (3.5f * density).toInt().coerceAtLeast(4)
+        val selStrokePx = (2.8f * density).toInt().coerceAtLeast(3)
+        val normStrokePx = (2.2f * density).toInt().coerceAtLeast(3)
 
         val focused = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
@@ -328,14 +323,12 @@ object FavoriteCategoryPalette {
             setStroke(normStrokePx, preset.cardStrokeColor)
         }
 
-        val sld = StateListDrawable().apply {
+        return StateListDrawable().apply {
             addState(intArrayOf(android.R.attr.state_focused), focused)
             addState(intArrayOf(android.R.attr.state_pressed), pressed)
             addState(intArrayOf(android.R.attr.state_selected), selected)
             addState(StateSet.WILD_CARD, normal)
         }
-        sld.constantState?.let { cardStatesCache.putIfAbsent(cacheKey, it) }
-        return sld
     }
 
     fun createBadgeBackground(context: Context, preset: CategoryColorPreset): Drawable {

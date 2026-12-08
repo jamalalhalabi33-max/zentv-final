@@ -78,6 +78,9 @@ class StalkerBrowseAdapter(
     @Volatile
     var showCachedChannelLogos: Boolean = false
 
+    @Volatile
+    var hideFavoriteStars: Boolean = false
+
     init {
         setHasStableIds(true)
     }
@@ -411,6 +414,7 @@ class StalkerBrowseAdapter(
         private var boundCategory: StalkerCategory? = null
         private var lastBoundFav: Boolean? = null
         private var lastBoundAll: Boolean? = null
+        private var lastBoundHideStars: Boolean? = null
         private var lastBoundMediaType: StalkerMediaType? = null
 
         init {
@@ -475,9 +479,11 @@ class StalkerBrowseAdapter(
 
         fun bindFavorite(cat: StalkerCategory, animate: Boolean) {
             boundCategory = cat
-            if (animate || lastBoundFav != cat.isFavorite || lastBoundAll != cat.isAllCategory) {
+            val hideStars = hideFavoriteStars
+            if (animate || lastBoundFav != cat.isFavorite || lastBoundAll != cat.isAllCategory || lastBoundHideStars != hideStars) {
                 lastBoundFav = cat.isFavorite
                 lastBoundAll = cat.isAllCategory
+                lastBoundHideStars = hideStars
                 itemView.setBackgroundResource(
                     when {
                         cat.isAllCategory -> R.drawable.bg_card_category_all
@@ -485,7 +491,7 @@ class StalkerBrowseAdapter(
                         else -> R.drawable.bg_card_channel
                     }
                 )
-                if (cat.isFavorite) {
+                if (cat.isFavorite && !hideStars) {
                     ivFavStar.visibility = View.VISIBLE
                     if (animate) FocusUtils.animateFavoriteStar(ivFavStar)
                 } else {
@@ -501,6 +507,7 @@ class StalkerBrowseAdapter(
         private val ivFavStar: ImageView = itemView.findViewById(R.id.iv_fav_star)
         private var boundItem: StalkerMediaItem? = null
         private var lastBoundFav: Boolean? = null
+        private var lastBoundHideStars: Boolean? = null
 
         init {
             FocusUtils.applyFocusHighlight(cardRoot, scale = 1.0f, elevationDp = 0f)
@@ -548,12 +555,18 @@ class StalkerBrowseAdapter(
 
         fun bindFavorite(item: StalkerMediaItem, animate: Boolean) {
             boundItem = item
-            if (!animate && lastBoundFav == item.isFavorite) return
+            val hideStars = hideFavoriteStars
+            if (!animate && lastBoundFav == item.isFavorite && lastBoundHideStars == hideStars) return
             lastBoundFav = item.isFavorite
+            lastBoundHideStars = hideStars
             if (item.isFavorite) {
                 cardRoot.setBackgroundResource(R.drawable.bg_card_channel_fav)
-                ivFavStar.visibility = View.VISIBLE
-                if (animate) FocusUtils.animateFavoriteStar(ivFavStar)
+                if (!hideStars) {
+                    ivFavStar.visibility = View.VISIBLE
+                    if (animate) FocusUtils.animateFavoriteStar(ivFavStar)
+                } else {
+                    ivFavStar.visibility = View.GONE
+                }
             } else {
                 cardRoot.setBackgroundResource(R.drawable.bg_card_channel)
                 ivFavStar.visibility = View.GONE
@@ -568,6 +581,7 @@ class StalkerBrowseAdapter(
         private val ivFavStar: ImageView = itemView.findViewById(R.id.iv_fav_star)
         private var boundItem: StalkerMediaItem? = null
         private var lastBoundFav: Boolean? = null
+        private var lastBoundHideStars: Boolean? = null
 
         init {
             FocusUtils.applyFocusHighlight(cardRoot, scale = 1.0f, elevationDp = 0f)
@@ -621,13 +635,19 @@ class StalkerBrowseAdapter(
 
         fun bindFavorite(item: StalkerMediaItem, animate: Boolean) {
             boundItem = item
-            if (!animate && lastBoundFav == item.isFavorite) return
+            val hideStars = hideFavoriteStars
+            if (!animate && lastBoundFav == item.isFavorite && lastBoundHideStars == hideStars) return
             lastBoundFav = item.isFavorite
+            lastBoundHideStars = hideStars
             if (item.isFavorite) {
                 cardRoot.setBackgroundResource(R.drawable.bg_card_channel_fav)
-                ivFavStar.setImageResource(R.drawable.ic_star_filled)
-                ivFavStar.visibility = View.VISIBLE
-                if (animate) FocusUtils.animateFavoriteStar(ivFavStar)
+                if (!hideStars) {
+                    ivFavStar.setImageResource(R.drawable.ic_star_filled)
+                    ivFavStar.visibility = View.VISIBLE
+                    if (animate) FocusUtils.animateFavoriteStar(ivFavStar)
+                } else {
+                    ivFavStar.visibility = View.GONE
+                }
             } else {
                 cardRoot.setBackgroundResource(R.drawable.bg_card_channel)
                 ivFavStar.setImageResource(R.drawable.ic_star_outline)
@@ -649,6 +669,7 @@ class StalkerBrowseAdapter(
         private val ivFavStar: ImageView = itemView.findViewById(R.id.iv_media_fav_star)
         private var boundItem: StalkerMediaItem? = null
         private var lastBoundFav: Boolean? = null
+        private var lastBoundHideStars: Boolean? = null
         private var lastBadgeText: String? = null
 
         init {
@@ -728,13 +749,19 @@ class StalkerBrowseAdapter(
 
         fun bindFavorite(item: StalkerMediaItem, animate: Boolean) {
             boundItem = item
-            if (!animate && lastBoundFav == item.isFavorite) return
+            val hideStars = hideFavoriteStars
+            if (!animate && lastBoundFav == item.isFavorite && lastBoundHideStars == hideStars) return
             lastBoundFav = item.isFavorite
+            lastBoundHideStars = hideStars
             if (item.isFavorite) {
                 cardRoot.setBackgroundResource(R.drawable.bg_card_channel_fav)
-                ivFavStar.setImageResource(R.drawable.ic_star_filled)
-                ivFavStar.visibility = View.VISIBLE
-                if (animate) FocusUtils.animateFavoriteStar(ivFavStar)
+                if (!hideStars) {
+                    ivFavStar.setImageResource(R.drawable.ic_star_filled)
+                    ivFavStar.visibility = View.VISIBLE
+                    if (animate) FocusUtils.animateFavoriteStar(ivFavStar)
+                } else {
+                    ivFavStar.visibility = View.GONE
+                }
             } else {
                 cardRoot.setBackgroundResource(R.drawable.bg_card_channel)
                 ivFavStar.setImageResource(R.drawable.ic_star_outline)

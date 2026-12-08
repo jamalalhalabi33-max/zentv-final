@@ -16,7 +16,8 @@ import com.example.ui.util.FocusUtils
 class ChannelAdapter(
     private val onChannelClick: (Channel) -> Unit,
     private val onChannelToggleFavorite: (Channel, Int) -> Unit,
-    private val persistLogosInStorage: Boolean = false
+    private val persistLogosInStorage: Boolean = false,
+    private val hideFavoriteStars: Boolean = false
 ) : ListAdapter<Channel, ChannelAdapter.ChannelViewHolder>(PagedChannelAdapter.CHANNEL_DIFF) {
 
     fun updateFavorite(position: Int, isFav: Boolean) {
@@ -126,8 +127,12 @@ class ChannelAdapter(
             lastBoundFavorite = isFavorite
             if (isFavorite) {
                 cardRoot.setBackgroundResource(R.drawable.bg_card_channel_fav)
-                ivFavStar.setImageResource(R.drawable.ic_star_filled)
-                ivFavStar.visibility = View.VISIBLE
+                if (hideFavoriteStars) {
+                    ivFavStar.visibility = View.GONE
+                } else {
+                    ivFavStar.setImageResource(R.drawable.ic_star_filled)
+                    ivFavStar.visibility = View.VISIBLE
+                }
             } else {
                 cardRoot.setBackgroundResource(R.drawable.bg_card_channel)
                 ivFavStar.setImageResource(R.drawable.ic_star_outline)

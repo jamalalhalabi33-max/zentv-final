@@ -78,7 +78,8 @@ class SettingsManager(private val context: Context) {
         private const val KEY_BEIN_FAV_CAT_NAME = "bein_fav_category_name"
         const val PACKAGE_BUILT_IN = "zentv_built_in_player"
 
-        private val EXT_TS_REGEX = Regex("""([?&])extension=ts(?=&|$|#)""", RegexOption.IGNORE_CASE)
+        private val EXT_TS_REGEX = Regex("""([?&])(extension|output|type)=ts(?=&|$|#)""", RegexOption.IGNORE_CASE)
+        private val NUMERIC_TS_PATH_REGEX = Regex("""^([^?#]+/\d+)\.ts(\?.*|#.*)?$""", RegexOption.IGNORE_CASE)
 
         private val KNOWN_TV_PLAYERS = listOf(
             "org.videolan.vlc",
@@ -107,7 +108,7 @@ class SettingsManager(private val context: Context) {
 
     fun getPreferredPlayerLabel(): String? = prefs.getString(KEY_PLAYER_LABEL, null)
     fun isBuiltInPlayerSelected(): Boolean = getPreferredPlayerPackage() == PACKAGE_BUILT_IN
-    fun isLiveM3u8Enabled(): Boolean = prefs.getBoolean(KEY_LIVE_M3U8_ENABLED, false)
+    fun isLiveM3u8Enabled(): Boolean = prefs.getBoolean(KEY_LIVE_M3U8_ENABLED, true)
     fun getLiveFrameMotionMode(): LiveFrameMotionMode =
         LiveFrameMotionMode.fromStored(prefs.getString(KEY_LIVE_FRAME_MOTION_MODE, null))
 
@@ -176,11 +177,15 @@ class SettingsManager(private val context: Context) {
         prefs.edit().putBoolean(KEY_LIVE_M3U8_ENABLED, enabled).apply()
     }
 
-    fun applyLiveM3u8Preference(url: String, isVod: Boolean): String {
-        if (isVod || !isLiveM3u8Enabled()) return url
-        return EXT_TS_REGEX.replace(url) { match ->
-            "${match.groupValues[1]}extension=m3u8"
+    fun applyLiveM3u8Preference(url: String, isVod: Boolean, forceM3u8: Boolean = false): String {
+        if (isVod || (!forceM3u8 && !isLiveM3u8Enabled())) return url
+        var updated = EXT_TS_REGEX.replace(url) { match ->
+            "${match.groupValues[1]}${match.groupValues[2]}=m3u8"
         }
+        updated = NUMERIC_TS_PATH_REGEX.replace(updated) { match ->
+            "${match.groupValues[1]}.m3u8${match.groupValues[2]}"
+        }
+        return updated
     }
 
     fun setPreferredPlayer(player: VideoPlayerApp) {
@@ -291,11 +296,12 @@ class SettingsManager(private val context: Context) {
         isVod: Boolean = false,
         streamTitle: String? = null,
         subtitleUrl: String? = null,
-        stalkerContextJson: String? = null
+        stalkerContextJson: String? = null,
+        forceLiveM3u8: Boolean = false
     ): Intent? {
         val cleanUrl = streamUrl.replace("\r", "").replace("\n", "").trim().replace(" ", "%20")
         if (cleanUrl.isEmpty()) return null
-        val effectiveUrl = applyLiveM3u8Preference(cleanUrl, isVod)
+        val effectiveUrl = applyLiveM3u8Preference(cleanUrl, isVod, forceM3u8 = forceLiveM3u8)
         val uri = try {
             Uri.parse(effectiveUrl)
         } catch (_: Exception) {
@@ -328,6 +334,9 @@ class SettingsManager(private val context: Context) {
                 }
                 if (!stalkerContextJson.isNullOrBlank()) {
                     putExtra(com.example.player.PlayerActivity.EXTRA_STALKER_CONTEXT, stalkerContextJson)
+                }
+                if (forceLiveM3u8) {
+                    putExtra(com.example.player.PlayerActivity.EXTRA_FORCE_M3U8, true)
                 }
                 for ((key, value) in cleanHeaders) {
                     putExtra("header_$key", value)

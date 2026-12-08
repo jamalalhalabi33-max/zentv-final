@@ -157,12 +157,14 @@ internal class LiveBufferedDataSource(
 internal class ContinuousLiveDataSource(
     private val upstream: DataSource,
     private val liveSourceResolver: (() -> Pair<Uri, Map<String, String>>?)? = null,
-    bufferSizeBytes: Int = LiveBufferedDataSource.DEFAULT_BUFFER_SIZE_BYTES
+    bufferSizeBytes: Int = LiveBufferedDataSource.DEFAULT_BUFFER_SIZE_BYTES,
+    private val assumeContinuousLive: Boolean = false
 ) : DataSource {
 
     private val readAheadBuf = ByteArray(bufferSizeBytes)
     private var bufPos = 0
     private var bufLen = 0
+    private var pendingPadBytes = 0
     private var closed = false
     private var isEndlessLive = false
     private var bytesStreamedTotal = 0L
@@ -176,23 +178,38 @@ internal class ContinuousLiveDataSource(
         closed = false
         bufPos = 0
         bufLen = 0
+        pendingPadBytes = 0
         bytesStreamedTotal = 0L
         currentSpec = dataSpec
 
         val length = upstream.open(dataSpec)
-        isEndlessLive = classifyAsEndlessLive(dataSpec, length, upstream.responseHeaders)
-        return length
+        isEndlessLive = classifyAsEndlessLive(
+            spec = dataSpec,
+            openedLength = length,
+            responseHeaders = upstream.responseHeaders,
+            assumeContinuousLive = assumeContinuousLive
+        )
+        return if (isEndlessLive && length > 0L) C.LENGTH_UNSET.toLong() else length
     }
 
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
         if (length == 0) return 0
         if (closed) return C.RESULT_END_OF_INPUT
 
+        if (pendingPadBytes > 0) {
+            val padCopy = min(length, pendingPadBytes)
+            java.util.Arrays.fill(buffer, offset, offset + padCopy, TS_STUFFING_BYTE)
+            pendingPadBytes -= padCopy
+            bytesStreamedTotal += padCopy
+            return padCopy
+        }
+
         val buffered = bufLen - bufPos
         if (buffered > 0) {
             val toCopy = min(length, buffered)
             System.arraycopy(readAheadBuf, bufPos, buffer, offset, toCopy)
             bufPos += toCopy
+            bytesStreamedTotal += toCopy
             return toCopy
         }
 
@@ -293,12 +310,21 @@ internal class ContinuousLiveDataSource(
             currentSpec = reconnectSpec
 
             try {
+                val rem = (bytesStreamedTotal % TS_PACKET_BYTES).toInt()
+                val padNeeded = if (rem > 0) TS_PACKET_BYTES - rem else 0
                 upstream.open(reconnectSpec)
                 val filled = upstream.read(readAheadBuf, 0, readAheadBuf.size)
                 if (filled > 0) {
                     val syncStart = findTsPacketSyncOffset(readAheadBuf, filled)
                     bufPos = syncStart
                     bufLen = filled
+                    if (padNeeded > 0) {
+                        val padCopy = min(outLength, padNeeded)
+                        java.util.Arrays.fill(outBuffer, outOffset, outOffset + padCopy, TS_STUFFING_BYTE)
+                        pendingPadBytes = padNeeded - padCopy
+                        bytesStreamedTotal += padCopy
+                        return padCopy
+                    }
                     val available = bufLen - bufPos
                     if (available > 0) {
                         val toCopy = min(outLength, available)
@@ -326,19 +352,22 @@ internal class ContinuousLiveDataSource(
         closed = true
         bufPos = 0
         bufLen = 0
+        pendingPadBytes = 0
         runCatching { upstream.close() }
     }
 
     class Factory(
         private val upstreamFactory: DataSource.Factory,
         private val liveSourceResolver: (() -> Pair<Uri, Map<String, String>>?)? = null,
-        private val bufferSizeBytes: Int = LiveBufferedDataSource.DEFAULT_BUFFER_SIZE_BYTES
+        private val bufferSizeBytes: Int = LiveBufferedDataSource.DEFAULT_BUFFER_SIZE_BYTES,
+        private val assumeContinuousLive: Boolean = false
     ) : DataSource.Factory {
         override fun createDataSource(): DataSource {
             return ContinuousLiveDataSource(
                 upstreamFactory.createDataSource(),
                 liveSourceResolver,
-                bufferSizeBytes
+                bufferSizeBytes,
+                assumeContinuousLive
             )
         }
     }
@@ -347,24 +376,28 @@ internal class ContinuousLiveDataSource(
         private const val MAX_INLINE_RECONNECTS = 3
         private const val TS_PACKET_BYTES = 188
         private const val TS_SYNC_BYTE = 0x47.toByte()
+        private const val TS_STUFFING_BYTE = 0xFF.toByte()
         private const val MIN_BOUNDED_LENGTH_THRESHOLD = 32L * 1024L * 1024L
         private val NON_RETRYABLE_AUTH_CODES = setOf(401, 403, 410, 451)
 
         internal fun classifyAsEndlessLive(
             spec: DataSpec,
             openedLength: Long,
-            responseHeaders: Map<String, List<String>>
+            responseHeaders: Map<String, List<String>>,
+            assumeContinuousLive: Boolean = false
         ): Boolean {
             if (spec.position > 0L) return false
             if (spec.length != C.LENGTH_UNSET.toLong()) return false
-            if (openedLength > 0L && openedLength <= MIN_BOUNDED_LENGTH_THRESHOLD) return false
+            if (!assumeContinuousLive && openedLength > 0L && openedLength <= MIN_BOUNDED_LENGTH_THRESHOLD) return false
 
             val uriLower = spec.uri.toString().lowercase()
             if (uriLower.contains(".m3u8") ||
                 uriLower.contains(".mpd") ||
                 uriLower.contains(".key") ||
                 uriLower.contains(".vtt") ||
-                uriLower.contains(".srt")
+                uriLower.contains(".srt") ||
+                uriLower.contains(".mp4") ||
+                uriLower.contains(".mkv")
             ) {
                 return false
             }
@@ -383,9 +416,14 @@ internal class ContinuousLiveDataSource(
 
         internal fun findTsPacketSyncOffset(buffer: ByteArray, length: Int): Int {
             if (length <= TS_PACKET_BYTES) return 0
-            val searchLimit = min(length - TS_PACKET_BYTES, TS_PACKET_BYTES * 2)
+            val requireTripleSync = length >= TS_PACKET_BYTES * 3
+            val tailSpan = if (requireTripleSync) TS_PACKET_BYTES * 2 else TS_PACKET_BYTES
+            val searchLimit = min(length - tailSpan, TS_PACKET_BYTES * 2)
             for (i in 0 until searchLimit) {
-                if (buffer[i] == TS_SYNC_BYTE && buffer[i + TS_PACKET_BYTES] == TS_SYNC_BYTE) {
+                if (buffer[i] == TS_SYNC_BYTE &&
+                    buffer[i + TS_PACKET_BYTES] == TS_SYNC_BYTE &&
+                    (!requireTripleSync || buffer[i + TS_PACKET_BYTES * 2] == TS_SYNC_BYTE)
+                ) {
                     return i
                 }
             }

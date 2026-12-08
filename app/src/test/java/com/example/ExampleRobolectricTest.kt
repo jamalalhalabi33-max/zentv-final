@@ -972,23 +972,34 @@ class ExampleRobolectricTest {
         sm.setPreferredPlayer(sm.getInstalledVideoPlayers().first { it.isBuiltIn })
 
         val liveTsUrl = "http://main.light-ott.net:80/play/live.php?mac=A0:BB:3E:02:40:2B&stream=1141382&extension=ts&play_token=i6n5CjcEVj"
+        val xtreamNumericTs = "http://panel.example.tv:8080/live/user1/pass1/9921.ts"
         val nonTsLiveUrl = "http://cdn.example.tv/live/stream_99.ts"
         val vodTsParamUrl = "http://main.light-ott.net:80/play/movie.php?mac=A0:BB:3E:02:40:2B&stream=555&extension=ts&play_token=vodTok"
 
-        // Default OFF keeps extension=ts
+        // First startup defaults M3U8 ON and converts both extension=ts and numeric Xtream .ts paths
+        assertTrue(sm.isLiveM3u8Enabled())
+        val expectedConverted = "http://main.light-ott.net:80/play/live.php?mac=A0:BB:3E:02:40:2B&stream=1141382&extension=m3u8&play_token=i6n5CjcEVj"
+        assertEquals(expectedConverted, sm.buildStreamIntent(liveTsUrl, isVod = false)?.dataString)
+        assertEquals(
+            "http://panel.example.tv:8080/live/user1/pass1/9921.m3u8",
+            sm.buildStreamIntent(xtreamNumericTs, isVod = false)?.dataString
+        )
+
+        // Toggled OFF keeps extension=ts unless forceLiveM3u8=true (Matches beIN source mode)
         sm.setLiveM3u8Enabled(false)
         assertFalse(sm.isLiveM3u8Enabled())
         assertEquals(liveTsUrl, sm.buildStreamIntent(liveTsUrl, isVod = false)?.dataString)
+        assertEquals(
+            expectedConverted,
+            sm.buildStreamIntent(liveTsUrl, isVod = false, forceLiveM3u8 = true)?.dataString
+        )
 
         // Toggled ON replaces extension=ts -> extension=m3u8 on Live TV only
         sm.setLiveM3u8Enabled(true)
         assertTrue(sm.isLiveM3u8Enabled())
         val convertedLive = sm.buildStreamIntent(liveTsUrl, isVod = false)?.dataString
-        assertEquals(
-            "http://main.light-ott.net:80/play/live.php?mac=A0:BB:3E:02:40:2B&stream=1141382&extension=m3u8&play_token=i6n5CjcEVj",
-            convertedLive
-        )
-        // Live stream without extension=ts stays untouched
+        assertEquals(expectedConverted, convertedLive)
+        // Non-numeric path without query ts param stays untouched
         assertEquals(nonTsLiveUrl, sm.buildStreamIntent(nonTsLiveUrl, isVod = false)?.dataString)
         // VOD movie/show never converts to m3u8
         assertEquals(vodTsParamUrl, sm.buildStreamIntent(vodTsParamUrl, isVod = true)?.dataString)
@@ -3113,7 +3124,7 @@ class ExampleRobolectricTest {
         liveEngine.initPlayer()
         val liveHlsItem = liveEngine.buildMediaItem(android.net.Uri.parse("http://cdn.example.com/live/ch1.m3u8"))
         assertEquals(androidx.media3.common.MimeTypes.APPLICATION_M3U8, liveHlsItem.localConfiguration?.mimeType)
-        assertEquals(2_500L, liveHlsItem.liveConfiguration.targetOffsetMs)
+        assertEquals(4_000L, liveHlsItem.liveConfiguration.targetOffsetMs)
         assertEquals(1.0f, liveHlsItem.liveConfiguration.minPlaybackSpeed)
         assertEquals(1.0f, liveHlsItem.liveConfiguration.maxPlaybackSpeed)
         liveEngine.release()
@@ -5611,5 +5622,107 @@ class ExampleRobolectricTest {
         assertEquals("2", m.homeScore)
         assertEquals("1", m.awayScore)
         assertEquals(com.example.data.matches.MatchStatus.LIVE, m.status)
+    }
+
+    @Test
+    fun `favorites bars share uniform bold outline shape and hide stars inside Favorites and favorite categories`() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+
+        // 1. Default and custom category backgrounds produce distinct uniform StateListDrawable instances (not shared ConstantState)
+        val defBg1 = com.example.ui.FavoriteCategoryPalette.createCardBackground(context, com.example.ui.FavoriteCategoryPalette.DEFAULT)
+        val defBg2 = com.example.ui.FavoriteCategoryPalette.createCardBackground(context, com.example.ui.FavoriteCategoryPalette.DEFAULT)
+        assertTrue(defBg1 is android.graphics.drawable.StateListDrawable)
+        assertTrue(defBg1 !== defBg2)
+
+        val favCat = com.example.data.model.FavoriteCategory("fav_1", "p1", "Main", "Sports", false, 5, createdAt = 0L, colorKey = null)
+        val allCat = com.example.data.model.FavoriteCategory("fav_all", "p1", "Main", "*", true, 12, createdAt = 0L, colorKey = null)
+        val ch = Channel("ch_star_1", "p1", "Main", "beIN 1", null, "Sports", "http://x/1.ts", isFavorite = true)
+
+        val favAdapter = com.example.ui.adapter.FavoritesAdapter({}, {}, { _, _ -> }, { _, _ -> })
+        favAdapter.submitList(
+            listOf(
+                com.example.ui.adapter.FavoriteListItem.CategoryItem(allCat, "All"),
+                com.example.ui.adapter.FavoriteListItem.CategoryItem(favCat, "Sports"),
+                com.example.ui.adapter.FavoriteListItem.ChannelItem(ch)
+            )
+        )
+        val parent = android.widget.FrameLayout(context)
+        val allVh = favAdapter.onCreateViewHolder(parent, com.example.ui.adapter.FavoritesAdapter.VIEW_TYPE_CATEGORY)
+        favAdapter.onBindViewHolder(allVh, 0)
+        assertTrue(allVh.itemView.background is android.graphics.drawable.StateListDrawable)
+
+        val chVh = favAdapter.onCreateViewHolder(parent, com.example.ui.adapter.FavoritesAdapter.VIEW_TYPE_CHANNEL)
+        favAdapter.onBindViewHolder(chVh, 2)
+        assertEquals(android.view.View.GONE, chVh.itemView.findViewById<android.view.View>(R.id.iv_fav_star).visibility)
+
+        // 2. Cached favorite category adapters hide stars while keeping favorite selection chrome
+        val catChannelAdapter = com.example.ui.adapter.ChannelAdapter({}, { _, _ -> }, hideFavoriteStars = true)
+        catChannelAdapter.submitList(listOf(ch))
+        val catChVh = catChannelAdapter.onCreateViewHolder(parent, 0)
+        catChannelAdapter.onBindViewHolder(catChVh, 0)
+        assertEquals(android.view.View.GONE, catChVh.itemView.findViewById<android.view.View>(R.id.iv_fav_star).visibility)
+
+        val stalkerAdapter = com.example.ui.adapter.StalkerBrowseAdapter({}, {}, {}, {}, {}, { _, _ -> }, { _, _ -> }, { _, _ -> })
+        stalkerAdapter.hideFavoriteStars = true
+        val stkItem = com.example.data.stalker.StalkerMediaItem(
+            id = "s1",
+            portalId = "p1",
+            mediaType = com.example.data.stalker.StalkerMediaType.ITV,
+            kind = com.example.data.stalker.StalkerItemKind.CHANNEL,
+            name = "Live 1",
+            cmd = "http://x/2.ts",
+            isFavorite = true
+        )
+        stalkerAdapter.submitList(listOf(com.example.ui.adapter.StalkerListItem.MediaRow(stkItem)))
+        val stkVh = stalkerAdapter.onCreateViewHolder(parent, com.example.ui.adapter.StalkerBrowseAdapter.VIEW_TYPE_CHANNEL)
+        stalkerAdapter.onBindViewHolder(stkVh, 0)
+        assertEquals(android.view.View.GONE, stkVh.itemView.findViewById<android.view.View>(R.id.iv_fav_star).visibility)
+    }
+
+    @Test
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    fun `ContinuousLiveDataSource streams bounded live TS chunks inline with TS packet alignment`() {
+        val partialChunk1 = ByteArray(200).apply { this[0] = 0x47; this[1] = 0x11; this[188] = 0x47 }
+        val chunk2 = ByteArray(188).apply { this[0] = 0x47; this[1] = 0x22 }
+        var openCount = 0
+
+        val fakeUpstream = object : androidx.media3.datasource.BaseDataSource(true) {
+            private var pos = 0
+            private var currentData = partialChunk1
+            override fun open(dataSpec: androidx.media3.datasource.DataSpec): Long {
+                openCount++
+                pos = 0
+                currentData = if (openCount == 1) partialChunk1 else chunk2
+                return currentData.size.toLong()
+            }
+            override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                if (pos >= currentData.size) return androidx.media3.common.C.RESULT_END_OF_INPUT
+                val count = minOf(length, currentData.size - pos)
+                System.arraycopy(currentData, pos, buffer, offset, count)
+                pos += count
+                return count
+            }
+            override fun getUri(): android.net.Uri = android.net.Uri.parse("http://live.example.tv/10.ts")
+            override fun close() {}
+        }
+
+        val ds = com.example.player.ContinuousLiveDataSource(
+            upstream = fakeUpstream,
+            assumeContinuousLive = true
+        )
+        val openedLen = ds.open(androidx.media3.datasource.DataSpec(android.net.Uri.parse("http://live.example.tv/10.ts")))
+        assertEquals(androidx.media3.common.C.LENGTH_UNSET.toLong(), openedLen)
+
+        val buf = ByteArray(512)
+        assertEquals(200, ds.read(buf, 0, buf.size))
+        // Reconnect pads remainder of 200-byte read (188 * 2 - 200 = 176 bytes of 0xFF) before chunk2 starts aligned at 0x47
+        val padRead = ds.read(buf, 0, buf.size)
+        assertEquals(176, padRead)
+        assertEquals(0xFF.toByte(), buf[0])
+        val nextChunkRead = ds.read(buf, 0, buf.size)
+        assertEquals(188, nextChunkRead)
+        assertEquals(0x47.toByte(), buf[0])
+        assertEquals(0x22.toByte(), buf[1])
+        ds.close()
     }
 }

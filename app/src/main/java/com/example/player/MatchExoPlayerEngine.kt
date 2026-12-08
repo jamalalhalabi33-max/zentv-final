@@ -195,7 +195,7 @@ class MatchExoPlayerEngine(
             )
             setEnableDecoderFallback(true)
             setMediaCodecSelector(buildCodecSelector())
-            if (!forceSoftwareVideo && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            if (!forceSoftwareVideo && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 forceEnableMediaCodecAsynchronousQueueing()
             }
         }
@@ -530,6 +530,15 @@ class MatchExoPlayerEngine(
                         deviceNeedsNoPostProcessWorkaround,
                         tunnelingAudioSessionId
                     )
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !PlayerStreamHelpers.isAmlogicSoC()) {
+                        runCatching { mf.setInteger(MediaFormat.KEY_PRIORITY, 0) }
+                        val fps = if (format.frameRate > 0f) {
+                            kotlin.math.ceil(format.frameRate.toDouble()).toInt().coerceIn(60, 120)
+                        } else {
+                            60
+                        }
+                        runCatching { mf.setInteger(MediaFormat.KEY_OPERATING_RATE, fps) }
+                    }
                     if (ColorInfo.isTransferHdr(format.colorInfo)) {
                         runCatching {
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
